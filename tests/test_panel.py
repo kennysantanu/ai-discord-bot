@@ -34,7 +34,7 @@ except ModuleNotFoundError:
     httpx = None  # type: ignore[assignment]
 
 from aibot.core import registry
-from aibot.core.config import Config, ConfigError, Secret, load_config
+from aibot.core.config import Config, Secret, load_config
 from aibot.core.db import transaction
 from aibot.core.logging import configure_logging
 from aibot.core.manifest import FeatureManifest
@@ -44,7 +44,11 @@ from aibot.panel.auth import (
     PANEL_ACTOR,
     PROD_SESSION_COOKIE_NAME,
     SESSION_COOKIE_NAME,
-    hash_password,
+    SESSION_SECRET_CONFIG_KEY,
+    SETUP_COOKIE_NAME,
+    create_credential,
+    get_credential_hash,
+    needs_setup,
 )
 
 
@@ -82,7 +86,17 @@ class TestPanelApp(unittest.TestCase):
         seed_features(self.conn, MANIFESTS)
 
         self.password = "admin-test-password-123"
-        self.password_hash = hash_password(self.password, n=1024, r=8, p=1)
+        create_credential(
+            self.conn,
+            self.password,
+            actor=PANEL_ACTOR,
+            n=1024,
+            r=8,
+            p=1,
+        )
+        self.password_hash = get_credential_hash(self.conn) or ""
+        with transaction(self.conn):
+            self.conn.execute("DELETE FROM audit_log")
         self.session_secret = "unit-test-session-secret-0123456789"
         self.clock = _MutableClock(datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc))
         self.sleeps: list[float] = []
@@ -99,7 +113,6 @@ class TestPanelApp(unittest.TestCase):
             log_level="INFO",
             panel_host="127.0.0.1",
             panel_port=8080,
-            admin_password_hash=Secret(self.password_hash),
             session_secret=Secret(self.session_secret),
         )
         self.app = create_app(
@@ -128,51 +141,120 @@ class TestPanelApp(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         return _extract_csrf(page.text)
 
-    def test_panel_cannot_start_without_hash_or_session_secret(self) -> None:
+    def test_panel_starts_without_env_secrets_and_persists_session_secret(self) -> None:
+        import uvicorn
         from aibot.panel.runner import run_panel
 
-        no_hash = Config(
-            env="test",
-            db_path=self.db_path,
-            guild_id=None,
-            discord_token=None,
-            log_level="INFO",
-            admin_password_hash=None,
-            session_secret=Secret(self.session_secret),
-        )
-        with self.assertRaisesRegex(ConfigError, "AIBOT_ADMIN_PASSWORD_HASH"):
-            self._create_app(no_hash, self.conn)
-
-        stderr_buf = io.StringIO()
-        old_stderr = sys.stderr
+        fresh_db = Path(self._tmpdir.name) / "fresh_secret.db"
+        fresh_conn = self._connect_panel(fresh_db)
         try:
-            sys.stderr = stderr_buf
-            rc = run_panel(no_hash, self.conn)
-        finally:
-            sys.stderr = old_stderr
-        self.assertEqual(rc, 1)
-        self.assertIn("AIBOT_ADMIN_PASSWORD_HASH", stderr_buf.getvalue())
+            migrate(fresh_conn)
+            seed_features(fresh_conn, MANIFESTS)
 
-        no_secret = Config(
-            env="test",
-            db_path=self.db_path,
-            guild_id=None,
-            discord_token=None,
-            log_level="INFO",
-            admin_password_hash=Secret(self.password_hash),
-            session_secret=None,
-        )
-        with self.assertRaisesRegex(ConfigError, "AIBOT_SESSION_SECRET"):
-            self._create_app(no_secret, self.conn)
+            # Provided env session secret wins and is never written to config.
+            env_cfg = Config(
+                env="test",
+                db_path=fresh_db,
+                guild_id=None,
+                discord_token=None,
+                log_level="INFO",
+                session_secret=Secret("provided-env-secret-value"),
+            )
+            self._create_app(env_cfg, fresh_conn, now_fn=self.clock)
+            self.assertIsNone(
+                fresh_conn.execute(
+                    "SELECT value_json FROM config WHERE key = ?",
+                    (SESSION_SECRET_CONFIG_KEY,),
+                ).fetchone()
+            )
 
-        stderr_buf2 = io.StringIO()
-        try:
-            sys.stderr = stderr_buf2
-            rc2 = run_panel(no_secret, self.conn)
+            # Absent env generates once, logs generation + setup warning, and persists across restarts.
+            no_secret_cfg = Config(
+                env="test",
+                db_path=fresh_db,
+                guild_id=None,
+                discord_token=None,
+                log_level="INFO",
+                session_secret=None,
+            )
+            buf = io.StringIO()
+            root = logging.getLogger()
+            orig_handlers = list(root.handlers)
+            orig_level = root.level
+            try:
+                configure_logging("INFO", stream=buf)
+                app1 = self._create_app(no_secret_cfg, fresh_conn, now_fn=self.clock)
+            finally:
+                root.handlers.clear()
+                for h in orig_handlers:
+                    root.addHandler(h)
+                root.setLevel(orig_level)
+
+            row1 = fresh_conn.execute(
+                "SELECT value_json FROM config WHERE key = ?",
+                (SESSION_SECRET_CONFIG_KEY,),
+            ).fetchone()
+            self.assertIsNotNone(row1)
+            generated_secret = json.loads(row1["value_json"])
+            self.assertEqual(len(bytes.fromhex(generated_secret)), 32)
+            self.assertNotIn(generated_secret, buf.getvalue())
+            records = [
+                json.loads(line)
+                for line in buf.getvalue().strip().splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(
+                any("generated" in r.get("msg", "").lower() for r in records),
+                msg=f"expected generated log, got: {records}",
+            )
+            self.assertTrue(
+                any(r.get("level") == "WARNING" and "setup" in r.get("msg", "").lower() for r in records),
+                msg=f"expected setup warning log, got: {records}",
+            )
+
+            # Complete setup on app1, then restart app2 without env secret: session stays valid.
+            with TestClient(app1) as client1:
+                get_setup = client1.get("/setup")
+                self.assertEqual(get_setup.status_code, 200)
+                setup_csrf = _extract_csrf(get_setup.text)
+                done = client1.post(
+                    "/setup",
+                    data={
+                        "csrf_token": setup_csrf,
+                        "password": "persisted-session-pw-1",
+                        "confirm": "persisted-session-pw-1",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(done.status_code, 303)
+                session_cookie = client1.cookies.get(SESSION_COOKIE_NAME)
+                self.assertTrue(session_cookie)
+
+            app2 = self._create_app(no_secret_cfg, fresh_conn, now_fn=self.clock)
+            row2 = fresh_conn.execute(
+                "SELECT value_json FROM config WHERE key = ?",
+                (SESSION_SECRET_CONFIG_KEY,),
+            ).fetchone()
+            self.assertEqual(json.loads(row2["value_json"]), generated_secret)
+            with TestClient(app2) as client2:
+                client2.cookies.set(SESSION_COOKIE_NAME, session_cookie)
+                self.assertEqual(client2.get("/api/status").status_code, 200)
+
+            # run_panel starts cleanly with no env secrets.
+            ran: dict[str, bool] = {}
+
+            class _FakeServer:
+                def __init__(self, _uv_cfg: uvicorn.Config) -> None:
+                    pass
+
+                def run(self) -> None:
+                    ran["ok"] = True
+
+            with mock.patch.object(uvicorn, "Server", _FakeServer):
+                self.assertEqual(run_panel(no_secret_cfg, fresh_conn), 0)
+            self.assertTrue(ran.get("ok"))
         finally:
-            sys.stderr = old_stderr
-        self.assertEqual(rc2, 1)
-        self.assertIn("AIBOT_SESSION_SECRET", stderr_buf2.getvalue())
+            fresh_conn.close()
 
     def test_panel_uses_busy_timeout_1000_and_never_imports_discord(self) -> None:
         from aibot.panel.app import panel_capabilities
@@ -259,7 +341,6 @@ class TestPanelApp(unittest.TestCase):
             guild_id=None,
             discord_token=None,
             log_level="INFO",
-            admin_password_hash=Secret(self.password_hash),
             session_secret=Secret(self.session_secret),
         )
         prod_app = self._create_app(
@@ -560,6 +641,23 @@ class TestPanelApp(unittest.TestCase):
         ).fetchall()
         self.assertEqual(len(audit_rows), len(endpoints) * 2)
 
+        # Busy DB while writing CSRF audit on an authenticated route returns 503, not 500.
+        import aibot.panel.app as app_mod
+
+        with mock.patch.object(
+            app_mod,
+            "transaction",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            busy_resp = self.client.post(
+                "/features/deadlock",
+                data={"desired": "1", "csrf_token": "0" * 32},
+                follow_redirects=False,
+            )
+        self.assertEqual(busy_resp.status_code, 503)
+        self.assertIn("unavailable", busy_resp.text.lower())
+        self.assertNotIn("Traceback", busy_resp.text)
+
     def test_feature_toggle_happy_path_and_rejection_without_persona(self) -> None:
         # Confirm persona table is empty; toggles must still work.
         self.assertIsNone(self.conn.execute("SELECT 1 FROM persona WHERE id = 1").fetchone())
@@ -845,7 +943,11 @@ class TestPanelApp(unittest.TestCase):
         self.assertEqual(after_audits, before_audits + 1)
 
     def test_route_auth_and_csrf_sweep(self) -> None:
-        exempt_paths = {"/login", "/healthz", "/static/style.css"}
+        exempt_paths = {"/login", "/setup", "/healthz", "/static/style.css"}
+
+        # Once configured, /setup returns 404 for GET and 403 for POST.
+        self.assertEqual(self.client.get("/setup", follow_redirects=False).status_code, 404)
+        self.assertEqual(self.client.post("/setup", data={}, follow_redirects=False).status_code, 403)
 
         def _materialize_path(template: str) -> str:
             path = template.replace("{key}", "deadlock").replace("{history_id}", "1")
@@ -912,7 +1014,6 @@ class TestPanelApp(unittest.TestCase):
             {
                 "AIBOT_ENV": "test",
                 "AIBOT_DB_PATH": str(self.db_path),
-                "AIBOT_ADMIN_PASSWORD_HASH": self.password_hash,
                 "AIBOT_SESSION_SECRET": self.session_secret,
                 "DISCORD_TOKEN": canary,
             }
@@ -1052,7 +1153,6 @@ class TestPanelApp(unittest.TestCase):
             guild_id=None,
             discord_token=None,
             log_level="INFO",
-            admin_password_hash=Secret(self.password_hash),
             session_secret=Secret(self.session_secret),
         )
         missing_app = self._create_app(missing_cfg, self.conn, now_fn=self.clock)
@@ -1084,7 +1184,6 @@ class TestPanelApp(unittest.TestCase):
             guild_id=None,
             discord_token=None,
             log_level="INFO",
-            admin_password_hash=Secret(self.password_hash),
             session_secret=Secret(self.session_secret),
         )
         behind_app = self._create_app(behind_cfg, self.conn, now_fn=self.clock)
@@ -1147,6 +1246,550 @@ class TestPanelApp(unittest.TestCase):
         self.assertEqual(http_logs[-1]["path"], "/login")
         self.assertEqual(http_logs[-1]["status"], 401)
         self.assertIn("duration_ms", http_logs[-1])
+
+
+class TestPanelSetupFlow(unittest.TestCase):
+    def setUp(self) -> None:
+        if not HAS_FASTAPI:
+            raise unittest.SkipTest("fastapi not installed in this environment")
+
+        from aibot.panel.app import connect_panel, create_app
+
+        self._create_app = create_app
+        self._connect_panel = connect_panel
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmpdir.name) / "setup.db"
+        self.conn = connect_panel(self.db_path)
+        migrate(self.conn)
+        seed_features(self.conn, MANIFESTS)
+
+        self.clock = _MutableClock(datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc))
+        self.sleeps: list[float] = []
+
+        async def _record_sleep(seconds: float) -> None:
+            self.sleeps.append(seconds)
+
+        self._sleep_fn = _record_sleep
+        self.config = Config(
+            env="test",
+            db_path=self.db_path,
+            guild_id=None,
+            discord_token=None,
+            log_level="INFO",
+            panel_host="127.0.0.1",
+            panel_port=8080,
+            session_secret=None,
+        )
+        self.app = create_app(
+            self.config,
+            self.conn,
+            now_fn=self.clock,
+            sleep_fn=self._sleep_fn,
+        )
+        self.client = TestClient(self.app)
+
+    def tearDown(self) -> None:
+        if hasattr(self, "client"):
+            self.client.close()
+        if hasattr(self, "conn"):
+            self.conn.close()
+        if hasattr(self, "_tmpdir"):
+            self._tmpdir.cleanup()
+
+    def test_fresh_db_redirects_to_setup_and_allows_healthz_and_css(self) -> None:
+        for path in ("/", "/login", "/features", "/persona", "/audit", "/api/status"):
+            with self.subTest(path=path):
+                resp = self.client.get(path, follow_redirects=False)
+                self.assertEqual(resp.status_code, 303)
+                self.assertEqual(resp.headers["location"], "/setup")
+
+        for path in ("/login", "/features/deadlock", "/persona", "/logout"):
+            with self.subTest(post_path=path):
+                resp = self.client.post(path, data={}, follow_redirects=False)
+                self.assertEqual(resp.status_code, 403)
+
+        health = self.client.get("/healthz")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json(), {"status": "ok", "db": True})
+
+        css = self.client.get("/static/style.css")
+        self.assertEqual(css.status_code, 200)
+
+        setup_page = self.client.get("/setup")
+        self.assertEqual(setup_page.status_code, 200)
+        self.assertIn('name="password"', setup_page.text)
+        self.assertIn('name="confirm"', setup_page.text)
+        self.assertTrue(_extract_csrf(setup_page.text))
+        set_cookie = setup_page.headers.get("set-cookie", "")
+        self.assertIn(f"{SETUP_COOKIE_NAME}=", set_cookie)
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("SameSite=lax", set_cookie)
+
+    def test_setup_validation_csrf_success_and_subsequent_login(self) -> None:
+        # Missing nonce cookie -> 403.
+        no_nonce = self.client.post(
+            "/setup",
+            data={
+                "csrf_token": "0" * 64,
+                "password": "valid-password-1234",
+                "confirm": "valid-password-1234",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(no_nonce.status_code, 403)
+
+        setup_page = self.client.get("/setup")
+        self.assertEqual(setup_page.status_code, 200)
+        csrf = _extract_csrf(setup_page.text)
+
+        # Bad HMAC -> 403.
+        bad_hmac = self.client.post(
+            "/setup",
+            data={
+                "csrf_token": "0" * 64,
+                "password": "valid-password-1234",
+                "confirm": "valid-password-1234",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(bad_hmac.status_code, 403)
+
+        # Setup CSRF failures must never write audit rows (prevents unauthenticated log spam).
+        csrf_audits = self.conn.execute(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'csrf.rejected'"
+        ).fetchone()[0]
+        self.assertEqual(csrf_audits, 0)
+
+        # Weak passwords rejected with rule named.
+        weak_cases = [
+            ("short12345", "12"),
+            (" " * 12, "whitespace"),
+            ("a" * 1025, "1024"),
+        ]
+        for bad_pw, expected_rule in weak_cases:
+            with self.subTest(expected_rule=expected_rule):
+                resp = self.client.post(
+                    "/setup",
+                    data={"csrf_token": csrf, "password": bad_pw, "confirm": bad_pw},
+                    follow_redirects=False,
+                )
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn(expected_rule, resp.text.lower())
+
+        # Mismatched confirmation -> 400.
+        mismatch = self.client.post(
+            "/setup",
+            data={
+                "csrf_token": csrf,
+                "password": "valid-password-1234",
+                "confirm": "different-password-1",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(mismatch.status_code, 400)
+        self.assertIn("match", mismatch.text.lower())
+
+        # Valid setup succeeds: 303 -> /, session cookie set, credential & audit row exist.
+        pw = "initial-admin-password-42"
+        ok = self.client.post(
+            "/setup",
+            data={"csrf_token": csrf, "password": pw, "confirm": pw},
+            follow_redirects=False,
+        )
+        self.assertEqual(ok.status_code, 303)
+        self.assertEqual(ok.headers["location"], "/")
+        self.assertIn(f"{SESSION_COOKIE_NAME}=", ok.headers.get("set-cookie", ""))
+
+        cred_count = self.conn.execute("SELECT COUNT(*) FROM admin_credentials").fetchone()[0]
+        self.assertEqual(cred_count, 1)
+        audit = self.conn.execute(
+            "SELECT actor, action, target FROM audit_log WHERE action = 'admin.setup'"
+        ).fetchone()
+        self.assertIsNotNone(audit)
+        self.assertEqual(audit["actor"], PANEL_ACTOR)
+
+        # Session cookie works on dashboard.
+        dash = self.client.get("/")
+        self.assertEqual(dash.status_code, 200)
+        self.assertNotIn("Initial setup is not complete", dash.text)
+
+        # After setup: GET /setup returns 404, repeat POST /setup returns 403.
+        self.assertEqual(self.client.get("/setup", follow_redirects=False).status_code, 404)
+        repeat = self.client.post(
+            "/setup",
+            data={"csrf_token": csrf, "password": pw, "confirm": pw},
+            follow_redirects=False,
+        )
+        self.assertEqual(repeat.status_code, 403)
+
+        # Fresh client can log in with the new password; wrong password fails and throttles.
+        with TestClient(self.app) as fresh_client:
+            for _ in range(3):
+                bad_login = fresh_client.post(
+                    "/login", data={"password": "wrong-password-123"}, follow_redirects=False
+                )
+                self.assertEqual(bad_login.status_code, 401)
+            self.assertEqual(self.sleeps, [0.5])
+
+            good_login = fresh_client.post(
+                "/login", data={"password": pw}, follow_redirects=False
+            )
+            self.assertEqual(good_login.status_code, 303)
+            self.assertEqual(good_login.headers["location"], "/")
+            self.assertEqual(fresh_client.get("/api/status").status_code, 200)
+
+    def test_concurrent_setup_allows_exactly_one_winner(self) -> None:
+        import aibot.panel.app as app_mod
+
+        real_hash = app_mod.hash_password
+        barrier = threading.Barrier(2, timeout=5.0)
+
+        def _synchronized_hash(password: str) -> str:
+            barrier.wait()
+            return real_hash(password, n=1024, r=8, p=1)
+
+        async def _run_race() -> list[httpx.Response]:
+            transport = httpx.ASGITransport(app=self.app)
+            async with (
+                httpx.AsyncClient(transport=transport, base_url="http://testserver") as c1,
+                httpx.AsyncClient(transport=transport, base_url="http://testserver") as c2,
+            ):
+                r1 = await c1.get("/setup")
+                r2 = await c2.get("/setup")
+                csrf1 = _extract_csrf(r1.text)
+                csrf2 = _extract_csrf(r2.text)
+                with mock.patch.object(app_mod, "hash_password", side_effect=_synchronized_hash):
+                    return list(
+                        await asyncio.gather(
+                            c1.post(
+                                "/setup",
+                                data={
+                                    "csrf_token": csrf1,
+                                    "password": "race-winner-password-1",
+                                    "confirm": "race-winner-password-1",
+                                },
+                                follow_redirects=False,
+                            ),
+                            c2.post(
+                                "/setup",
+                                data={
+                                    "csrf_token": csrf2,
+                                    "password": "race-winner-password-2",
+                                    "confirm": "race-winner-password-2",
+                                },
+                                follow_redirects=False,
+                            ),
+                        )
+                    )
+
+        responses = asyncio.run(_run_race())
+        statuses = sorted(r.status_code for r in responses)
+        self.assertEqual(statuses, [303, 409])
+
+        loser = next(r for r in responses if r.status_code == 409)
+        self.assertIn("setup already completed", loser.text.lower())
+        self.assertIn('href="/login"', loser.text)
+
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM admin_credentials").fetchone()[0],
+            1,
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'admin.setup'"
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_cli_set_password_and_reset_password_affect_live_panel(self) -> None:
+        # Complete setup through HTTP first.
+        setup_page = self.client.get("/setup")
+        csrf = _extract_csrf(setup_page.text)
+        pw1 = "original-panel-password-1"
+        self.assertEqual(
+            self.client.post(
+                "/setup",
+                data={"csrf_token": csrf, "password": pw1, "confirm": pw1},
+                follow_redirects=False,
+            ).status_code,
+            303,
+        )
+        self.assertEqual(self.client.get("/api/status").status_code, 200)
+
+        repo_root = Path(__file__).resolve().parent.parent
+        cli_env = os.environ.copy()
+        for k in list(cli_env):
+            if k.startswith("AIBOT_") or k == "DISCORD_TOKEN":
+                del cli_env[k]
+        cli_env["AIBOT_DB_PATH"] = str(self.db_path)
+
+        # Rotate password via CLI --stdin: existing session revoked, old password fails, new works.
+        pw2 = "rotated-panel-password-2"
+        rot = subprocess.run(
+            [sys.executable, "-m", "aibot", "admin", "set-password", "--stdin"],
+            cwd=repo_root,
+            env=cli_env,
+            input=f"{pw2}\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(rot.returncode, 0, msg=rot.stderr)
+        self.assertEqual(self.client.get("/api/status").status_code, 401)
+        self.assertEqual(
+            self.client.post("/login", data={"password": pw1}, follow_redirects=False).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post("/login", data={"password": pw2}, follow_redirects=False).status_code,
+            303,
+        )
+        self.assertEqual(self.client.get("/api/status").status_code, 200)
+
+        # Reset without --force exits 1 and leaves session & login working.
+        dry = subprocess.run(
+            [sys.executable, "-m", "aibot", "admin", "reset-password"],
+            cwd=repo_root,
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(dry.returncode, 1)
+        self.assertEqual(self.client.get("/api/status").status_code, 200)
+
+        old_session_cookie = self.client.cookies.get(SESSION_COOKIE_NAME)
+        self.assertTrue(old_session_cookie)
+
+        # Reset with --force removes row, revokes sessions, and returns panel to setup mode.
+        reset = subprocess.run(
+            [sys.executable, "-m", "aibot", "admin", "reset-password", "--force"],
+            cwd=repo_root,
+            env=cli_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(reset.returncode, 0, msg=reset.stderr)
+
+        for path in ("/", "/login"):
+            redir = self.client.get(path, follow_redirects=False)
+            self.assertEqual(redir.status_code, 303)
+            self.assertEqual(redir.headers["location"], "/setup")
+        self.assertEqual(self.client.get("/setup").status_code, 200)
+
+        # Re-run setup, then confirm the pre-reset session cookie returns 401.
+        with TestClient(self.app) as resetup_client:
+            re_setup_page = resetup_client.get("/setup")
+            self.assertEqual(re_setup_page.status_code, 200)
+            re_csrf = _extract_csrf(re_setup_page.text)
+            pw3 = "post-reset-panel-password-3"
+            re_done = resetup_client.post(
+                "/setup",
+                data={"csrf_token": re_csrf, "password": pw3, "confirm": pw3},
+                follow_redirects=False,
+            )
+            self.assertEqual(re_done.status_code, 303)
+            self.assertEqual(resetup_client.get("/api/status").status_code, 200)
+
+        with TestClient(self.app) as stale_client:
+            stale_client.cookies.set(SESSION_COOKIE_NAME, old_session_cookie)
+            self.assertEqual(stale_client.get("/api/status").status_code, 401)
+
+    def test_setup_csrf_cross_client_missing_field_and_post_after_configured(self) -> None:
+        # Client A's nonce cookie with client B's CSRF token is rejected without auditing.
+        with TestClient(self.app) as client_a, TestClient(self.app) as client_b:
+            page_a = client_a.get("/setup")
+            page_b = client_b.get("/setup")
+            self.assertEqual(page_a.status_code, 200)
+            self.assertEqual(page_b.status_code, 200)
+            csrf_b = _extract_csrf(page_b.text)
+
+            cross = client_a.post(
+                "/setup",
+                data={
+                    "csrf_token": csrf_b,
+                    "password": "valid-password-1234",
+                    "confirm": "valid-password-1234",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(cross.status_code, 403)
+
+            # Setup POST with a valid nonce and a missing csrf_token field is rejected.
+            missing_field = client_a.post(
+                "/setup",
+                data={
+                    "password": "valid-password-1234",
+                    "confirm": "valid-password-1234",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(missing_field.status_code, 403)
+
+            csrf_audits = self.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'csrf.rejected'"
+            ).fetchone()[0]
+            self.assertEqual(csrf_audits, 0)
+
+            # Complete setup with client B's matching nonce and token.
+            done = client_b.post(
+                "/setup",
+                data={
+                    "csrf_token": csrf_b,
+                    "password": "valid-password-1234",
+                    "confirm": "valid-password-1234",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(done.status_code, 303)
+
+        # Setup POST after a credential exists returns 403 even without the nonce cookie.
+        with TestClient(self.app) as no_cookie_client:
+            self.assertNotIn(SETUP_COOKIE_NAME, no_cookie_client.cookies)
+            after_done = no_cookie_client.post(
+                "/setup",
+                data={
+                    "password": "another-password-5678",
+                    "confirm": "another-password-5678",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(after_done.status_code, 403)
+
+    def test_setup_busy_db_returns_503_and_rolls_back_credential_on_session_failure(self) -> None:
+        import aibot.panel.app as app_mod
+
+        setup_page = self.client.get("/setup")
+        self.assertEqual(setup_page.status_code, 200)
+        csrf = _extract_csrf(setup_page.text)
+
+        # Busy DB during needs_setup check on GET /setup returns 503, not 500.
+        with mock.patch.object(
+            app_mod,
+            "needs_setup",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            busy_get = self.client.get("/setup", follow_redirects=False)
+            self.assertEqual(busy_get.status_code, 503)
+            self.assertIn("unavailable", busy_get.text.lower())
+            self.assertNotIn("Traceback", busy_get.text)
+
+            busy_post = self.client.post(
+                "/setup",
+                data={
+                    "csrf_token": csrf,
+                    "password": "valid-password-1234",
+                    "confirm": "valid-password-1234",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(busy_post.status_code, 503)
+            self.assertNotIn("Traceback", busy_post.text)
+
+        # Busy DB during set_credential returns 503, not 500, and leaves no credential.
+        with mock.patch.object(
+            app_mod,
+            "set_credential",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            busy_cred = self.client.post(
+                "/setup",
+                data={
+                    "csrf_token": csrf,
+                    "password": "valid-password-1234",
+                    "confirm": "valid-password-1234",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(busy_cred.status_code, 503)
+            self.assertNotIn("Traceback", busy_cred.text)
+        self.assertTrue(needs_setup(self.conn))
+
+        # Busy DB during create_session returns 503 and rolls back the credential + setup audit.
+        with mock.patch.object(
+            app_mod,
+            "create_session",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            busy_sess = self.client.post(
+                "/setup",
+                data={
+                    "csrf_token": csrf,
+                    "password": "valid-password-1234",
+                    "confirm": "valid-password-1234",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(busy_sess.status_code, 503)
+            self.assertNotIn("Traceback", busy_sess.text)
+
+        self.assertTrue(needs_setup(self.conn))
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM admin_credentials").fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'admin.setup'"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_generated_session_secret_reused_across_two_create_app_calls(self) -> None:
+        fresh_db = Path(self._tmpdir.name) / "shared_secret.db"
+        init_conn = self._connect_panel(fresh_db)
+        try:
+            migrate(init_conn)
+            seed_features(init_conn, MANIFESTS)
+        finally:
+            init_conn.close()
+
+        cfg = Config(
+            env="test",
+            db_path=fresh_db,
+            guild_id=None,
+            discord_token=None,
+            log_level="INFO",
+            session_secret=None,
+        )
+
+        app1 = self._create_app(cfg, now_fn=self.clock)
+        with TestClient(app1) as client1:
+            row1 = app1.state.db_conn.execute(
+                "SELECT value_json FROM config WHERE key = ?",
+                (SESSION_SECRET_CONFIG_KEY,),
+            ).fetchone()
+            self.assertIsNotNone(row1)
+            secret1 = json.loads(row1["value_json"])
+
+            setup_page = client1.get("/setup")
+            self.assertEqual(setup_page.status_code, 200)
+            csrf = _extract_csrf(setup_page.text)
+            done = client1.post(
+                "/setup",
+                data={
+                    "csrf_token": csrf,
+                    "password": "reused-secret-password-1",
+                    "confirm": "reused-secret-password-1",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(done.status_code, 303)
+            session_cookie = client1.cookies.get(SESSION_COOKIE_NAME)
+            self.assertTrue(session_cookie)
+
+        app2 = self._create_app(cfg, now_fn=self.clock)
+        with TestClient(app2) as client2:
+            row2 = app2.state.db_conn.execute(
+                "SELECT value_json FROM config WHERE key = ?",
+                (SESSION_SECRET_CONFIG_KEY,),
+            ).fetchone()
+            self.assertIsNotNone(row2)
+            self.assertEqual(json.loads(row2["value_json"]), secret1)
+
+            client2.cookies.set(SESSION_COOKIE_NAME, session_cookie)
+            self.assertEqual(client2.get("/api/status").status_code, 200)
 
 
 if __name__ == "__main__":

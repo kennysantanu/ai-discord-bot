@@ -53,12 +53,12 @@ class TestCli(unittest.TestCase):
             db_path = Path(tmpdir) / "aibot.db"
             first = self._run_cli("migrate", env_overrides={"AIBOT_DB_PATH": str(db_path)})
             self.assertEqual(first.returncode, 0, msg=first.stderr)
-            self.assertEqual(first.stdout.strip(), "migrated=[1, 2, 3] features=1 version=3")
+            self.assertEqual(first.stdout.strip(), "migrated=[1, 2, 3, 4] features=1 version=4")
             self.assertEqual(first.stderr, "")
 
             second = self._run_cli("migrate", env_overrides={"AIBOT_DB_PATH": str(db_path)})
             self.assertEqual(second.returncode, 0, msg=second.stderr)
-            self.assertEqual(second.stdout.strip(), "migrated=[] features=1 version=3")
+            self.assertEqual(second.stdout.strip(), "migrated=[] features=1 version=4")
             self.assertEqual(second.stderr, "")
 
     def test_migrate_error_exits_one_without_traceback(self) -> None:
@@ -68,64 +68,195 @@ class TestCli(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("AIBOT_ENV", result.stderr)
 
-    def test_run_panel_requires_hash_and_session_secret(self) -> None:
-        missing_both = self._run_cli("run", "panel")
-        self.assertEqual(missing_both.returncode, 1)
-        self.assertEqual(missing_both.stdout, "")
-        self.assertNotIn("Traceback", missing_both.stderr)
-        self.assertIn("AIBOT_ADMIN_PASSWORD_HASH", missing_both.stderr)
-        self.assertIn("AIBOT_SESSION_SECRET", missing_both.stderr)
+    def test_run_panel_starts_without_env_secrets_and_hash_password_removed(self) -> None:
+        # hash-password subcommand is gone.
+        removed = self._run_cli("admin", "hash-password")
+        self.assertEqual(removed.returncode, 2)
 
-        missing_secret = self._run_cli(
-            "run",
-            "panel",
-            env_overrides={"AIBOT_ADMIN_PASSWORD_HASH": "scrypt:16384:8:1:aa:bb"},
-        )
-        self.assertEqual(missing_secret.returncode, 1)
-        self.assertIn("AIBOT_SESSION_SECRET", missing_secret.stderr)
+        # run panel requires neither admin password nor session secret in env.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "panel.db"
+            called: dict[str, object] = {}
 
-        missing_hash = self._run_cli(
-            "run",
-            "panel",
-            env_overrides={"AIBOT_SESSION_SECRET": "test-secret"},
-        )
-        self.assertEqual(missing_hash.returncode, 1)
-        self.assertIn("AIBOT_ADMIN_PASSWORD_HASH", missing_hash.stderr)
+            def _fake_run_panel(cfg: Config, _conn: object) -> int:
+                called["cfg"] = cfg
+                return 0
 
-    def test_admin_hash_password_refuses_non_tty_without_stdin_flag(self) -> None:
-        result = self._run_cli("admin", "hash-password", stdin_input="secret\n")
+            with (
+                mock.patch.dict(os.environ, {"AIBOT_DB_PATH": str(db_path)}, clear=True),
+                mock.patch("aibot.panel.runner.run_panel", side_effect=_fake_run_panel),
+            ):
+                rc = cli_mod.main(["run", "panel"])
+            self.assertEqual(rc, 0)
+            cfg = called["cfg"]
+            assert isinstance(cfg, Config)
+            self.assertIsNone(cfg.session_secret)
+
+    def test_admin_set_password_refuses_non_tty_without_stdin_flag(self) -> None:
+        result = self._run_cli("admin", "set-password", stdin_input="long-valid-password-1\n")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, "")
         self.assertIn("--stdin", result.stderr)
 
-    def test_admin_hash_password_with_stdin_prints_verifiable_hash(self) -> None:
-        from aibot.panel.auth import verify_password
+    def test_admin_set_password_stdin_sets_rotates_revokes_and_validates_policy(self) -> None:
+        from aibot.panel.auth import create_session, validate_session, verify_credential
 
-        result = self._run_cli("admin", "hash-password", "--stdin", stdin_input="my-pass-123\n")
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(result.stderr, "")
-        hashed = result.stdout.strip()
-        self.assertTrue(hashed.startswith("scrypt:"))
-        self.assertNotIn("$", hashed)
-        self.assertEqual(len(hashed.split(":")), 6)
-        self.assertTrue(verify_password("my-pass-123", hashed))
-        self.assertFalse(verify_password("wrong-pass", hashed))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "aibot.db"
+            env = {"AIBOT_DB_PATH": str(db_path)}
 
-    def test_admin_hash_password_tty_uses_getpass(self) -> None:
-        from aibot.panel.auth import verify_password
+            # Reject weak password with rule name.
+            weak = self._run_cli(
+                "admin", "set-password", "--stdin", env_overrides=env, stdin_input="too-short\n"
+            )
+            self.assertEqual(weak.returncode, 1)
+            self.assertIn("12", weak.stderr)
 
-        out = io.StringIO()
-        fake_stdin = mock.MagicMock()
-        fake_stdin.isatty.return_value = True
-        with (
-            mock.patch.object(sys, "stdin", fake_stdin),
-            mock.patch.object(sys, "stdout", out),
-            mock.patch.object(cli_mod.getpass, "getpass", return_value="tty-secret"),
-        ):
-            rc = cli_mod.main(["admin", "hash-password"])
-        self.assertEqual(rc, 0)
-        hashed = out.getvalue().strip()
-        self.assertTrue(verify_password("tty-secret", hashed))
+            whitespace = self._run_cli(
+                "admin", "set-password", "--stdin", env_overrides=env, stdin_input="            \n"
+            )
+            self.assertEqual(whitespace.returncode, 1)
+            self.assertIn("whitespace", whitespace.stderr)
+
+            # Set initial password via --stdin; does not echo password.
+            pw1 = "first-admin-password-123"
+            first = self._run_cli(
+                "admin",
+                "set-password",
+                "--stdin",
+                env_overrides=env,
+                stdin_input=f"{pw1}\nignored-second-line\n",
+            )
+            self.assertEqual(first.returncode, 0, msg=first.stderr)
+            self.assertEqual(first.stderr, "")
+            self.assertNotIn(pw1, first.stdout)
+            self.assertEqual(len(first.stdout.strip().splitlines()), 1)
+
+            conn = connect(db_path)
+            try:
+                self.assertTrue(verify_credential(conn, pw1))
+                tok = create_session(conn, "sess-secret")
+                self.assertTrue(validate_session(conn, "sess-secret", tok))
+            finally:
+                conn.close()
+
+            # Rotate via --stdin: old password fails, new works, sessions revoked.
+            pw2 = "second-admin-password-456"
+            second = self._run_cli(
+                "admin", "set-password", "--stdin", env_overrides=env, stdin_input=f"{pw2}\n"
+            )
+            self.assertEqual(second.returncode, 0, msg=second.stderr)
+            self.assertNotIn(pw2, second.stdout)
+
+            conn = connect(db_path)
+            try:
+                self.assertFalse(verify_credential(conn, pw1))
+                self.assertTrue(verify_credential(conn, pw2))
+                self.assertFalse(validate_session(conn, "sess-secret", tok))
+                audits = conn.execute(
+                    "SELECT actor, action FROM audit_log WHERE action = 'admin.password.set'"
+                ).fetchall()
+                self.assertEqual(len(audits), 2)
+                self.assertTrue(all(r["actor"] == "cli" for r in audits))
+            finally:
+                conn.close()
+
+    def test_admin_set_password_tty_prompts_twice_and_checks_confirmation(self) -> None:
+        from aibot.panel.auth import verify_credential
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "tty.db"
+            fake_stdin = mock.MagicMock()
+            fake_stdin.isatty.return_value = True
+
+            # Mismatched confirmation fails without writing DB.
+            err = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"AIBOT_DB_PATH": str(db_path)}, clear=False),
+                mock.patch.object(sys, "stdin", fake_stdin),
+                mock.patch.object(sys, "stderr", err),
+                mock.patch.object(
+                    cli_mod.getpass,
+                    "getpass",
+                    side_effect=["tty-password-1234", "different-password-1"],
+                ),
+            ):
+                rc_bad = cli_mod.main(["admin", "set-password"])
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("do not match", err.getvalue())
+
+            # Matching confirmation succeeds.
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"AIBOT_DB_PATH": str(db_path)}, clear=False),
+                mock.patch.object(sys, "stdin", fake_stdin),
+                mock.patch.object(sys, "stdout", out),
+                mock.patch.object(
+                    cli_mod.getpass,
+                    "getpass",
+                    side_effect=["tty-password-1234", "tty-password-1234"],
+                ),
+            ):
+                rc_ok = cli_mod.main(["admin", "set-password"])
+            self.assertEqual(rc_ok, 0)
+            self.assertNotIn("tty-password-1234", out.getvalue())
+            conn = connect(db_path)
+            try:
+                self.assertTrue(verify_credential(conn, "tty-password-1234"))
+            finally:
+                conn.close()
+
+    def test_admin_reset_password_dry_run_and_force(self) -> None:
+        from aibot.panel.auth import create_session, needs_setup, validate_session, verify_credential
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "reset.db"
+            env = {"AIBOT_DB_PATH": str(db_path)}
+
+            pw = "password-before-reset-123"
+            setup_res = self._run_cli(
+                "admin", "set-password", "--stdin", env_overrides=env, stdin_input=f"{pw}\n"
+            )
+            self.assertEqual(setup_res.returncode, 0, msg=setup_res.stderr)
+
+            conn = connect(db_path)
+            try:
+                tok = create_session(conn, "sess-secret")
+            finally:
+                conn.close()
+
+            # Without --force: exits 1, explains what it would do, changes nothing.
+            dry = self._run_cli("admin", "reset-password", env_overrides=env)
+            self.assertEqual(dry.returncode, 1)
+            self.assertEqual(dry.stdout, "")
+            self.assertIn("--force", dry.stderr)
+            self.assertIn("setup", dry.stderr.lower())
+
+            conn = connect(db_path)
+            try:
+                self.assertFalse(needs_setup(conn))
+                self.assertTrue(verify_credential(conn, pw))
+                self.assertTrue(validate_session(conn, "sess-secret", tok))
+            finally:
+                conn.close()
+
+            # With --force: removes credential, revokes sessions, reports setup mode.
+            forced = self._run_cli("admin", "reset-password", "--force", env_overrides=env)
+            self.assertEqual(forced.returncode, 0, msg=forced.stderr)
+            self.assertIn("setup", forced.stdout.lower())
+
+            conn = connect(db_path)
+            try:
+                self.assertTrue(needs_setup(conn))
+                self.assertFalse(verify_credential(conn, pw))
+                self.assertFalse(validate_session(conn, "sess-secret", tok))
+                audit = conn.execute(
+                    "SELECT actor, action FROM audit_log WHERE action = 'admin.password.reset'"
+                ).fetchone()
+                self.assertIsNotNone(audit)
+                self.assertEqual(audit["actor"], "cli")
+            finally:
+                conn.close()
 
     def test_run_bot_without_discord_token_exits_one_with_config_error(self) -> None:
         result = self._run_cli("run", "bot", env_overrides={"AIBOT_GUILD_ID": "123456"})

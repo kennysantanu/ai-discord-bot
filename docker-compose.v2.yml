@@ -37,8 +37,7 @@ services:
       AIBOT_DB_PATH: ${AIBOT_DB_PATH:-/app/data/aibot.db}
       AIBOT_ENV: ${AIBOT_ENV:-prod}
       AIBOT_LOG_LEVEL: ${AIBOT_LOG_LEVEL:-INFO}
-      AIBOT_ADMIN_PASSWORD_HASH: ${AIBOT_ADMIN_PASSWORD_HASH:?AIBOT_ADMIN_PASSWORD_HASH is required}
-      AIBOT_SESSION_SECRET: ${AIBOT_SESSION_SECRET:?AIBOT_SESSION_SECRET is required}
+      AIBOT_SESSION_SECRET: ${AIBOT_SESSION_SECRET:-}
       # Listen on all container interfaces so Docker's loopback port map reaches uvicorn.
       AIBOT_PANEL_HOST: "0.0.0.0"
       AIBOT_PANEL_PORT: ${AIBOT_PANEL_PORT:-8080}

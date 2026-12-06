@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import json
 import secrets
 import sqlite3
+import time
 
-from aibot.core.db import transaction
+from aibot.core.db import DatabaseError, transaction
 
 SCRYPT_N = 16384
 SCRYPT_R = 8
@@ -23,8 +26,17 @@ SCRYPT_MAX_PR = 1 << 20
 
 PANEL_ACTOR = "admin"
 
+MIN_PASSWORD_LENGTH = 12
+MAX_PASSWORD_LENGTH = 1024
+
 SESSION_COOKIE_NAME = "aibot_session"
 PROD_SESSION_COOKIE_NAME = "__Host-aibot_session"
+SETUP_COOKIE_NAME = "aibot_setup"
+SETUP_NONCE_BYTES = 32
+SESSION_SECRET_CONFIG_KEY = "session_secret"
+SESSION_SECRET_BYTES = 32
+SESSION_SECRET_RETRY_ATTEMPTS = 3
+SESSION_SECRET_RETRY_DELAY_SECONDS = 0.5
 SESSION_TTL = timedelta(hours=12)
 SESSION_IDLE_TTL = timedelta(hours=2)
 SESSION_TOUCH_INTERVAL = timedelta(seconds=60)
@@ -34,6 +46,26 @@ LOGIN_WINDOW = timedelta(minutes=15)
 LOGIN_FAILURE_RETENTION = timedelta(hours=24)
 LOGIN_DELAY_CAP_SECONDS = 5.0
 LOGIN_DELAY_SCHEDULE: tuple[float, ...] = (0.0, 0.0, 0.5, 1.0, 2.0, 4.0)
+
+
+class PasswordPolicyError(ValueError):
+    """Raised when a password violates the admin password policy."""
+
+
+def validate_password_policy(password: str) -> None:
+    """Validate that ``password`` meets the admin password policy."""
+    if not isinstance(password, str):
+        raise PasswordPolicyError("Password must be a string.")
+    if not password or not password.strip():
+        raise PasswordPolicyError("Password must not be whitespace only.")
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise PasswordPolicyError(
+            f"Password must be at least {MIN_PASSWORD_LENGTH} characters."
+        )
+    if len(password) > MAX_PASSWORD_LENGTH:
+        raise PasswordPolicyError(
+            f"Password must be at most {MAX_PASSWORD_LENGTH} characters."
+        )
 
 
 def session_cookie_name(env: str) -> str:
@@ -165,6 +197,254 @@ def verify_csrf(secret: str, session_token: str, submitted: str | None) -> bool:
         return False
     expected = csrf_token(secret, session_token)
     return hmac.compare_digest(expected.encode("utf-8"), submitted.encode("utf-8"))
+
+
+def setup_csrf_token(secret: str, nonce: str) -> str:
+    """Derive the setup-form CSRF token ``HMAC(secret, 'setup:' + nonce)``."""
+    return hmac.new(
+        secret.encode("utf-8"),
+        f"setup:{nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def verify_setup_csrf(secret: str, nonce: str | None, submitted: str | None) -> bool:
+    """Verify a submitted setup CSRF token in constant time."""
+    if (
+        not nonce
+        or not submitted
+        or not isinstance(nonce, str)
+        or not isinstance(submitted, str)
+    ):
+        return False
+    expected = setup_csrf_token(secret, nonce)
+    return hmac.compare_digest(expected.encode("utf-8"), submitted.encode("utf-8"))
+
+
+def needs_setup(conn: sqlite3.Connection) -> bool:
+    """Return True when no admin credential row exists yet."""
+    row = conn.execute("SELECT 1 FROM admin_credentials WHERE id = 1").fetchone()
+    return row is None
+
+
+def get_credential_hash(conn: sqlite3.Connection) -> str | None:
+    """Return the stored scrypt password hash, or None when not configured."""
+    row = conn.execute(
+        "SELECT password_hash FROM admin_credentials WHERE id = 1"
+    ).fetchone()
+    if row is None:
+        return None
+    return str(row["password_hash"])
+
+
+def create_credential(
+    conn: sqlite3.Connection,
+    password: str,
+    *,
+    actor: str = PANEL_ACTOR,
+    now: datetime | None = None,
+    n: int = SCRYPT_N,
+    r: int = SCRYPT_R,
+    p: int = SCRYPT_P,
+    _precomputed_hash: str | None = None,
+) -> bool:
+    """Insert the initial admin credential atomically; return whether this caller won."""
+    return set_credential(
+        conn,
+        password,
+        actor=actor,
+        overwrite=False,
+        now=now,
+        n=n,
+        r=r,
+        p=p,
+        _precomputed_hash=_precomputed_hash,
+    )
+
+
+def set_credential(
+    conn: sqlite3.Connection,
+    password: str,
+    *,
+    actor: str,
+    overwrite: bool = False,
+    now: datetime | None = None,
+    n: int = SCRYPT_N,
+    r: int = SCRYPT_R,
+    p: int = SCRYPT_P,
+    _precomputed_hash: str | None = None,
+) -> bool:
+    """Validate, hash, and write the single admin credential row inside one transaction.
+
+    When ``overwrite=True``, upserts the credential row, revokes all active
+    sessions, and records an ``admin.password.set`` audit event. When
+    ``overwrite=False``, inserts only if no credential row exists yet (returning
+    ``False`` on conflict) and records an ``admin.setup`` audit event.
+    """
+    validate_password_policy(password)
+    password_hash = (
+        _precomputed_hash
+        if _precomputed_hash is not None
+        else hash_password(password, n=n, r=r, p=p)
+    )
+    now_iso = _utc_iso(_now_utc(now))
+    try:
+        with transaction(conn):
+            if overwrite:
+                existed = (
+                    conn.execute(
+                        "SELECT 1 FROM admin_credentials WHERE id = 1"
+                    ).fetchone()
+                    is not None
+                )
+                conn.execute(
+                    "INSERT INTO admin_credentials (id, password_hash, created_at, updated_at) "
+                    "VALUES (1, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "password_hash = excluded.password_hash, "
+                    "updated_at = excluded.updated_at",
+                    (password_hash, now_iso, now_iso),
+                )
+                revoked = max(0, conn.execute("DELETE FROM admin_sessions").rowcount)
+                conn.execute(
+                    "INSERT INTO audit_log (at, actor, action, target, change_json) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        now_iso,
+                        actor,
+                        "admin.password.set",
+                        "admin_credentials",
+                        json.dumps(
+                            {"rotated": existed, "sessions_revoked": revoked},
+                            sort_keys=True,
+                        ),
+                    ),
+                )
+                return True
+
+            cursor = conn.execute(
+                "INSERT INTO admin_credentials (id, password_hash, created_at, updated_at) "
+                "VALUES (1, ?, ?, ?) "
+                "ON CONFLICT(id) DO NOTHING",
+                (password_hash, now_iso, now_iso),
+            )
+            if cursor.rowcount != 1:
+                return False
+            conn.execute(
+                "INSERT INTO audit_log (at, actor, action, target, change_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    now_iso,
+                    actor,
+                    "admin.setup",
+                    "admin_credentials",
+                    json.dumps({"event": "setup"}, sort_keys=True),
+                ),
+            )
+            return True
+    except sqlite3.IntegrityError as exc:
+        raise DatabaseError(
+            f"Could not save admin credential (database integrity error: {exc})"
+        ) from exc
+
+
+def verify_credential(conn: sqlite3.Connection, password: str) -> bool:
+    """Verify ``password`` against the stored admin credential row."""
+    encoded = get_credential_hash(conn)
+    if encoded is None:
+        return False
+    return verify_password(password, encoded)
+
+
+def delete_credential(
+    conn: sqlite3.Connection,
+    *,
+    actor: str,
+    now: datetime | None = None,
+) -> bool:
+    """Delete the admin credential row, revoke all sessions, and record an audit event."""
+    now_iso = _utc_iso(_now_utc(now))
+    with transaction(conn):
+        cursor = conn.execute("DELETE FROM admin_credentials WHERE id = 1")
+        existed = cursor.rowcount > 0
+        revoked = max(0, conn.execute("DELETE FROM admin_sessions").rowcount)
+        conn.execute(
+            "INSERT INTO audit_log (at, actor, action, target, change_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                now_iso,
+                actor,
+                "admin.password.reset",
+                "admin_credentials",
+                json.dumps(
+                    {"existed": existed, "sessions_revoked": revoked}, sort_keys=True
+                ),
+            ),
+        )
+        return existed
+
+
+def revoke_all_sessions(conn: sqlite3.Connection) -> int:
+    """Delete all rows from ``admin_sessions`` and return the count removed."""
+    with transaction(conn):
+        cursor = conn.execute("DELETE FROM admin_sessions")
+        return max(0, cursor.rowcount)
+
+
+def load_or_create_session_secret(
+    conn: sqlite3.Connection,
+    env_secret: str | None = None,
+    *,
+    max_attempts: int = SESSION_SECRET_RETRY_ATTEMPTS,
+    retry_delay: float = SESSION_SECRET_RETRY_DELAY_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[str, bool]:
+    """Return ``(session_secret, generated)``.
+
+    A non-empty ``env_secret`` wins and is never persisted to SQLite. Otherwise
+    read ``session_secret`` from the ``config`` table, generating and upserting
+    32 random bytes as hex on first run. Retries bounded times on SQLite lock
+    contention before raising a clear ``RuntimeError``.
+    """
+    if env_secret:
+        return env_secret, False
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with transaction(conn):
+                row = conn.execute(
+                    "SELECT value_json FROM config WHERE key = ?",
+                    (SESSION_SECRET_CONFIG_KEY,),
+                ).fetchone()
+                if row is not None:
+                    try:
+                        parsed = json.loads(row["value_json"])
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, str) and parsed:
+                        return parsed, False
+
+                generated = secrets.token_bytes(SESSION_SECRET_BYTES).hex()
+                conn.execute(
+                    "INSERT INTO config (key, value_json) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                    (SESSION_SECRET_CONFIG_KEY, json.dumps(generated)),
+                )
+                return generated, True
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "locked" not in msg and "busy" not in msg:
+                raise
+            if attempt >= max_attempts:
+                raise RuntimeError(
+                    "Panel startup failed: database remained locked while loading or "
+                    f"generating session secret after {max_attempts} attempts"
+                ) from exc
+            sleep_fn(retry_delay)
+
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _is_session_expired(

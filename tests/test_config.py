@@ -19,7 +19,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.log_level, "INFO")
         self.assertEqual(cfg.panel_host, "127.0.0.1")
         self.assertEqual(cfg.panel_port, 8080)
-        self.assertIsNone(cfg.admin_password_hash)
+        self.assertFalse(hasattr(cfg, "admin_password_hash"))
         self.assertIsNone(cfg.session_secret)
 
     def test_env_parsing_and_whitespace_stripping(self) -> None:
@@ -32,7 +32,7 @@ class TestConfig(unittest.TestCase):
                 "AIBOT_LOG_LEVEL": " debug ",
                 "AIBOT_PANEL_HOST": " 0.0.0.0 ",
                 "AIBOT_PANEL_PORT": " 9090 ",
-                "AIBOT_ADMIN_PASSWORD_HASH": " scrypt:abc ",
+                "AIBOT_SESSION_SECRET": " sess-secret-123 ",
             }
         )
         self.assertEqual(cfg.env, "prod")
@@ -46,10 +46,10 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.log_level, "DEBUG")
         self.assertEqual(cfg.panel_host, "0.0.0.0")
         self.assertEqual(cfg.panel_port, 9090)
-        self.assertIsInstance(cfg.admin_password_hash, Secret)
-        assert cfg.admin_password_hash is not None
-        self.assertEqual(cfg.admin_password_hash.reveal(), "scrypt:abc")
-        self.assertEqual(cfg.admin_password_hash, Secret("scrypt:abc"))
+        self.assertIsInstance(cfg.session_secret, Secret)
+        assert cfg.session_secret is not None
+        self.assertEqual(cfg.session_secret.reveal(), "sess-secret-123")
+        self.assertEqual(cfg.session_secret, Secret("sess-secret-123"))
 
     def test_invalid_env_rejected(self) -> None:
         for bad in ("staging", "", "   ", "DEV"):
@@ -96,53 +96,42 @@ class TestConfig(unittest.TestCase):
         self.assertIsInstance(cfg, Config)
         self.assertEqual(cfg.guild_id, 12345)
 
-    def test_require_panel_missing_fields_and_ignores_discord_token(self) -> None:
-        with self.assertRaises(ConfigError) as ctx_hash:
-            load_config({"AIBOT_SESSION_SECRET": "sess-secret"}, require_panel=True)
-        self.assertIn("AIBOT_ADMIN_PASSWORD_HASH", str(ctx_hash.exception))
-
-        with self.assertRaises(ConfigError) as ctx_secret:
-            load_config({"AIBOT_ADMIN_PASSWORD_HASH": "scrypt:x"}, require_panel=True)
-        self.assertIn("AIBOT_SESSION_SECRET", str(ctx_secret.exception))
-
-        with self.assertRaises(ConfigError) as ctx_both:
-            load_config({}, require_panel=True)
-        self.assertIn("AIBOT_ADMIN_PASSWORD_HASH", str(ctx_both.exception))
-        self.assertIn("AIBOT_SESSION_SECRET", str(ctx_both.exception))
+    def test_require_panel_needs_no_secrets_and_ignores_discord_token(self) -> None:
+        cfg_empty = load_config({}, require_panel=True)
+        self.assertIsNone(cfg_empty.session_secret)
+        self.assertIsNone(cfg_empty.discord_token)
 
         cfg = load_config(
             {
-                "AIBOT_ADMIN_PASSWORD_HASH": "scrypt:hash",
                 "AIBOT_SESSION_SECRET": "sess-secret-value",
                 "DISCORD_TOKEN": "should-never-be-read",
             },
             require_panel=True,
         )
-        self.assertEqual(cfg.admin_password_hash, Secret("scrypt:hash"))
         self.assertEqual(cfg.session_secret, Secret("sess-secret-value"))
         self.assertIsNone(cfg.discord_token)
         self.assertNotIn("sess-secret-value", repr(cfg))
 
     def test_token_never_in_repr(self) -> None:
         secret = "super-secret-discord-token-999"
-        pw_hash = "scrypt:secret-hash-value"
+        session_secret = "super-secret-session-value-999"
         cfg = load_config(
             {
                 "DISCORD_TOKEN": secret,
-                "AIBOT_ADMIN_PASSWORD_HASH": pw_hash,
+                "AIBOT_SESSION_SECRET": session_secret,
             }
         )
         rendered = repr(cfg)
         self.assertNotIn(secret, rendered)
-        self.assertNotIn(pw_hash, rendered)
+        self.assertNotIn(session_secret, rendered)
         assert cfg.discord_token is not None
-        assert cfg.admin_password_hash is not None
+        assert cfg.session_secret is not None
         self.assertNotIn(secret, repr(cfg.discord_token))
         self.assertNotIn(secret, str(cfg.discord_token))
-        self.assertNotIn(pw_hash, repr(cfg.admin_password_hash))
-        self.assertNotIn(pw_hash, str(cfg.admin_password_hash))
+        self.assertNotIn(session_secret, repr(cfg.session_secret))
+        self.assertNotIn(session_secret, str(cfg.session_secret))
         self.assertEqual(cfg.discord_token.reveal(), secret)
-        self.assertEqual(cfg.admin_password_hash.reveal(), pw_hash)
+        self.assertEqual(cfg.session_secret.reveal(), session_secret)
 
     def test_secret_equality_supports_non_ascii(self) -> None:
         self.assertEqual(Secret("pässwörd-🔐"), Secret("pässwörd-🔐"))

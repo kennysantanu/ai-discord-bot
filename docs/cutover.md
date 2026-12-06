@@ -17,12 +17,11 @@ copies of commands such as `/dl`.
 
 2. **Prepare v2 environment and storage**
 
-   Create `stack.env.v2` from `stack.env.v2.example` and set `DISCORD_TOKEN`,
-   `AIBOT_GUILD_ID`, `AIBOT_ADMIN_PASSWORD_HASH`, and `AIBOT_SESSION_SECRET`
-   (plus `DEADLOCK_API_KEY` if you use an API key for `/dl`). Generate
-   `AIBOT_ADMIN_PASSWORD_HASH` with `python -m aibot admin hash-password`,
-   which outputs colon-separated `scrypt:<n>:<r>:<p>:<salt_b64>:<hash_b64>`
-   hashes.
+   Create `stack.env.v2` from `stack.env.v2.example` and set `DISCORD_TOKEN`
+   and `AIBOT_GUILD_ID` (plus `DEADLOCK_API_KEY` if you use an API key for
+   `/dl`). No admin password or hash is set in the environment; the panel
+   generates and persists its own session secret if `AIBOT_SESSION_SECRET` is
+   left blank.
 
    - **Named volume (default in `docker-compose.v2.yml`)**: The `aibot-data`
      named volume inherits `appuser` (`10001:10001`) ownership automatically
@@ -48,16 +47,50 @@ copies of commands such as `/dl`.
 
    Wait until the log shows `remaining_commands=0`.
 
-4. **Start v2**
+4. **Start v2 and complete panel setup**
 
    ```sh
    docker compose -f docker-compose.v2.yml --env-file stack.env.v2 up -d --build
    ```
 
+   Open the admin panel in your browser (it redirects to `/setup` on a fresh
+   database) and set the initial admin password once.
+
 5. **Verify in Discord**
 
    In the configured server, open the slash-command picker and verify that
    exactly one copy of `/dl` (and its subcommands) appears.
+
+## Panel password
+
+No admin password or password hash lives in the environment or compose file.
+On a fresh database, opening the panel redirects to `/setup` where you set the
+initial password once; it is stored as a scrypt hash in SQLite.
+
+**Setup window:** The first visitor to reach the panel while no credential
+exists can create the admin account. Complete `/setup` immediately after the
+first deploy (and after any password reset) and keep the panel port on
+loopback (`127.0.0.1`).
+
+To rotate or reset the password later, run the CLI inside the panel container
+console (or via `docker compose exec`):
+
+- **Set or rotate password** (prompts twice with `getpass` and revokes all
+  active sessions; pass `--stdin` to pipe one password line from standard
+  input. `--stdin` turns off `getpass`, so typing at an interactive terminal
+  will echo):
+
+  ```sh
+  python -m aibot admin set-password
+  ```
+
+- **Reset password** (deletes the stored credential, revokes all sessions,
+  and returns the panel to first-run `/setup` mode; without `--force`, the
+  command refuses and exits 1 without checking state):
+
+  ```sh
+  python -m aibot admin reset-password --force
+  ```
 
 ## Admin panel port
 
@@ -92,17 +125,16 @@ To deploy v2 as a Portainer Git stack instead of running Docker Compose locally:
    enable authentication and provide Git credentials (and registry credentials
    if pulling from a private registry).
 3. In the **Environment variables** editor, click **Load variables from .env
-   file** with `stack.env.v2.example` and fill in the values in Portainer
-   (`DISCORD_TOKEN`, `AIBOT_GUILD_ID`, `AIBOT_ADMIN_PASSWORD_HASH` in
-   `scrypt:<n>:<r>:<p>:<salt_b64>:<hash_b64>` format from
-   `python -m aibot admin hash-password`, and `AIBOT_SESSION_SECRET`, plus
-   optional `DEADLOCK_API_KEY` and any default overrides such as
-   `AIBOT_PANEL_PORT` or `AIBOT_PANEL_PUBLISH_PORT`).
-4. Deploy the stack. Portainer names the persistent data volume
-   `<stack>_aibot-data`. After pushing updates to Git, redeploy with **Re-pull
-   image and redeploy** (or a forced rebuild), because `pull_policy: build` can
-   otherwise reuse a cached image; you can also enable optional GitOps polling
-   or a webhook for automatic updates.
+   file** with `stack.env.v2.example` and fill in `DISCORD_TOKEN` and
+   `AIBOT_GUILD_ID` (plus optional `DEADLOCK_API_KEY`, `AIBOT_SESSION_SECRET`,
+   and any default overrides such as `AIBOT_PANEL_PORT` or
+   `AIBOT_PANEL_PUBLISH_PORT`).
+4. Deploy the stack, then open the admin panel to complete first-run setup at
+   `/setup`. Portainer names the persistent data volume `<stack>_aibot-data`.
+   After pushing updates to Git, redeploy with **Re-pull image and redeploy**
+   (or a forced rebuild), because `pull_policy: build` can otherwise reuse a
+   cached image; you can also enable optional GitOps polling or a webhook for
+   automatic updates.
 5. Start the stack first; when reusing the v1 Discord application, open the
    running `bot` container console and run the one-time clear:
 

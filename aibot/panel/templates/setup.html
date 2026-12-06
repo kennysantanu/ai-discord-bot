@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Initial Setup | Bot Admin{% endblock %}
+{% block content %}
+<div class="card login-box">
+  <h1>Initial Admin Setup</h1>
+  <p class="help">
+    Create the administrator password for this panel. It is stored as a scrypt hash in the
+    database; no password is kept in the environment. Minimum 12 characters, not whitespace only.
+  </p>
+  {% if error %}
+  <div class="alert alert-error" role="alert">
+    {{ error }}
+    {% if already_completed %}
+    <a href="/login">Go to login</a>
+    {% endif %}
+  </div>
+  {% endif %}
+  <form method="post" action="/setup">
+    <input type="hidden" name="csrf_token" value="{{ setup_csrf_token }}">
+    <div class="field">
+      <label for="password">Admin Password</label>
+      <input id="password" name="password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required autofocus>
+    </div>
+    <div class="field">
+      <label for="confirm">Confirm Password</label>
+      <input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required>
+    </div>
+    <button type="submit">Complete setup</button>
+  </form>
+</div>
+{% endblock %}
