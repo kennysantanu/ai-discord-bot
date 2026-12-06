@@ -1,4 +1,4 @@
-"""Tests for arky.bot.reconcile using a fake bot and in-memory SQLite with real migrations."""
+"""Tests for aibot.bot.reconcile using a fake bot and in-memory SQLite with real migrations."""
 
 from __future__ import annotations
 
@@ -8,15 +8,15 @@ from pathlib import Path
 import sqlite3
 import unittest
 
-from arky.bot.reconcile import (
+from aibot.bot.reconcile import (
     ReconcileResult,
     default_capabilities,
     reconcile_loop,
     reconcile_once,
 )
-from arky.core.config import Config
-from arky.core.migrate import migrate
-from arky.core.registry import (
+from aibot.core.config import Config
+from aibot.core.migrate import migrate
+from aibot.core.registry import (
     MANIFESTS,
     Capabilities,
     FeatureManifest,

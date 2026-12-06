@@ -7,12 +7,12 @@ import signal
 import sqlite3
 from typing import Any
 
-from arky.bot.client import ArkyBot
-from arky.bot.heartbeat import heartbeat_loop
-from arky.bot.reconcile import reconcile_loop
-from arky.core.config import Config, ConfigError
-from arky.core.logging import get_logger
-from arky.core.registry import MANIFESTS
+from aibot.bot.client import AIBot
+from aibot.bot.heartbeat import heartbeat_loop
+from aibot.bot.reconcile import reconcile_loop
+from aibot.core.config import Config, ConfigError
+from aibot.core.logging import get_logger
+from aibot.core.registry import MANIFESTS
 
 try:
     import discord
@@ -95,9 +95,9 @@ async def run_bot(config: Config, conn: sqlite3.Connection) -> int:
     if config.discord_token is None:
         raise ConfigError("DISCORD_TOKEN is required to run the bot")
     if config.guild_id is None:
-        raise ConfigError("ARKY_GUILD_ID is required to run the bot")
+        raise ConfigError("AIBOT_GUILD_ID is required to run the bot")
 
-    bot = ArkyBot(config, conn, MANIFESTS)
+    bot = AIBot(config, conn, MANIFESTS)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
 
@@ -136,9 +136,9 @@ async def run_bot(config: Config, conn: sqlite3.Connection) -> int:
         if not bot.is_closed():
             await bot.close()
 
-    reconcile_task = asyncio.create_task(_run_reconcile(), name="arky-reconcile")
-    heartbeat_task = asyncio.create_task(_run_heartbeat(), name="arky-heartbeat")
-    stop_watcher = asyncio.create_task(_watch_stop(), name="arky-stop-watcher")
+    reconcile_task = asyncio.create_task(_run_reconcile(), name="aibot-reconcile")
+    heartbeat_task = asyncio.create_task(_run_heartbeat(), name="aibot-heartbeat")
+    stop_watcher = asyncio.create_task(_watch_stop(), name="aibot-stop-watcher")
     tasks = (reconcile_task, heartbeat_task, stop_watcher)
 
     try:

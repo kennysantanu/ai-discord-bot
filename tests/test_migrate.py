@@ -1,4 +1,4 @@
-"""Tests for arky.core.migrate and arky/migrations/001_foundation.sql."""
+"""Tests for aibot.core.migrate and aibot/migrations/001_foundation.sql."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ import tempfile
 import threading
 import unittest
 
-from arky.core.db import connect, transaction
-from arky.core.migrate import (
+from aibot.core.db import connect, transaction
+from aibot.core.migrate import (
     MigrationError,
     current_version,
     default_migrations_dir,

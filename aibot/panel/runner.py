@@ -5,8 +5,8 @@ from __future__ import annotations
 import sqlite3
 import sys
 
-from arky.core.config import Config, ConfigError
-from arky.core.logging import get_logger
+from aibot.core.config import Config, ConfigError
+from aibot.core.logging import get_logger
 
 logger = get_logger(__name__)
 
@@ -15,9 +15,9 @@ def run_panel(config: Config, conn: sqlite3.Connection) -> int:
     """Validate panel config and run the FastAPI admin panel under uvicorn."""
     missing: list[str] = []
     if config.admin_password_hash is None or not config.admin_password_hash.reveal():
-        missing.append("ARKY_ADMIN_PASSWORD_HASH")
+        missing.append("AIBOT_ADMIN_PASSWORD_HASH")
     if config.session_secret is None or not config.session_secret.reveal():
-        missing.append("ARKY_SESSION_SECRET")
+        missing.append("AIBOT_SESSION_SECRET")
     if missing:
         print(
             f"error: missing required panel configuration: {', '.join(missing)}",
@@ -27,7 +27,7 @@ def run_panel(config: Config, conn: sqlite3.Connection) -> int:
 
     import uvicorn
 
-    from arky.panel.app import PANEL_BUSY_TIMEOUT_MS, create_app
+    from aibot.panel.app import PANEL_BUSY_TIMEOUT_MS, create_app
 
     conn.execute(f"PRAGMA busy_timeout={PANEL_BUSY_TIMEOUT_MS}")
     try:

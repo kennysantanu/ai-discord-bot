@@ -483,7 +483,7 @@ class Deadlock(commands.Cog):
         self._inflight: dict[str, asyncio.Task[Any]] = {}
 
     async def cog_load(self) -> None:
-        headers: dict[str, str] = {"User-Agent": "arky-deadlock-cog/1.0"}
+        headers: dict[str, str] = {"User-Agent": "aibot-deadlock-cog/1.0"}
         api_key = (os.getenv("DEADLOCK_API_KEY") or "").strip()
         if api_key:
             headers["X-API-KEY"] = api_key

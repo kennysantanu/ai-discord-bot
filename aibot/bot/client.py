@@ -8,10 +8,10 @@ from datetime import datetime, timezone
 import sqlite3
 from typing import Any
 
-from arky.core.config import Config, ConfigError
-from arky.core.logging import get_logger
-from arky.core.migrate import migrate
-from arky.core.registry import (
+from aibot.core.config import Config, ConfigError
+from aibot.core.logging import get_logger
+from aibot.core.migrate import migrate
+from aibot.core.registry import (
     MANIFESTS,
     REQUIRED_INTENTS,
     Capabilities,
@@ -82,7 +82,7 @@ async def check_guild_interaction(interaction: Any, allowed_guild_id: int) -> bo
 
 if commands is not None and app_commands is not None:
 
-    class _ArkyCommandTree(app_commands.CommandTree):
+    class _AIBotCommandTree(app_commands.CommandTree):
         """Command tree that enforces the bot's single-guild interaction check."""
 
         async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
@@ -90,11 +90,11 @@ if commands is not None and app_commands is not None:
 
     _BotBase: type[Any] = commands.Bot
 else:
-    _ArkyCommandTree = None  # type: ignore[assignment,misc]
+    _AIBotCommandTree = None  # type: ignore[assignment,misc]
     _BotBase = object
 
 
-class ArkyBot(_BotBase):
+class AIBot(_BotBase):
     """Guild-scoped Discord bot driven by the SQLite feature registry."""
 
     def __init__(
@@ -103,10 +103,10 @@ class ArkyBot(_BotBase):
         conn: sqlite3.Connection,
         manifests: Iterable[FeatureManifest] = MANIFESTS,
     ) -> None:
-        if discord is None or commands is None or _ArkyCommandTree is None:
-            raise RuntimeError("discord.py is required to instantiate ArkyBot")
+        if discord is None or commands is None or _AIBotCommandTree is None:
+            raise RuntimeError("discord.py is required to instantiate AIBot")
         if config.guild_id is None:
-            raise ConfigError("ARKY_GUILD_ID is required to instantiate ArkyBot")
+            raise ConfigError("AIBOT_GUILD_ID is required to instantiate AIBot")
 
         intents = discord.Intents.none()
         for intent_name in REQUIRED_INTENTS:
@@ -116,7 +116,7 @@ class ArkyBot(_BotBase):
             command_prefix=_never_prefix,
             intents=intents,
             allowed_mentions=discord.AllowedMentions.none(),
-            tree_cls=_ArkyCommandTree,
+            tree_cls=_AIBotCommandTree,
             help_command=None,
         )
 
@@ -130,7 +130,7 @@ class ArkyBot(_BotBase):
         self.started_at: str = datetime.now(timezone.utc).isoformat()
         self.setup_complete: asyncio.Event = asyncio.Event()
 
-        from arky.bot.reconcile import default_capabilities
+        from aibot.bot.reconcile import default_capabilities
 
         self.capabilities: Capabilities = default_capabilities(self.config, self.manifests)
 
@@ -154,12 +154,12 @@ class ArkyBot(_BotBase):
     async def interaction_check(self, interaction: Any) -> bool:
         """Allow interactions only from ``self.config.guild_id``."""
         if self.config.guild_id is None:
-            raise ConfigError("ARKY_GUILD_ID is required for interaction_check")
+            raise ConfigError("AIBOT_GUILD_ID is required for interaction_check")
         return await check_guild_interaction(interaction, self.config.guild_id)
 
     async def setup_hook(self) -> None:
         """Run migrations, seed features, and reconcile once before connecting to gateway."""
-        from arky.bot.reconcile import reconcile_once
+        from aibot.bot.reconcile import reconcile_once
 
         validate_registry(self.manifests)
         migrate(self.conn)

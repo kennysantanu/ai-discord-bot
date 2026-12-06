@@ -33,14 +33,14 @@ except ModuleNotFoundError:
     TestClient = None  # type: ignore[assignment,misc]
     httpx = None  # type: ignore[assignment]
 
-from arky.core import registry
-from arky.core.config import Config, ConfigError, Secret, load_config
-from arky.core.db import transaction
-from arky.core.logging import configure_logging
-from arky.core.manifest import FeatureManifest
-from arky.core.migrate import current_version, default_migrations_dir, migrate
-from arky.core.registry import MANIFESTS, REQUIRED_INTENTS, seed_features
-from arky.panel.auth import (
+from aibot.core import registry
+from aibot.core.config import Config, ConfigError, Secret, load_config
+from aibot.core.db import transaction
+from aibot.core.logging import configure_logging
+from aibot.core.manifest import FeatureManifest
+from aibot.core.migrate import current_version, default_migrations_dir, migrate
+from aibot.core.registry import MANIFESTS, REQUIRED_INTENTS, seed_features
+from aibot.panel.auth import (
     PANEL_ACTOR,
     PROD_SESSION_COOKIE_NAME,
     SESSION_COOKIE_NAME,
@@ -71,7 +71,7 @@ class TestPanelApp(unittest.TestCase):
         if not HAS_FASTAPI:
             raise unittest.SkipTest("fastapi not installed in this environment")
 
-        from arky.panel.app import connect_panel, create_app
+        from aibot.panel.app import connect_panel, create_app
 
         self._create_app = create_app
         self._connect_panel = connect_panel
@@ -129,7 +129,7 @@ class TestPanelApp(unittest.TestCase):
         return _extract_csrf(page.text)
 
     def test_panel_cannot_start_without_hash_or_session_secret(self) -> None:
-        from arky.panel.runner import run_panel
+        from aibot.panel.runner import run_panel
 
         no_hash = Config(
             env="test",
@@ -140,7 +140,7 @@ class TestPanelApp(unittest.TestCase):
             admin_password_hash=None,
             session_secret=Secret(self.session_secret),
         )
-        with self.assertRaisesRegex(ConfigError, "ARKY_ADMIN_PASSWORD_HASH"):
+        with self.assertRaisesRegex(ConfigError, "AIBOT_ADMIN_PASSWORD_HASH"):
             self._create_app(no_hash, self.conn)
 
         stderr_buf = io.StringIO()
@@ -151,7 +151,7 @@ class TestPanelApp(unittest.TestCase):
         finally:
             sys.stderr = old_stderr
         self.assertEqual(rc, 1)
-        self.assertIn("ARKY_ADMIN_PASSWORD_HASH", stderr_buf.getvalue())
+        self.assertIn("AIBOT_ADMIN_PASSWORD_HASH", stderr_buf.getvalue())
 
         no_secret = Config(
             env="test",
@@ -162,7 +162,7 @@ class TestPanelApp(unittest.TestCase):
             admin_password_hash=Secret(self.password_hash),
             session_secret=None,
         )
-        with self.assertRaisesRegex(ConfigError, "ARKY_SESSION_SECRET"):
+        with self.assertRaisesRegex(ConfigError, "AIBOT_SESSION_SECRET"):
             self._create_app(no_secret, self.conn)
 
         stderr_buf2 = io.StringIO()
@@ -172,10 +172,10 @@ class TestPanelApp(unittest.TestCase):
         finally:
             sys.stderr = old_stderr
         self.assertEqual(rc2, 1)
-        self.assertIn("ARKY_SESSION_SECRET", stderr_buf2.getvalue())
+        self.assertIn("AIBOT_SESSION_SECRET", stderr_buf2.getvalue())
 
     def test_panel_uses_busy_timeout_1000_and_never_imports_discord(self) -> None:
-        from arky.panel.app import panel_capabilities
+        from aibot.panel.app import panel_capabilities
 
         self.assertEqual(panel_capabilities().intents, REQUIRED_INTENTS)
         busy = self.conn.execute("PRAGMA busy_timeout").fetchone()[0]
@@ -187,7 +187,7 @@ class TestPanelApp(unittest.TestCase):
                 "-c",
                 (
                     "import sys; "
-                    "import arky.__main__, arky.panel.auth, arky.panel.app, arky.panel.runner; "
+                    "import aibot.__main__, aibot.panel.auth, aibot.panel.app, aibot.panel.runner; "
                     "assert 'discord' not in sys.modules, 'discord was imported by panel'"
                 ),
             ],
@@ -252,7 +252,7 @@ class TestPanelApp(unittest.TestCase):
         self.assertNotIn("Secure", set_cookie)  # env="test" -> no Secure flag
         self.assertNotIn("Domain=", set_cookie)
 
-        # Verify __Host-arky_session with Secure, Path=/, no Domain when ARKY_ENV=prod.
+        # Verify __Host-aibot_session with Secure, Path=/, no Domain when AIBOT_ENV=prod.
         prod_cfg = Config(
             env="prod",
             db_path=self.db_path,
@@ -328,7 +328,7 @@ class TestPanelApp(unittest.TestCase):
 
         # Real regression guard: uvicorn runner explicitly sets proxy_headers=False.
         import uvicorn
-        from arky.panel.runner import run_panel
+        from aibot.panel.runner import run_panel
 
         captured: dict[str, object] = {}
 
@@ -348,7 +348,7 @@ class TestPanelApp(unittest.TestCase):
         self.assertFalse(uv_cfg.proxy_headers)
 
     def test_verify_password_runs_in_threadpool(self) -> None:
-        import arky.panel.app as app_mod
+        import aibot.panel.app as app_mod
 
         with mock.patch.object(
             app_mod, "run_in_threadpool", wraps=app_mod.run_in_threadpool
@@ -363,7 +363,7 @@ class TestPanelApp(unittest.TestCase):
         self.assertIs(spy.call_args.args[0], app_mod.verify_password)
 
     def test_concurrent_login_attempts_are_serialized(self) -> None:
-        import arky.panel.app as app_mod
+        import aibot.panel.app as app_mod
 
         real_verify = app_mod.verify_password
 
@@ -490,7 +490,7 @@ class TestPanelApp(unittest.TestCase):
 
         # sqlite3.OperationalError during session lookup returns 503 with short message.
         self._login()
-        import arky.panel.app as app_mod
+        import aibot.panel.app as app_mod
 
         with mock.patch.object(
             app_mod,
@@ -542,7 +542,7 @@ class TestPanelApp(unittest.TestCase):
 
         endpoints = [
             ("/features/deadlock", {"desired": "1"}),
-            ("/persona", {"name": "Arky", "system_prompt": "Hi", "examples": ""}),
+            ("/persona", {"name": "Bot", "system_prompt": "Hi", "examples": ""}),
             ("/persona/restore/1", {}),
             ("/logout", {}),
         ]
@@ -633,17 +633,17 @@ class TestPanelApp(unittest.TestCase):
             "/persona",
             data={
                 "csrf_token": csrf,
-                "name": "Arky <script>alert(1)</script>",
+                "name": "Bot <script>alert(1)</script>",
                 "system_prompt": "Be concise and helpful.",
-                "examples": "User: hi\nArky: hello",
+                "examples": "User: hi\nBot: hello",
             },
             follow_redirects=False,
         )
         self.assertEqual(save1.status_code, 303)
 
         p1 = self.conn.execute("SELECT * FROM persona WHERE id = 1").fetchone()
-        self.assertEqual(p1["name"], "Arky <script>alert(1)</script>")
-        self.assertEqual(json.loads(p1["examples_json"]), ["User: hi", "Arky: hello"])
+        self.assertEqual(p1["name"], "Bot <script>alert(1)</script>")
+        self.assertEqual(json.loads(p1["examples_json"]), ["User: hi", "Bot: hello"])
 
         h_rows = self.conn.execute("SELECT * FROM persona_history ORDER BY id ASC").fetchall()
         self.assertEqual(len(h_rows), 1)
@@ -673,7 +673,7 @@ class TestPanelApp(unittest.TestCase):
                 "/persona",
                 data={
                     "csrf_token": csrf,
-                    "name": "Arky v2",
+                    "name": "Bot v2",
                     "system_prompt": "Second prompt.",
                     "examples": "One example",
                 },
@@ -693,7 +693,7 @@ class TestPanelApp(unittest.TestCase):
             )
             self.assertEqual(rest.status_code, 303)
             restored = self.conn.execute("SELECT * FROM persona WHERE id = 1").fetchone()
-            self.assertEqual(restored["name"], "Arky <script>alert(1)</script>")
+            self.assertEqual(restored["name"], "Bot <script>alert(1)</script>")
             self.assertEqual(restored["system_prompt"], "Be concise and helpful.")
             self.assertEqual(
                 self.conn.execute("SELECT COUNT(*) FROM persona_history").fetchone()[0],
@@ -744,9 +744,9 @@ class TestPanelApp(unittest.TestCase):
             "/persona",
             data={
                 "csrf_token": csrf,
-                "name": "Arky Stable",
+                "name": "Bot Stable",
                 "system_prompt": "Stay helpful.",
-                "examples": "User: hey\nArky: hi",
+                "examples": "User: hey\nBot: hi",
             },
             follow_redirects=False,
         )
@@ -765,7 +765,7 @@ class TestPanelApp(unittest.TestCase):
                 "/persona",
                 data={
                     "csrf_token": csrf,
-                    "name": "Arky Broken",
+                    "name": "Bot Broken",
                     "system_prompt": "Should roll back.",
                     "examples": "User: bad",
                 },
@@ -776,9 +776,9 @@ class TestPanelApp(unittest.TestCase):
             self.assertIn("Could not save persona", failed.text)
 
             row = self.conn.execute("SELECT * FROM persona WHERE id = 1").fetchone()
-            self.assertEqual(row["name"], "Arky Stable")
+            self.assertEqual(row["name"], "Bot Stable")
             self.assertEqual(row["system_prompt"], "Stay helpful.")
-            self.assertEqual(json.loads(row["examples_json"]), ["User: hey", "Arky: hi"])
+            self.assertEqual(json.loads(row["examples_json"]), ["User: hey", "Bot: hi"])
             self.assertEqual(
                 self.conn.execute("SELECT COUNT(*) FROM persona_history").fetchone()[0],
                 before_hist,
@@ -910,10 +910,10 @@ class TestPanelApp(unittest.TestCase):
 
         tracked_env = _TrackingEnv(
             {
-                "ARKY_ENV": "test",
-                "ARKY_DB_PATH": str(self.db_path),
-                "ARKY_ADMIN_PASSWORD_HASH": self.password_hash,
-                "ARKY_SESSION_SECRET": self.session_secret,
+                "AIBOT_ENV": "test",
+                "AIBOT_DB_PATH": str(self.db_path),
+                "AIBOT_ADMIN_PASSWORD_HASH": self.password_hash,
+                "AIBOT_SESSION_SECRET": self.session_secret,
                 "DISCORD_TOKEN": canary,
             }
         )
@@ -960,7 +960,7 @@ class TestPanelApp(unittest.TestCase):
                         "/persona",
                         data={
                             "csrf_token": csrf,
-                            "name": "Arky",
+                            "name": "Bot",
                             "system_prompt": "Helpful.",
                             "examples": "",
                         },
@@ -1141,7 +1141,7 @@ class TestPanelApp(unittest.TestCase):
         self.assertNotIn(secret_pw, log_output)
         self.assertNotIn(self.password_hash, log_output)
         records = [json.loads(line) for line in log_output.strip().splitlines() if line.strip()]
-        http_logs = [r for r in records if r.get("logger") == "arky.panel.http"]
+        http_logs = [r for r in records if r.get("logger") == "aibot.panel.http"]
         self.assertTrue(http_logs)
         self.assertEqual(http_logs[-1]["method"], "POST")
         self.assertEqual(http_logs[-1]["path"], "/login")

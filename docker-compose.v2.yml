@@ -7,7 +7,7 @@ services:
     env_file:
       - stack.env.v2
     volumes:
-      - arky-data:/app/data
+      - aibot-data:/app/data
     restart: unless-stopped
     healthcheck:
       test:
@@ -15,7 +15,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import datetime, os, sqlite3, sys; p = os.environ.get('ARKY_DB_PATH', '/app/data/arky.db'); c = sqlite3.connect(f'file:{p}?mode=ro', uri=True); r = c.execute('SELECT last_beat_at FROM bot_status WHERE id = 1').fetchone(); c.close(); b = datetime.datetime.fromisoformat(r[0]) if r and r[0] else None; sys.exit(0 if b and (datetime.datetime.now(datetime.timezone.utc) - b).total_seconds() <= 90 else 1)"
+          "import datetime, os, sqlite3, sys; p = os.environ.get('AIBOT_DB_PATH', '/app/data/aibot.db'); c = sqlite3.connect(f'file:{p}?mode=ro', uri=True); r = c.execute('SELECT last_beat_at FROM bot_status WHERE id = 1').fetchone(); c.close(); b = datetime.datetime.fromisoformat(r[0]) if r and r[0] else None; sys.exit(0 if b and (datetime.datetime.now(datetime.timezone.utc) - b).total_seconds() <= 90 else 1)"
         ]
       interval: 30s
       timeout: 5s
@@ -27,18 +27,18 @@ services:
       context: .
       dockerfile: docker/Dockerfile
     pull_policy: build
-    command: ["python", "-m", "arky", "run", "panel"]
+    command: ["python", "-m", "aibot", "run", "panel"]
     env_file:
       - stack.env.v2
     environment:
       # Listen on all container interfaces so Docker's loopback port map reaches uvicorn.
-      ARKY_PANEL_HOST: "0.0.0.0"
+      AIBOT_PANEL_HOST: "0.0.0.0"
       # Scrub Discord token from panel service environment even when shared via env_file.
       DISCORD_TOKEN: ""
     volumes:
-      - arky-data:/app/data
+      - aibot-data:/app/data
     ports:
-      - "127.0.0.1:${ARKY_PANEL_PUBLISH_PORT:-8080}:8080"
+      - "127.0.0.1:${AIBOT_PANEL_PUBLISH_PORT:-8080}:8080"
     depends_on:
       bot:
         condition: service_started
@@ -49,7 +49,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import os, sys, urllib.request; port = os.environ.get('ARKY_PANEL_PORT', '8080'); r = urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=4); sys.exit(0 if r.status == 200 else 1)"
+          "import os, sys, urllib.request; port = os.environ.get('AIBOT_PANEL_PORT', '8080'); r = urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=4); sys.exit(0 if r.status == 200 else 1)"
         ]
       interval: 30s
       timeout: 5s
@@ -57,4 +57,4 @@ services:
       start_period: 15s
 
 volumes:
-  arky-data:
+  aibot-data:

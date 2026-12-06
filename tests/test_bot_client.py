@@ -1,4 +1,4 @@
-"""Tests for single-guild interaction guard in arky.bot.client."""
+"""Tests for single-guild interaction guard in aibot.bot.client."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
-from arky.bot.client import ArkyBot, check_guild_interaction
-from arky.core.config import Config
-from arky.core.logging import configure_logging
+from aibot.bot.client import AIBot, check_guild_interaction
+from aibot.core.config import Config
+from aibot.core.logging import configure_logging
 
 
 class _FakeResponse:
@@ -147,8 +147,8 @@ class TestGuildGuard(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(allowed)
         self.assertEqual(len(interaction.response.calls), 1)
 
-    async def test_arky_bot_interaction_check_enforces_config_guild(self) -> None:
-        bot = object.__new__(ArkyBot)
+    async def test_aibot_interaction_check_enforces_config_guild(self) -> None:
+        bot = object.__new__(AIBot)
         bot.config = Config(
             env="test",
             db_path=Path(":memory:"),

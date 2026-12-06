@@ -10,7 +10,7 @@ import hmac
 import secrets
 import sqlite3
 
-from arky.core.db import transaction
+from aibot.core.db import transaction
 
 SCRYPT_N = 16384
 SCRYPT_R = 8
@@ -21,8 +21,8 @@ SCRYPT_MAXMEM = 64 * 1024 * 1024
 
 PANEL_ACTOR = "admin"
 
-SESSION_COOKIE_NAME = "arky_session"
-PROD_SESSION_COOKIE_NAME = "__Host-arky_session"
+SESSION_COOKIE_NAME = "aibot_session"
+PROD_SESSION_COOKIE_NAME = "__Host-aibot_session"
 SESSION_TTL = timedelta(hours=12)
 SESSION_IDLE_TTL = timedelta(hours=2)
 SESSION_TOUCH_INTERVAL = timedelta(seconds=60)
@@ -35,7 +35,7 @@ LOGIN_DELAY_SCHEDULE: tuple[float, ...] = (0.0, 0.0, 0.5, 1.0, 2.0, 4.0)
 
 
 def session_cookie_name(env: str) -> str:
-    """Return the session cookie name for the configured ``ARKY_ENV``."""
+    """Return the session cookie name for the configured ``AIBOT_ENV``."""
     return PROD_SESSION_COOKIE_NAME if env == "prod" else SESSION_COOKIE_NAME
 
 

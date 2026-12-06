@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from arky.core.manifest import FeatureManifest
+from aibot.core.manifest import FeatureManifest
 
 MANIFEST = FeatureManifest(
     key="deadlock",

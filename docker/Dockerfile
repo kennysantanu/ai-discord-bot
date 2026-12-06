@@ -13,7 +13,7 @@ COPY requirements-v2.txt ./
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --no-compile -r requirements-v2.txt
 
-COPY arky/ ./arky/
+COPY aibot/ ./aibot/
 COPY modules/ ./modules/
 
 RUN mkdir -p /app/data && chown -R appuser:appuser /app
@@ -21,4 +21,4 @@ RUN mkdir -p /app/data && chown -R appuser:appuser /app
 USER appuser
 VOLUME /app/data
 
-CMD ["python", "-m", "arky", "run", "bot"]
+CMD ["python", "-m", "aibot", "run", "bot"]

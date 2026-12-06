@@ -1,18 +1,18 @@
-"""Tests for arky.core.config."""
+"""Tests for aibot.core.config."""
 
 from __future__ import annotations
 
 from pathlib import Path
 import unittest
 
-from arky.core.config import Config, ConfigError, Secret, load_config
+from aibot.core.config import Config, ConfigError, Secret, load_config
 
 
 class TestConfig(unittest.TestCase):
     def test_defaults(self) -> None:
         cfg = load_config({})
         self.assertEqual(cfg.env, "dev")
-        self.assertEqual(cfg.db_path, Path("data/arky.db"))
+        self.assertEqual(cfg.db_path, Path("data/aibot.db"))
         self.assertFalse(cfg.db_path.is_absolute())
         self.assertIsNone(cfg.guild_id)
         self.assertIsNone(cfg.discord_token)
@@ -25,14 +25,14 @@ class TestConfig(unittest.TestCase):
     def test_env_parsing_and_whitespace_stripping(self) -> None:
         cfg = load_config(
             {
-                "ARKY_ENV": "  prod ",
-                "ARKY_DB_PATH": "  relative/custom.db  ",
-                "ARKY_GUILD_ID": " 123456789012345678 ",
+                "AIBOT_ENV": "  prod ",
+                "AIBOT_DB_PATH": "  relative/custom.db  ",
+                "AIBOT_GUILD_ID": " 123456789012345678 ",
                 "DISCORD_TOKEN": "  secret-token-value  ",
-                "ARKY_LOG_LEVEL": " debug ",
-                "ARKY_PANEL_HOST": " 0.0.0.0 ",
-                "ARKY_PANEL_PORT": " 9090 ",
-                "ARKY_ADMIN_PASSWORD_HASH": " scrypt$abc ",
+                "AIBOT_LOG_LEVEL": " debug ",
+                "AIBOT_PANEL_HOST": " 0.0.0.0 ",
+                "AIBOT_PANEL_PORT": " 9090 ",
+                "AIBOT_ADMIN_PASSWORD_HASH": " scrypt$abc ",
             }
         )
         self.assertEqual(cfg.env, "prod")
@@ -55,42 +55,42 @@ class TestConfig(unittest.TestCase):
         for bad in ("staging", "", "   ", "DEV"):
             with self.subTest(bad=bad):
                 with self.assertRaises(ConfigError):
-                    load_config({"ARKY_ENV": bad})
+                    load_config({"AIBOT_ENV": bad})
 
     def test_empty_db_path_rejected(self) -> None:
         for bad in ("", "   "):
             with self.subTest(bad=bad):
                 with self.assertRaises(ConfigError):
-                    load_config({"ARKY_DB_PATH": bad})
+                    load_config({"AIBOT_DB_PATH": bad})
 
     def test_invalid_guild_id_rejected(self) -> None:
         for bad in ("abc", "12.34", "0", "-42"):
             with self.subTest(bad=bad):
                 with self.assertRaises(ConfigError):
-                    load_config({"ARKY_GUILD_ID": bad})
+                    load_config({"AIBOT_GUILD_ID": bad})
 
     def test_invalid_panel_port_rejected(self) -> None:
         for bad in ("abc", "", "0", "-1", "65536", "99999"):
             with self.subTest(bad=bad):
                 with self.assertRaises(ConfigError):
-                    load_config({"ARKY_PANEL_PORT": bad})
+                    load_config({"AIBOT_PANEL_PORT": bad})
 
     def test_require_bot_missing_fields(self) -> None:
         with self.assertRaises(ConfigError) as ctx_token:
-            load_config({"ARKY_GUILD_ID": "12345"}, require_bot=True)
+            load_config({"AIBOT_GUILD_ID": "12345"}, require_bot=True)
         self.assertIn("DISCORD_TOKEN", str(ctx_token.exception))
 
         with self.assertRaises(ConfigError) as ctx_guild:
             load_config({"DISCORD_TOKEN": "tok-123"}, require_bot=True)
-        self.assertIn("ARKY_GUILD_ID", str(ctx_guild.exception))
+        self.assertIn("AIBOT_GUILD_ID", str(ctx_guild.exception))
 
         with self.assertRaises(ConfigError) as ctx_both:
             load_config({}, require_bot=True)
         self.assertIn("DISCORD_TOKEN", str(ctx_both.exception))
-        self.assertIn("ARKY_GUILD_ID", str(ctx_both.exception))
+        self.assertIn("AIBOT_GUILD_ID", str(ctx_both.exception))
 
         cfg = load_config(
-            {"DISCORD_TOKEN": "tok-123", "ARKY_GUILD_ID": "12345"},
+            {"DISCORD_TOKEN": "tok-123", "AIBOT_GUILD_ID": "12345"},
             require_bot=True,
         )
         self.assertIsInstance(cfg, Config)
@@ -98,22 +98,22 @@ class TestConfig(unittest.TestCase):
 
     def test_require_panel_missing_fields_and_ignores_discord_token(self) -> None:
         with self.assertRaises(ConfigError) as ctx_hash:
-            load_config({"ARKY_SESSION_SECRET": "sess-secret"}, require_panel=True)
-        self.assertIn("ARKY_ADMIN_PASSWORD_HASH", str(ctx_hash.exception))
+            load_config({"AIBOT_SESSION_SECRET": "sess-secret"}, require_panel=True)
+        self.assertIn("AIBOT_ADMIN_PASSWORD_HASH", str(ctx_hash.exception))
 
         with self.assertRaises(ConfigError) as ctx_secret:
-            load_config({"ARKY_ADMIN_PASSWORD_HASH": "scrypt$x"}, require_panel=True)
-        self.assertIn("ARKY_SESSION_SECRET", str(ctx_secret.exception))
+            load_config({"AIBOT_ADMIN_PASSWORD_HASH": "scrypt$x"}, require_panel=True)
+        self.assertIn("AIBOT_SESSION_SECRET", str(ctx_secret.exception))
 
         with self.assertRaises(ConfigError) as ctx_both:
             load_config({}, require_panel=True)
-        self.assertIn("ARKY_ADMIN_PASSWORD_HASH", str(ctx_both.exception))
-        self.assertIn("ARKY_SESSION_SECRET", str(ctx_both.exception))
+        self.assertIn("AIBOT_ADMIN_PASSWORD_HASH", str(ctx_both.exception))
+        self.assertIn("AIBOT_SESSION_SECRET", str(ctx_both.exception))
 
         cfg = load_config(
             {
-                "ARKY_ADMIN_PASSWORD_HASH": "scrypt$hash",
-                "ARKY_SESSION_SECRET": "sess-secret-value",
+                "AIBOT_ADMIN_PASSWORD_HASH": "scrypt$hash",
+                "AIBOT_SESSION_SECRET": "sess-secret-value",
                 "DISCORD_TOKEN": "should-never-be-read",
             },
             require_panel=True,
@@ -129,7 +129,7 @@ class TestConfig(unittest.TestCase):
         cfg = load_config(
             {
                 "DISCORD_TOKEN": secret,
-                "ARKY_ADMIN_PASSWORD_HASH": pw_hash,
+                "AIBOT_ADMIN_PASSWORD_HASH": pw_hash,
             }
         )
         rendered = repr(cfg)

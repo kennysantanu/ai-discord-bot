@@ -20,12 +20,12 @@ from fastapi.templating import Jinja2Templates
 import jinja2
 from starlette.concurrency import run_in_threadpool
 
-from arky.core import registry
-from arky.core.config import Config, ConfigError
-from arky.core.db import connect, transaction
-from arky.core.logging import get_logger
-from arky.core.migrate import MigrationError, current_version, latest_migration_version
-from arky.core.registry import (
+from aibot.core import registry
+from aibot.core.config import Config, ConfigError
+from aibot.core.db import connect, transaction
+from aibot.core.logging import get_logger
+from aibot.core.migrate import MigrationError, current_version, latest_migration_version
+from aibot.core.registry import (
     MANIFESTS,
     REQUIRED_INTENTS,
     Capabilities,
@@ -33,7 +33,7 @@ from arky.core.registry import (
     ToggleError,
     list_features,
 )
-from arky.panel.auth import (
+from aibot.panel.auth import (
     PANEL_ACTOR,
     SESSION_TTL,
     count_recent_failures,
@@ -49,7 +49,7 @@ from arky.panel.auth import (
     verify_password,
 )
 
-logger = get_logger("arky.panel.http")
+logger = get_logger("aibot.panel.http")
 
 PANEL_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = PANEL_DIR / "templates"
@@ -521,9 +521,9 @@ def create_app(
     """Build the configured FastAPI admin panel application."""
     missing: list[str] = []
     if config.admin_password_hash is None or not config.admin_password_hash.reveal():
-        missing.append("ARKY_ADMIN_PASSWORD_HASH")
+        missing.append("AIBOT_ADMIN_PASSWORD_HASH")
     if config.session_secret is None or not config.session_secret.reveal():
-        missing.append("ARKY_SESSION_SECRET")
+        missing.append("AIBOT_SESSION_SECRET")
     if missing:
         raise ConfigError(f"missing required panel configuration: {', '.join(missing)}")
 
@@ -563,7 +563,7 @@ def create_app(
                     active_conn.close()
 
     app = FastAPI(
-        title="Arky Admin",
+        title="Bot Admin",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

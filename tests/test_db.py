@@ -1,4 +1,4 @@
-"""Tests for arky.core.db."""
+"""Tests for aibot.core.db."""
 
 from __future__ import annotations
 
@@ -7,13 +7,13 @@ import sqlite3
 import tempfile
 import unittest
 
-from arky.core.db import DatabaseError, connect, transaction
+from aibot.core.db import DatabaseError, connect, transaction
 
 
 class TestDb(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
-        self.db_path = Path(self._tmpdir.name) / "nested" / "dir" / "arky.db"
+        self.db_path = Path(self._tmpdir.name) / "nested" / "dir" / "aibot.db"
         self.conn = connect(self.db_path)
 
     def tearDown(self) -> None:

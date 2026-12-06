@@ -12,7 +12,7 @@ import re
 import sqlite3
 import sys
 
-from arky.core.db import transaction
+from aibot.core.db import transaction
 
 _MIGRATION_PATTERN = re.compile(r"^(\d+)_(.+)\.sql$")
 
@@ -36,8 +36,8 @@ class MigrationError(RuntimeError):
 
 @contextmanager
 def default_migrations_dir() -> Iterator[Path]:
-    """Yield a filesystem path to the packaged ``arky.migrations`` directory."""
-    resource = resources.files("arky.migrations")
+    """Yield a filesystem path to the packaged ``aibot.migrations`` directory."""
+    resource = resources.files("aibot.migrations")
     with resources.as_file(resource) as path:
         yield path
 

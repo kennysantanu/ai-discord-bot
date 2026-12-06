@@ -1,4 +1,4 @@
-"""Stdlib-only tests for arky.panel.auth (hashing, sessions, CSRF, throttling)."""
+"""Stdlib-only tests for aibot.panel.auth (hashing, sessions, CSRF, throttling)."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from arky.core.db import connect
-from arky.core.migrate import migrate
-from arky.panel.auth import (
+from aibot.core.db import connect
+from aibot.core.migrate import migrate
+from aibot.panel.auth import (
     LOGIN_FAILURE_RETENTION,
     LOGIN_WINDOW,
     PANEL_ACTOR,
@@ -198,7 +198,7 @@ class TestSessionsCsrfAndThrottling(unittest.TestCase):
 
     def test_cookie_name_by_env(self) -> None:
         self.assertEqual(session_cookie_name("prod"), PROD_SESSION_COOKIE_NAME)
-        self.assertEqual(session_cookie_name("prod"), "__Host-arky_session")
+        self.assertEqual(session_cookie_name("prod"), "__Host-aibot_session")
         self.assertEqual(session_cookie_name("dev"), SESSION_COOKIE_NAME)
         self.assertEqual(session_cookie_name("test"), SESSION_COOKIE_NAME)
 

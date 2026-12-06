@@ -1,1 +1,1 @@
-"""Feature modules package for Arky v2."""
+"""Feature modules package for aibot v2."""

@@ -1,1 +1,1 @@
-"""Unit tests for Arky v2 foundation."""
+"""Unit tests for aibot v2 foundation."""
