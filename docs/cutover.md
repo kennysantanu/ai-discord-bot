@@ -17,8 +17,12 @@ copies of commands such as `/dl`.
 
 2. **Prepare v2 environment and storage**
 
-   Create `stack.env.v2` from `stack.env.v2.example` with `DISCORD_TOKEN` and
-   `AIBOT_GUILD_ID`.
+   Create `stack.env.v2` from `stack.env.v2.example` and set `DISCORD_TOKEN`,
+   `AIBOT_GUILD_ID`, `AIBOT_ADMIN_PASSWORD_HASH`, and `AIBOT_SESSION_SECRET`
+   (plus `DEADLOCK_API_KEY` if you use an API key for `/dl`). Generate
+   `AIBOT_ADMIN_PASSWORD_HASH` with `python -m aibot admin hash-password`,
+   which outputs colon-separated `scrypt:<n>:<r>:<p>:<salt_b64>:<hash_b64>`
+   hashes.
 
    - **Named volume (default in `docker-compose.v2.yml`)**: The `aibot-data`
      named volume inherits `appuser` (`10001:10001`) ownership automatically
@@ -38,7 +42,7 @@ copies of commands such as `/dl`.
    what it would do; pass `--yes` to execute):
 
    ```sh
-   docker compose -f docker-compose.v2.yml run --rm bot \
+   docker compose -f docker-compose.v2.yml --env-file stack.env.v2 run --rm bot \
      python -m aibot commands clear-global --yes
    ```
 
@@ -47,7 +51,7 @@ copies of commands such as `/dl`.
 4. **Start v2**
 
    ```sh
-   docker compose -f docker-compose.v2.yml up -d --build
+   docker compose -f docker-compose.v2.yml --env-file stack.env.v2 up -d --build
    ```
 
 5. **Verify in Discord**
@@ -61,18 +65,52 @@ copies of commands such as `/dl`.
 
 ```yaml
 ports:
-  - "127.0.0.1:${AIBOT_PANEL_PUBLISH_PORT:-8080}:8080"
+  - "127.0.0.1:${AIBOT_PANEL_PUBLISH_PORT:-8080}:${AIBOT_PANEL_PORT:-8080}"
 ```
 
-- **Host publish port**: Set the Compose variable `AIBOT_PANEL_PUBLISH_PORT`
-  (in your shell or `.env` file) to change the host loopback port without
-  modifying `docker-compose.v2.yml`. For example:
+- **Host publish port**: Set `AIBOT_PANEL_PUBLISH_PORT` (in `stack.env.v2`,
+  your shell, or Portainer's environment variables) to change the host loopback
+  port without modifying `docker-compose.v2.yml`. For example:
 
   ```sh
-  AIBOT_PANEL_PUBLISH_PORT=9080 docker compose -f docker-compose.v2.yml up -d
+  AIBOT_PANEL_PUBLISH_PORT=9080 docker compose -f docker-compose.v2.yml --env-file stack.env.v2 up -d
   ```
 
-- **Container port**: Changing `AIBOT_PANEL_PORT` inside the container requires
-  updating and rebuilding the port mapping in `docker-compose.v2.yml` so the
-  container side (`:8080`) matches the new listening port. Keep `127.0.0.1` as
-  the host bind address so the panel stays on loopback.
+- **Container port**: Set `AIBOT_PANEL_PORT` (in `stack.env.v2`, your shell, or
+  Portainer's environment variables) to change the container listening port
+  without modifying `docker-compose.v2.yml`; the panel container mapping and
+  healthcheck both read `AIBOT_PANEL_PORT`. Keep `127.0.0.1` as the host bind
+  address so the panel stays on loopback.
+
+## Portainer stack
+
+To deploy v2 as a Portainer Git stack instead of running Docker Compose locally:
+
+1. Open **Stacks -> Add stack** and choose **Repository**.
+2. Set the repository to `kennysantanu/ai-discord-bot`, branch to `develop`,
+   and compose path to `docker-compose.v2.yml`. If the repository is private,
+   enable authentication and provide Git credentials (and registry credentials
+   if pulling from a private registry).
+3. In the **Environment variables** editor, click **Load variables from .env
+   file** with `stack.env.v2.example` and fill in the values in Portainer
+   (`DISCORD_TOKEN`, `AIBOT_GUILD_ID`, `AIBOT_ADMIN_PASSWORD_HASH` in
+   `scrypt:<n>:<r>:<p>:<salt_b64>:<hash_b64>` format from
+   `python -m aibot admin hash-password`, and `AIBOT_SESSION_SECRET`, plus
+   optional `DEADLOCK_API_KEY` and any default overrides such as
+   `AIBOT_PANEL_PORT` or `AIBOT_PANEL_PUBLISH_PORT`).
+4. Deploy the stack. Portainer names the persistent data volume
+   `<stack>_aibot-data`. After pushing updates to Git, redeploy with **Re-pull
+   image and redeploy** (or a forced rebuild), because `pull_policy: build` can
+   otherwise reuse a cached image; you can also enable optional GitOps polling
+   or a webhook for automatic updates.
+5. Start the stack first; when reusing the v1 Discord application, open the
+   running `bot` container console and run the one-time clear:
+
+   ```sh
+   python -m aibot commands clear-global --yes
+   ```
+
+   A brief window with duplicate slash commands before the clear completes is
+   expected. Wait until the log shows `remaining_commands=0`.
+6. If Portainer targets a remote Docker host, `127.0.0.1:8080` binds on that
+   remote host, so Tailscale Serve belongs on that Docker host.

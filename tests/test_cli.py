@@ -79,7 +79,7 @@ class TestCli(unittest.TestCase):
         missing_secret = self._run_cli(
             "run",
             "panel",
-            env_overrides={"AIBOT_ADMIN_PASSWORD_HASH": "scrypt$16384$8$1$aa$bb"},
+            env_overrides={"AIBOT_ADMIN_PASSWORD_HASH": "scrypt:16384:8:1:aa:bb"},
         )
         self.assertEqual(missing_secret.returncode, 1)
         self.assertIn("AIBOT_SESSION_SECRET", missing_secret.stderr)
@@ -105,7 +105,9 @@ class TestCli(unittest.TestCase):
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertEqual(result.stderr, "")
         hashed = result.stdout.strip()
-        self.assertTrue(hashed.startswith("scrypt$"))
+        self.assertTrue(hashed.startswith("scrypt:"))
+        self.assertNotIn("$", hashed)
+        self.assertEqual(len(hashed.split(":")), 6)
         self.assertTrue(verify_password("my-pass-123", hashed))
         self.assertFalse(verify_password("wrong-pass", hashed))
 

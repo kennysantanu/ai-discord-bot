@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from aibot.core.db import connect
 from aibot.core.migrate import migrate
@@ -38,7 +39,8 @@ from aibot.panel.auth import (
 class TestPasswordHashing(unittest.TestCase):
     def test_hash_verify_round_trip_and_wrong_password(self) -> None:
         encoded = hash_password("correct-horse-battery-staple", n=1024, r=8, p=1)
-        parts = encoded.split("$")
+        self.assertNotIn("$", encoded)
+        parts = encoded.split(":")
         self.assertEqual(len(parts), 6)
         self.assertEqual(parts[0], "scrypt")
         self.assertEqual(parts[1:4], ["1024", "8", "1"])
@@ -51,20 +53,54 @@ class TestPasswordHashing(unittest.TestCase):
         bad_hashes = [
             "",
             "plain-text",
-            "pbkdf2$1024$8$1$aa$bb",
-            "scrypt$1024$8$1$onlyfive",
-            "scrypt$notint$8$1$YQ==$Yg==",
-            "scrypt$3$8$1$YQ==$Yg==",  # n not power of 2
-            "scrypt$1024$0$1$YQ==$Yg==",
-            "scrypt$1024$8$0$YQ==$Yg==",
-            "scrypt$1024$8$1$not-valid-b64!$Yg==",
-            "scrypt$1024$8$1$$Yg==",
-            "scrypt$1024$8$1$YQ==$",
-            "scrypt$1073741824$8$1$YQ==$Yg==",  # exceeds maxmem
+            "scrypt",
+            "scrypt:",
+            "scrypt:1024",
+            "scrypt$1024$8$1$YQ==$Yg==",  # legacy $ format rejected
+            "pbkdf2:1024:8:1:aa:bb",
+            "scrypt:1024:8:1:onlyfive",
+            "scrypt:1024:8:1:YQ==:Yg==:extra",
+            "scrypt:notint:8:1:YQ==:Yg==",
+            "scrypt:3:8:1:YQ==:Yg==",  # n not power of 2
+            "scrypt:1024:0:1:YQ==:Yg==",
+            "scrypt:1024:8:0:YQ==:Yg==",
+            "scrypt:1024:8:1:not-valid-b64!:Yg==",
+            "scrypt:1024:8:1::Yg==",
+            "scrypt:1024:8:1:YQ==:",
+            "scrypt:1073741824:8:1:YQ==:Yg==",  # exceeds maxmem
         ]
         for bad in bad_hashes:
             with self.subTest(bad=bad):
                 self.assertFalse(verify_password("anything", bad))
+
+    def test_scrypt_parameter_bounds(self) -> None:
+        # p = 2**64 must return False without raising OverflowError/TypeError.
+        self.assertFalse(
+            verify_password("anything", f"scrypt:1024:8:{2**64}:YQ==:Yg==")
+        )
+        # p = 0 and p > 64 must return False.
+        self.assertFalse(verify_password("anything", "scrypt:1024:8:0:YQ==:Yg=="))
+        self.assertFalse(verify_password("anything", "scrypt:1024:8:65:YQ==:Yg=="))
+        # p * r > 1 << 20 with 1 <= p <= 64 and 128 * n * r <= SCRYPT_MAXMEM must return False.
+        self.assertFalse(
+            verify_password("anything", "scrypt:2:32768:33:YQ==:Yg==")
+        )
+
+        # Even if hashlib.scrypt raises OverflowError or TypeError, verify_password returns False.
+        encoded = hash_password("valid-secret", n=1024, r=8, p=1)
+        for exc in (OverflowError("too large"), TypeError("bad arg")):
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch("aibot.panel.auth.hashlib.scrypt", side_effect=exc):
+                    self.assertFalse(verify_password("valid-secret", encoded))
+
+        # Valid hash still verifies.
+        self.assertTrue(verify_password("valid-secret", encoded))
+
+        # hash_password enforces the same parameter bounds.
+        with self.assertRaises(ValueError):
+            hash_password("valid-secret", n=1024, r=8, p=65)
+        with self.assertRaises(ValueError):
+            hash_password("valid-secret", n=2, r=32768, p=33)
 
 
 class TestSessionsCsrfAndThrottling(unittest.TestCase):
