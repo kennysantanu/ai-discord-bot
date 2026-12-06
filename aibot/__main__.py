@@ -65,7 +65,7 @@ def _build_parser() -> argparse.ArgumentParser:
     admin_subparsers = admin_parser.add_subparsers(dest="admin_action", required=True)
     hash_pw_parser = admin_subparsers.add_parser(
         "hash-password",
-        help="Generate a scrypt password hash for AIBOT_ADMIN_PASSWORD_HASH",
+        help="Generate a scrypt password hash (scrypt:<n>:<r>:<p>:<salt_b64>:<hash_b64>) for AIBOT_ADMIN_PASSWORD_HASH",
     )
     hash_pw_parser.add_argument(
         "--stdin",

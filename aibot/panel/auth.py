@@ -18,6 +18,8 @@ SCRYPT_P = 1
 SCRYPT_DKLEN = 32
 SCRYPT_SALT_BYTES = 16
 SCRYPT_MAXMEM = 64 * 1024 * 1024
+SCRYPT_MAX_P = 64
+SCRYPT_MAX_PR = 1 << 20
 
 PANEL_ACTOR = "admin"
 
@@ -68,15 +70,15 @@ def hash_password(
     r: int = SCRYPT_R,
     p: int = SCRYPT_P,
 ) -> str:
-    """Hash ``password`` using scrypt in ``scrypt$n$r$p$salt_b64$hash_b64`` format."""
+    """Hash ``password`` using scrypt in ``scrypt:n:r:p:salt_b64:hash_b64`` format."""
     if not password:
         raise ValueError("password must not be empty")
     if n < 2 or (n & (n - 1)) != 0:
         raise ValueError("scrypt n must be a power of 2 >= 2")
-    if r < 1 or p < 1:
-        raise ValueError("scrypt r and p must be >= 1")
-    if 128 * n * r > SCRYPT_MAXMEM:
-        raise ValueError("scrypt parameters exceed maximum memory limit")
+    if r < 1 or not (1 <= p <= SCRYPT_MAX_P):
+        raise ValueError(f"scrypt r must be >= 1 and 1 <= p <= {SCRYPT_MAX_P}")
+    if p * r > SCRYPT_MAX_PR or 128 * n * r > SCRYPT_MAXMEM:
+        raise ValueError("scrypt parameters exceed maximum limits")
 
     salt = secrets.token_bytes(SCRYPT_SALT_BYTES)
     derived = hashlib.scrypt(
@@ -90,14 +92,14 @@ def hash_password(
     )
     salt_b64 = base64.b64encode(salt).decode("ascii")
     hash_b64 = base64.b64encode(derived).decode("ascii")
-    return f"scrypt${n}${r}${p}${salt_b64}${hash_b64}"
+    return f"scrypt:{n}:{r}:{p}:{salt_b64}:{hash_b64}"
 
 
 def verify_password(password: str, encoded: str) -> bool:
     """Verify ``password`` against an encoded scrypt hash using constant-time compare."""
     if not isinstance(password, str) or not isinstance(encoded, str):
         return False
-    parts = encoded.split("$")
+    parts = encoded.split(":")
     if len(parts) != 6 or parts[0] != "scrypt":
         return False
 
@@ -108,9 +110,9 @@ def verify_password(password: str, encoded: str) -> bool:
     except ValueError:
         return False
 
-    if n < 2 or (n & (n - 1)) != 0 or r < 1 or p < 1:
+    if n < 2 or (n & (n - 1)) != 0 or r < 1 or not (1 <= p <= SCRYPT_MAX_P):
         return False
-    if 128 * n * r > SCRYPT_MAXMEM:
+    if p * r > SCRYPT_MAX_PR or 128 * n * r > SCRYPT_MAXMEM:
         return False
 
     try:
@@ -132,7 +134,7 @@ def verify_password(password: str, encoded: str) -> bool:
             maxmem=SCRYPT_MAXMEM,
             dklen=len(expected),
         )
-    except (ValueError, MemoryError):
+    except (ValueError, MemoryError, OverflowError, TypeError):
         return False
 
     return hmac.compare_digest(derived, expected)

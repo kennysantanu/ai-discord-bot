@@ -32,7 +32,7 @@ class TestConfig(unittest.TestCase):
                 "AIBOT_LOG_LEVEL": " debug ",
                 "AIBOT_PANEL_HOST": " 0.0.0.0 ",
                 "AIBOT_PANEL_PORT": " 9090 ",
-                "AIBOT_ADMIN_PASSWORD_HASH": " scrypt$abc ",
+                "AIBOT_ADMIN_PASSWORD_HASH": " scrypt:abc ",
             }
         )
         self.assertEqual(cfg.env, "prod")
@@ -48,8 +48,8 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.panel_port, 9090)
         self.assertIsInstance(cfg.admin_password_hash, Secret)
         assert cfg.admin_password_hash is not None
-        self.assertEqual(cfg.admin_password_hash.reveal(), "scrypt$abc")
-        self.assertEqual(cfg.admin_password_hash, Secret("scrypt$abc"))
+        self.assertEqual(cfg.admin_password_hash.reveal(), "scrypt:abc")
+        self.assertEqual(cfg.admin_password_hash, Secret("scrypt:abc"))
 
     def test_invalid_env_rejected(self) -> None:
         for bad in ("staging", "", "   ", "DEV"):
@@ -102,7 +102,7 @@ class TestConfig(unittest.TestCase):
         self.assertIn("AIBOT_ADMIN_PASSWORD_HASH", str(ctx_hash.exception))
 
         with self.assertRaises(ConfigError) as ctx_secret:
-            load_config({"AIBOT_ADMIN_PASSWORD_HASH": "scrypt$x"}, require_panel=True)
+            load_config({"AIBOT_ADMIN_PASSWORD_HASH": "scrypt:x"}, require_panel=True)
         self.assertIn("AIBOT_SESSION_SECRET", str(ctx_secret.exception))
 
         with self.assertRaises(ConfigError) as ctx_both:
@@ -112,20 +112,20 @@ class TestConfig(unittest.TestCase):
 
         cfg = load_config(
             {
-                "AIBOT_ADMIN_PASSWORD_HASH": "scrypt$hash",
+                "AIBOT_ADMIN_PASSWORD_HASH": "scrypt:hash",
                 "AIBOT_SESSION_SECRET": "sess-secret-value",
                 "DISCORD_TOKEN": "should-never-be-read",
             },
             require_panel=True,
         )
-        self.assertEqual(cfg.admin_password_hash, Secret("scrypt$hash"))
+        self.assertEqual(cfg.admin_password_hash, Secret("scrypt:hash"))
         self.assertEqual(cfg.session_secret, Secret("sess-secret-value"))
         self.assertIsNone(cfg.discord_token)
         self.assertNotIn("sess-secret-value", repr(cfg))
 
     def test_token_never_in_repr(self) -> None:
         secret = "super-secret-discord-token-999"
-        pw_hash = "scrypt$secret-hash-value"
+        pw_hash = "scrypt:secret-hash-value"
         cfg = load_config(
             {
                 "DISCORD_TOKEN": secret,

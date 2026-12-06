@@ -4,8 +4,13 @@ services:
       context: .
       dockerfile: docker/Dockerfile
     pull_policy: build
-    env_file:
-      - stack.env.v2
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN:?DISCORD_TOKEN is required}
+      AIBOT_GUILD_ID: ${AIBOT_GUILD_ID:?AIBOT_GUILD_ID is required}
+      AIBOT_DB_PATH: ${AIBOT_DB_PATH:-/app/data/aibot.db}
+      AIBOT_ENV: ${AIBOT_ENV:-prod}
+      AIBOT_LOG_LEVEL: ${AIBOT_LOG_LEVEL:-INFO}
+      DEADLOCK_API_KEY: ${DEADLOCK_API_KEY:-}
     volumes:
       - aibot-data:/app/data
     restart: unless-stopped
@@ -28,17 +33,19 @@ services:
       dockerfile: docker/Dockerfile
     pull_policy: build
     command: ["python", "-m", "aibot", "run", "panel"]
-    env_file:
-      - stack.env.v2
     environment:
+      AIBOT_DB_PATH: ${AIBOT_DB_PATH:-/app/data/aibot.db}
+      AIBOT_ENV: ${AIBOT_ENV:-prod}
+      AIBOT_LOG_LEVEL: ${AIBOT_LOG_LEVEL:-INFO}
+      AIBOT_ADMIN_PASSWORD_HASH: ${AIBOT_ADMIN_PASSWORD_HASH:?AIBOT_ADMIN_PASSWORD_HASH is required}
+      AIBOT_SESSION_SECRET: ${AIBOT_SESSION_SECRET:?AIBOT_SESSION_SECRET is required}
       # Listen on all container interfaces so Docker's loopback port map reaches uvicorn.
       AIBOT_PANEL_HOST: "0.0.0.0"
-      # Scrub Discord token from panel service environment even when shared via env_file.
-      DISCORD_TOKEN: ""
+      AIBOT_PANEL_PORT: ${AIBOT_PANEL_PORT:-8080}
     volumes:
       - aibot-data:/app/data
     ports:
-      - "127.0.0.1:${AIBOT_PANEL_PUBLISH_PORT:-8080}:8080"
+      - "127.0.0.1:${AIBOT_PANEL_PUBLISH_PORT:-8080}:${AIBOT_PANEL_PORT:-8080}"
     depends_on:
       bot:
         condition: service_started
@@ -49,7 +56,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import os, sys, urllib.request; port = os.environ.get('AIBOT_PANEL_PORT', '8080'); r = urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=4); sys.exit(0 if r.status == 200 else 1)"
+          "import os, sys, urllib.request; port = os.environ.get('AIBOT_PANEL_PORT') or '8080'; r = urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=4); sys.exit(0 if r.status == 200 else 1)"
         ]
       interval: 30s
       timeout: 5s
