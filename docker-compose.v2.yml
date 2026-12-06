@@ -1,0 +1,26 @@
+services:
+  bot:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    pull_policy: build
+    env_file:
+      - stack.env.v2
+    volumes:
+      - arky-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import datetime, os, sqlite3, sys; p = os.environ.get('ARKY_DB_PATH', '/app/data/arky.db'); c = sqlite3.connect(f'file:{p}?mode=ro', uri=True); r = c.execute('SELECT last_beat_at FROM bot_status WHERE id = 1').fetchone(); c.close(); b = datetime.datetime.fromisoformat(r[0]) if r and r[0] else None; sys.exit(0 if b and (datetime.datetime.now(datetime.timezone.utc) - b).total_seconds() <= 90 else 1)"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  arky-data:

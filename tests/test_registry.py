@@ -431,6 +431,22 @@ class TestRegistryDatabase(unittest.TestCase):
         self.assertEqual(updated.status, "disabled")
         self.assertEqual(updated.reason, "applied")
 
+    def test_mark_applied_failed_leaves_applied_revision_untouched(self) -> None:
+        seed_features(self.conn, MANIFESTS)
+        rev1 = set_desired(self.conn, "deadlock", False, actor="admin")
+        self.assertEqual(rev1, 1)
+        self.assertTrue(mark_applied(self.conn, "deadlock", 1, "disabled"))
+
+        rev2 = set_desired(self.conn, "deadlock", True, actor="admin")
+        self.assertEqual(rev2, 2)
+        self.assertTrue(mark_applied(self.conn, "deadlock", 2, "failed", reason="load boom"))
+
+        state = list_features(self.conn)[0]
+        self.assertEqual(state.revision, 2)
+        self.assertEqual(state.applied_revision, 1)
+        self.assertEqual(state.status, "failed")
+        self.assertEqual(state.reason, "load boom")
+
     def test_toggle_rolls_back_when_audit_insert_fails(self) -> None:
         seed_features(self.conn, MANIFESTS)
         caps = Capabilities(

@@ -1,0 +1,1181 @@
+from __future__ import annotations
+
+import asyncio
+import datetime
+import difflib
+import email.utils
+from html.parser import HTMLParser
+import logging
+import math
+import os
+import re
+import time
+from typing import Any, Awaitable, Callable, Sequence
+
+import aiohttp
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+logger = logging.getLogger(__name__)
+
+API_BASE_URL = "https://api.deadlock-api.com"
+STEAMID64_OFFSET = 76561197960265728
+MAX_ACCOUNT_ID = 0xFFFFFFFF
+
+DEFAULT_TIMEOUT_S = 15.0
+COUNTER_TIMEOUT_S = 45.0
+MAX_RETRY_AFTER_S = 10.0
+RETRYABLE_STATUSES = frozenset({429, 503, 504})
+
+CACHE_TTL_HEROES_S = 6 * 3600.0
+CACHE_TTL_RANKS_S = 6 * 3600.0
+CACHE_TTL_COUNTERS_S = 6 * 3600.0
+CACHE_TTL_PATCHES_S = 10 * 60.0
+
+MIN_COUNTER_MATCHES = 50
+
+EMBED_TITLE_LIMIT = 256
+EMBED_DESCRIPTION_LIMIT = 4096
+EMBED_FIELD_NAME_LIMIT = 256
+EMBED_FIELD_VALUE_LIMIT = 1024
+EMBED_FOOTER_LIMIT = 2048
+EMBED_MAX_FIELDS = 25
+
+_ROMAN_SUBRANKS = {
+    1: "I",
+    2: "II",
+    3: "III",
+    4: "IV",
+    5: "V",
+    6: "VI",
+}
+
+
+class DeadlockAPIError(Exception):
+    """Base error raised for Deadlock API failures."""
+
+    def __init__(
+        self,
+        user_message: str,
+        *,
+        status: int | None = None,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(user_message)
+        self.user_message = user_message
+        self.status = status
+        self.retryable = retryable
+
+
+class DeadlockTimeoutError(DeadlockAPIError):
+    """Raised when a Deadlock API request times out."""
+
+    def __init__(
+        self,
+        user_message: str = "The Deadlock API timed out. Please try again shortly.",
+    ) -> None:
+        super().__init__(user_message, status=None, retryable=True)
+
+
+class DeadlockNotFoundError(DeadlockAPIError):
+    """Raised when a Deadlock API endpoint returns HTTP 404."""
+
+    def __init__(self, user_message: str = "Not found.") -> None:
+        super().__init__(user_message, status=404, retryable=False)
+
+
+class InvalidAccountIDError(ValueError):
+    """Raised when an all-digit player input is outside valid Steam ID bounds."""
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers
+# ---------------------------------------------------------------------------
+
+
+def parse_account_id(player: str) -> int | None:
+    """Parse a 1-10 digit account ID or 17-digit SteamID64 to a uint32 account ID.
+
+    Returns None for non-numeric inputs (caller should treat as Steam name search).
+    Raises InvalidAccountIDError for all-digit inputs that are out of range or wrong length.
+    """
+    cleaned = player.strip()
+    if not cleaned or not (cleaned.isascii() and cleaned.isdigit()):
+        return None
+
+    if 1 <= len(cleaned) <= 10:
+        account_id = int(cleaned)
+    elif len(cleaned) == 17:
+        account_id = int(cleaned) - STEAMID64_OFFSET
+    else:
+        raise InvalidAccountIDError("Numeric ID has invalid length.")
+
+    if 0 < account_id <= MAX_ACCOUNT_ID:
+        return account_id
+    raise InvalidAccountIDError("Numeric ID is out of valid account ID range.")
+
+
+def decompose_badge(badge: int) -> tuple[int, int]:
+    """Split a Deadlock badge integer (tier * 10 + subrank) into (tier, subrank)."""
+    if badge <= 0:
+        return (0, 0)
+    return (badge // 10, badge % 10)
+
+
+def resolve_badge_tier(
+    badge: int,
+    rank: Any = None,
+    subrank: Any = None,
+) -> tuple[int, int]:
+    """Derive (tier, subrank) from badge; only trust rank/subrank if rank*10 + subrank == badge."""
+    if (
+        isinstance(rank, int)
+        and not isinstance(rank, bool)
+        and isinstance(subrank, int)
+        and not isinstance(subrank, bool)
+        and rank >= 0
+        and 0 <= subrank < 10
+        and rank * 10 + subrank == badge
+    ):
+        return (rank, subrank)
+    return decompose_badge(badge)
+
+
+def roman_subrank(subrank: int | None) -> str:
+    """Convert a 1..6 subrank integer into a Roman numeral, or empty string."""
+    if subrank is None:
+        return ""
+    return _ROMAN_SUBRANKS.get(subrank, "")
+
+
+class _PatchHTMLParser(HTMLParser):
+    """HTML-to-plain-text converter that preserves block and line breaks."""
+
+    _BREAK_TAGS = frozenset({"br"})
+    _BLOCK_TAGS = frozenset(
+        {
+            "p",
+            "div",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "tr",
+            "blockquote",
+            "pre",
+            "hr",
+            "section",
+            "article",
+            "ul",
+            "ol",
+        }
+    )
+    _SKIP_TAGS = frozenset({"script", "style"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skip_depth = 0
+        self._empty_block = False
+
+    def _emit_newline(self) -> None:
+        if not self._parts:
+            return
+        if not self._parts[-1].endswith("\n"):
+            self._parts.append("\n")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if tag in self._BREAK_TAGS:
+            self._parts.append("\n")
+        elif tag == "li":
+            self._emit_newline()
+            self._parts.append("- ")
+            self._empty_block = True
+        elif tag in self._BLOCK_TAGS:
+            self._emit_newline()
+            self._empty_block = True
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in self._SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if tag == "li" or tag in self._BLOCK_TAGS:
+            if self._empty_block and tag == "p":
+                # Empty <p></p> tags are used in Steam notes as paragraph dividers.
+                self._parts.append("\n")
+            else:
+                self._emit_newline()
+            self._empty_block = False
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        text = data.replace("\xa0", " ")
+        if text.strip():
+            self._empty_block = False
+        self._parts.append(text)
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts).replace("\r\n", "\n").replace("\r", "\n")
+        lines = [line.rstrip() for line in raw.split("\n")]
+        normalized = "\n".join(lines)
+        normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+        return normalized.strip()
+
+
+def html_to_text(html: str) -> str:
+    """Convert HTML markup to plain text while preserving paragraph and line breaks."""
+    if not html:
+        return ""
+    parser = _PatchHTMLParser()
+    parser.feed(html)
+    parser.close()
+    return parser.get_text()
+
+
+def format_winrate(wins: int, matches: int) -> str:
+    """Format win rate as a one-decimal percentage, or 'N/A' when matches <= 0."""
+    if matches <= 0:
+        return "N/A"
+    return f"{(wins / matches) * 100:.1f}%"
+
+
+def format_duration(seconds: int) -> str:
+    """Format a match duration in seconds as M:SS or H:MM:SS."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def resolve_hero_name(
+    query: str,
+    hero_names: Sequence[str],
+) -> tuple[str | None, list[str]]:
+    """Resolve a hero name by exact match, unique prefix, or up to 3 suggestions."""
+    cleaned = query.strip()
+    if not cleaned:
+        return (None, [])
+
+    q = cleaned.casefold()
+    unique_names: list[str] = []
+    seen: set[str] = set()
+    for name in hero_names:
+        if not name:
+            continue
+        key = name.casefold()
+        if key not in seen:
+            seen.add(key)
+            unique_names.append(name)
+
+    for name in unique_names:
+        if name.casefold() == q:
+            return (name, [])
+
+    prefix_matches = [name for name in unique_names if name.casefold().startswith(q)]
+    if len(prefix_matches) == 1:
+        return (prefix_matches[0], [])
+    if len(prefix_matches) > 1:
+        return (None, sorted(prefix_matches, key=str.casefold)[:3])
+
+    suggestions: list[str] = []
+    seen_suggestions: set[str] = set()
+
+    for name in sorted(unique_names, key=str.casefold):
+        if q in name.casefold():
+            suggestions.append(name)
+            seen_suggestions.add(name.casefold())
+            if len(suggestions) >= 3:
+                return (None, suggestions)
+
+    lower_to_name = {name.casefold(): name for name in unique_names}
+    for match_lower in difflib.get_close_matches(q, lower_to_name.keys(), n=3, cutoff=0.4):
+        if match_lower not in seen_suggestions:
+            suggestions.append(lower_to_name[match_lower])
+            seen_suggestions.add(match_lower)
+            if len(suggestions) >= 3:
+                break
+
+    return (None, suggestions[:3])
+
+
+def _truncate(text: str, limit: int, suffix: str = "...") -> str:
+    """Truncate text to at most limit characters."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if len(suffix) >= limit:
+        return suffix[:limit]
+    return text[: limit - len(suffix)].rstrip() + suffix
+
+
+def sanitize_display_text(text: str, *, max_len: int | None = None) -> str:
+    """Escape Discord mentions and markdown, optionally truncating the raw text first."""
+    cleaned = text.strip()
+    if max_len is not None:
+        cleaned = _truncate(cleaned, max_len)
+    return discord.utils.escape_markdown(discord.utils.escape_mentions(cleaned))
+
+
+def _clamp_embed(embed: discord.Embed, *, description_suffix: str = "...") -> discord.Embed:
+    """Enforce Discord per-field embed size limits defensively without raising."""
+    if embed.title:
+        embed.title = _truncate(str(embed.title), EMBED_TITLE_LIMIT)
+    if embed.description:
+        embed.description = _truncate(
+            str(embed.description),
+            EMBED_DESCRIPTION_LIMIT,
+            suffix=description_suffix,
+        )
+    if embed.footer and embed.footer.text:
+        embed.set_footer(
+            text=_truncate(str(embed.footer.text), EMBED_FOOTER_LIMIT),
+            icon_url=embed.footer.icon_url,
+        )
+
+    fields = list(embed.fields)[:EMBED_MAX_FIELDS]
+    embed.clear_fields()
+    for field in fields:
+        name = _truncate(str(field.name) or "\u200b", EMBED_FIELD_NAME_LIMIT)
+        value = _truncate(str(field.value) or "\u200b", EMBED_FIELD_VALUE_LIMIT)
+        embed.add_field(name=name, value=value, inline=field.inline)
+
+    return embed
+
+
+def _parse_retry_after(header_value: str | None) -> float:
+    """Parse Retry-After header (seconds or HTTP-date), capped at MAX_RETRY_AFTER_S."""
+    if not header_value:
+        return 1.0
+    raw = header_value.strip()
+    try:
+        seconds = float(raw)
+        if math.isfinite(seconds):
+            return max(0.0, min(MAX_RETRY_AFTER_S, seconds))
+    except ValueError:
+        pass
+
+    try:
+        target = email.utils.parsedate_to_datetime(raw)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        delta = (target - now).total_seconds()
+        return max(0.0, min(MAX_RETRY_AFTER_S, delta))
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
+
+
+def _format_patch_date(pub_date: Any) -> str:
+    if not isinstance(pub_date, str) or not pub_date.strip():
+        return ""
+    raw = pub_date.strip()
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        return raw[:10]
+    return raw
+
+
+def _extract_ranked_delta(
+    rank_data: dict[str, Any] | None,
+    match_history: list[dict[str, Any]],
+) -> int | None:
+    """Extract the most recent ranked delta from last_match or match history by match_id."""
+    last_match = rank_data.get("last_match") if isinstance(rank_data, dict) else None
+    if isinstance(last_match, dict):
+        direct = last_match.get("ranked_delta")
+        if isinstance(direct, int) and not isinstance(direct, bool):
+            return direct
+
+        target_match_id = last_match.get("match_id")
+        if target_match_id is not None:
+            for row in match_history:
+                if not isinstance(row, dict):
+                    continue
+                row_delta = row.get("ranked_delta")
+                if (
+                    row.get("match_id") == target_match_id
+                    and isinstance(row_delta, int)
+                    and not isinstance(row_delta, bool)
+                ):
+                    return row_delta
+
+    return None
+
+
+def sort_match_history(match_history: Sequence[Any]) -> list[dict[str, Any]]:
+    """Return valid match-history rows sorted newest-first by start_time."""
+    rows = [r for r in match_history if isinstance(r, dict)]
+
+    def _start_time_key(row: dict[str, Any]) -> tuple[int, float]:
+        raw = row.get("start_time")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return (1, float(raw))
+        return (0, 0.0)
+
+    return sorted(rows, key=_start_time_key, reverse=True)
+
+
+def select_counter_matchups(
+    qualifying: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split qualifying counter rows into (strong_rows, weak_rows) at a 50% win-rate threshold.
+
+    Strong rows have a win rate >= 50% (sorted best first by win rate then most matches, capped at 5).
+    Weak rows have a win rate < 50% (sorted worst first by win rate then most matches, capped at 3).
+    """
+    strong_rows = sorted(
+        (r for r in qualifying if r["wins"] * 2 >= r["matches_played"]),
+        key=lambda r: (-(r["wins"] / r["matches_played"]), -r["matches_played"]),
+    )[:5]
+    weak_rows = sorted(
+        (r for r in qualifying if r["wins"] * 2 < r["matches_played"]),
+        key=lambda r: (r["wins"] / r["matches_played"], -r["matches_played"]),
+    )[:3]
+    return (strong_rows, weak_rows)
+
+
+def _is_non_empty_dict_list(value: Any) -> bool:
+    return isinstance(value, list) and len(value) > 0 and any(isinstance(item, dict) for item in value)
+
+
+def _format_match_outcome(row: dict[str, Any]) -> str:
+    """Determine W/L/? using match_result == player_team."""
+    match_result = row.get("match_result")
+    player_team = row.get("player_team")
+    if match_result is None or player_team is None:
+        return "?"
+    return "W" if match_result == player_team else "L"
+
+
+# ---------------------------------------------------------------------------
+# Cog implementation
+# ---------------------------------------------------------------------------
+
+
+class Deadlock(commands.Cog):
+    """Deadlock player profiles, hero counters, and patch notes."""
+
+    dl = app_commands.Group(
+        name="dl",
+        description="Deadlock stats, hero counters, and patch notes",
+    )
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        self.session: aiohttp.ClientSession | None = None
+        self._cache: dict[str, tuple[float, Any]] = {}
+        self._inflight: dict[str, asyncio.Task[Any]] = {}
+
+    async def cog_load(self) -> None:
+        headers: dict[str, str] = {"User-Agent": "arky-deadlock-cog/1.0"}
+        api_key = (os.getenv("DEADLOCK_API_KEY") or "").strip()
+        if api_key:
+            headers["X-API-KEY"] = api_key
+        self.session = aiohttp.ClientSession(headers=headers)
+
+    async def cog_unload(self) -> None:
+        tasks = list(self._inflight.values())
+        self._inflight.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        if self.session is not None and not self.session.closed:
+            await self.session.close()
+
+    async def cog_app_command_error(
+        self,
+        interaction: discord.Interaction,
+        error: app_commands.AppCommandError,
+    ) -> None:
+        orig = getattr(error, "original", error)
+        logger.error(
+            "deadlock_command_error command=%s error_class=%s",
+            getattr(interaction.command, "qualified_name", "unknown"),
+            type(orig).__name__,
+            exc_info=orig,
+        )
+        message = "Something went wrong while running this Deadlock command. Please try again shortly."
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(
+                    message,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            else:
+                await interaction.response.send_message(
+                    message,
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except discord.HTTPException:
+            logger.warning("deadlock_command_error_response_failed")
+
+    async def _get_json(
+        self,
+        endpoint_template: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: float = DEFAULT_TIMEOUT_S,
+    ) -> Any:
+        if self.session is None or self.session.closed:
+            raise DeadlockAPIError("Deadlock HTTP session is not available.")
+
+        url = f"{API_BASE_URL}{path}"
+        req_timeout = aiohttp.ClientTimeout(total=timeout)
+
+        for attempt in range(2):
+            started = time.monotonic()
+            retry_wait: float | None = None
+            try:
+                async with self.session.get(
+                    url,
+                    params=params,
+                    timeout=req_timeout,
+                ) as resp:
+                    status = resp.status
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    logger.info(
+                        "deadlock_api endpoint=%s status=%s elapsed_ms=%d",
+                        endpoint_template,
+                        status,
+                        elapsed_ms,
+                    )
+
+                    if status == 200:
+                        try:
+                            return await resp.json(content_type=None)
+                        except (ValueError, aiohttp.ContentTypeError) as exc:
+                            raise DeadlockAPIError(
+                                "Received an invalid response from the Deadlock API.",
+                                status=status,
+                            ) from exc
+
+                    if status in RETRYABLE_STATUSES:
+                        if attempt == 0:
+                            retry_wait = _parse_retry_after(resp.headers.get("Retry-After"))
+                        else:
+                            raise DeadlockAPIError(
+                                "The Deadlock API is busy right now. Please try again shortly.",
+                                status=status,
+                                retryable=True,
+                            )
+                    elif status == 404:
+                        raise DeadlockNotFoundError()
+                    else:
+                        raise DeadlockAPIError(
+                            f"Deadlock API request failed (HTTP {status}).",
+                            status=status,
+                        )
+
+            except asyncio.TimeoutError as exc:
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                logger.warning(
+                    "deadlock_api endpoint=%s status=timeout elapsed_ms=%d",
+                    endpoint_template,
+                    elapsed_ms,
+                )
+                raise DeadlockTimeoutError() from exc
+            except aiohttp.ClientError as exc:
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                logger.warning(
+                    "deadlock_api endpoint=%s status=client_error elapsed_ms=%d",
+                    endpoint_template,
+                    elapsed_ms,
+                )
+                raise DeadlockAPIError(
+                    "Could not reach the Deadlock API right now. Please try again shortly."
+                ) from exc
+
+            if retry_wait is not None:
+                await asyncio.sleep(retry_wait)
+                continue
+
+        raise DeadlockAPIError(
+            "The Deadlock API is busy right now. Please try again shortly.",
+            retryable=True,
+        )
+
+    async def _get_cached(
+        self,
+        key: str,
+        ttl_seconds: float,
+        fetcher: Callable[[], Awaitable[Any]],
+        *,
+        validator: Callable[[Any], bool] | None = None,
+    ) -> Any:
+        now = time.monotonic()
+        cached = self._cache.get(key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+
+        task = self._inflight.get(key)
+        if task is None:
+            async def _runner() -> Any:
+                try:
+                    value = await fetcher()
+                    if validator is not None and not validator(value):
+                        raise DeadlockAPIError(
+                            "Received an empty or invalid response from the Deadlock API.",
+                            retryable=True,
+                        )
+                finally:
+                    self._inflight.pop(key, None)
+                self._cache[key] = (time.monotonic() + ttl_seconds, value)
+                return value
+
+            task = asyncio.create_task(_runner())
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            self._inflight[key] = task
+
+        return await asyncio.shield(task)
+
+    async def _get_heroes(self) -> list[dict[str, Any]]:
+        data = await self._get_cached(
+            "heroes",
+            CACHE_TTL_HEROES_S,
+            lambda: self._get_json("/v1/assets/heroes", "/v1/assets/heroes"),
+            validator=_is_non_empty_dict_list,
+        )
+        return data
+
+    async def _get_ranks(self) -> dict[int, dict[str, Any]]:
+        data = await self._get_cached(
+            "ranks",
+            CACHE_TTL_RANKS_S,
+            lambda: self._get_json("/v1/assets/ranks", "/v1/assets/ranks"),
+            validator=_is_non_empty_dict_list,
+        )
+        result: dict[int, dict[str, Any]] = {}
+        for entry in data:
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("tier"), int)
+                and not isinstance(entry.get("tier"), bool)
+            ):
+                result[entry["tier"]] = entry
+        return result
+
+    async def _get_counter_stats(self) -> list[dict[str, Any]]:
+        data = await self._get_cached(
+            "counter-all",
+            CACHE_TTL_COUNTERS_S,
+            lambda: self._get_json(
+                "/v1/analytics/hero-counter-stats",
+                "/v1/analytics/hero-counter-stats",
+                timeout=COUNTER_TIMEOUT_S,
+            ),
+            validator=_is_non_empty_dict_list,
+        )
+        return data
+
+    async def _get_patches(self) -> list[dict[str, Any]]:
+        data = await self._get_cached(
+            "patches",
+            CACHE_TTL_PATCHES_S,
+            lambda: self._get_json("/v2/patches", "/v2/patches"),
+            validator=_is_non_empty_dict_list,
+        )
+        return data
+
+    async def _fetch_steam_metadata(
+        self,
+        account_id: int,
+    ) -> tuple[str | None, int | None]:
+        search_rows = await self._get_json(
+            "/v1/players/steam-search",
+            "/v1/players/steam-search",
+            params={
+                "search_query": str(account_id),
+                "limit": "5",
+                "min_matches_played_last_30d": "0",
+            },
+        )
+        if isinstance(search_rows, list):
+            for row in search_rows:
+                if isinstance(row, dict) and row.get("account_id") == account_id:
+                    raw_name = row.get("personaname")
+                    persona = (
+                        raw_name.strip()
+                        if isinstance(raw_name, str) and raw_name.strip()
+                        else None
+                    )
+                    raw_30d = row.get("matches_played_last_30d")
+                    m30 = (
+                        raw_30d
+                        if isinstance(raw_30d, int) and not isinstance(raw_30d, bool)
+                        else None
+                    )
+                    return (persona, m30)
+        return (None, None)
+
+    async def _fetch_player_rank(self, account_id: int) -> dict[str, Any] | None:
+        try:
+            data = await self._get_json(
+                "/v1/players/{account_id}/rank",
+                f"/v1/players/{account_id}/rank",
+            )
+            return data if isinstance(data, dict) else None
+        except DeadlockNotFoundError:
+            return None
+
+    async def _fetch_match_history(self, account_id: int) -> list[dict[str, Any]]:
+        try:
+            data = await self._get_json(
+                "/v1/players/{account_id}/match-history",
+                f"/v1/players/{account_id}/match-history",
+            )
+            return data if isinstance(data, list) else []
+        except DeadlockNotFoundError:
+            return []
+
+    @dl.command(name="profile", description="Look up a Deadlock player's rank and recent matches")
+    @app_commands.describe(player="Steam name, 1-10 digit account ID, or 17-digit SteamID64")
+    async def profile(
+        self,
+        interaction: discord.Interaction,
+        player: app_commands.Range[str, 1, 64] | None = None,
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+
+        if player is None or not player.strip():
+            await interaction.followup.send(
+                "Usage: `/dl profile <player>` — pass a Steam name, 1-10 digit account ID, or 17-digit SteamID64.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        query = player.strip()
+        try:
+            account_id = parse_account_id(query)
+        except InvalidAccountIDError:
+            safe_query = sanitize_display_text(query, max_len=64)
+            await interaction.followup.send(
+                f'Invalid Steam account ID "{safe_query}". Pass a 1-10 digit account ID (up to {MAX_ACCOUNT_ID}), a 17-digit SteamID64, or a Steam name.',
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        persona_name: str | None = None
+        matches_30d: int | None = None
+        numeric_lookup = account_id is not None
+
+        try:
+            if not numeric_lookup:
+                try:
+                    search_rows = await self._get_json(
+                        "/v1/players/steam-search",
+                        "/v1/players/steam-search",
+                        params={"search_query": query, "limit": "5"},
+                    )
+                except DeadlockNotFoundError:
+                    search_rows = []
+
+                rows = [r for r in search_rows if isinstance(r, dict)] if isinstance(search_rows, list) else []
+                if not rows:
+                    await interaction.followup.send(
+                        "No Steam player found for that query. Try another Steam name or a 17-digit SteamID64.",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    return
+
+                exact = [
+                    r
+                    for r in rows
+                    if isinstance(r.get("personaname"), str)
+                    and r["personaname"].strip().casefold() == query.casefold()
+                ]
+                chosen: dict[str, Any] | None = None
+                if len(exact) == 1:
+                    chosen = exact[0]
+                elif len(rows) == 1:
+                    chosen = rows[0]
+
+                if chosen is None:
+                    lines = ["Multiple players matched. Please refine your Steam name or pass an account ID:"]
+                    for row in rows[:3]:
+                        name = sanitize_display_text(
+                            str(row.get("personaname") or "Unknown"),
+                            max_len=64,
+                        )
+                        raw_row_aid = row.get("account_id")
+                        aid_text = (
+                            f"`{raw_row_aid}`"
+                            if isinstance(raw_row_aid, int) and not isinstance(raw_row_aid, bool)
+                            else sanitize_display_text(str(raw_row_aid or "?"), max_len=32)
+                        )
+                        m30 = row.get("matches_played_last_30d")
+                        m30_text = (
+                            f"{m30} matches (30d)"
+                            if isinstance(m30, int) and not isinstance(m30, bool)
+                            else "30d unknown"
+                        )
+                        lines.append(f"- **{name}** (ID {aid_text}, {m30_text})")
+                    await interaction.followup.send(
+                        _truncate("\n".join(lines), 1900),
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    return
+
+                raw_aid = chosen.get("account_id")
+                if not isinstance(raw_aid, int) or isinstance(raw_aid, bool):
+                    await interaction.followup.send(
+                        "Could not read an account ID for that player. Try a 17-digit SteamID64.",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    return
+                account_id = raw_aid
+                raw_name = chosen.get("personaname")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    persona_name = raw_name.strip()
+                raw_30d = chosen.get("matches_played_last_30d")
+                if isinstance(raw_30d, int) and not isinstance(raw_30d, bool):
+                    matches_30d = raw_30d
+
+            assert account_id is not None
+            if numeric_lookup:
+                rank_res, history_res, ranks_res, heroes_res, meta_res = await asyncio.gather(
+                    self._fetch_player_rank(account_id),
+                    self._fetch_match_history(account_id),
+                    self._get_ranks(),
+                    self._get_heroes(),
+                    self._fetch_steam_metadata(account_id),
+                    return_exceptions=True,
+                )
+                if not isinstance(meta_res, BaseException):
+                    persona_name, matches_30d = meta_res
+                elif not isinstance(meta_res, DeadlockAPIError):
+                    raise meta_res
+            else:
+                rank_res, history_res, ranks_res, heroes_res = await asyncio.gather(
+                    self._fetch_player_rank(account_id),
+                    self._fetch_match_history(account_id),
+                    self._get_ranks(),
+                    self._get_heroes(),
+                    return_exceptions=True,
+                )
+
+            for res in (rank_res, history_res, ranks_res, heroes_res):
+                if isinstance(res, BaseException):
+                    raise res
+
+            rank_data = rank_res
+            match_history = history_res
+            ranks_map = ranks_res
+            heroes_list = heroes_res
+        except DeadlockAPIError as exc:
+            await interaction.followup.send(
+                exc.user_message,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        hero_names_by_id = {
+            h["id"]: h["name"]
+            for h in heroes_list
+            if isinstance(h, dict)
+            and isinstance(h.get("id"), int)
+            and not isinstance(h.get("id"), bool)
+            and isinstance(h.get("name"), str)
+        }
+
+        title = (
+            sanitize_display_text(persona_name)
+            if persona_name
+            else f"account {account_id}"
+        )
+
+        badge = rank_data.get("badge") if isinstance(rank_data, dict) else None
+        if isinstance(badge, int) and not isinstance(badge, bool) and badge > 0:
+            raw_tier = rank_data.get("rank") if isinstance(rank_data, dict) else None
+            raw_subrank = rank_data.get("subrank") if isinstance(rank_data, dict) else None
+            tier, subrank = resolve_badge_tier(badge, raw_tier, raw_subrank)
+            tier_info = ranks_map.get(tier, {})
+            tier_name = sanitize_display_text(str(tier_info.get("name") or f"Tier {tier}"))
+            roman = roman_subrank(subrank)
+            rank_label = f"{tier_name} {roman}".strip()
+            description = f"{rank_label} (Badge {badge})"
+        else:
+            description = "Unranked"
+
+        sorted_history = sort_match_history(match_history)
+        delta = _extract_ranked_delta(rank_data, sorted_history)
+        if isinstance(delta, int) and not isinstance(delta, bool):
+            delta_text = "0" if delta == 0 else f"{delta:+d}"
+            description = f"{description} · Last ranked: {delta_text}"
+
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=discord.Color.blurple(),
+        )
+
+        recent_rows = sorted_history[:5]
+        if recent_rows:
+            match_lines: list[str] = []
+            for row in recent_rows:
+                hero_id = row.get("hero_id")
+                raw_hero = hero_names_by_id.get(
+                    hero_id,
+                    f"Hero #{hero_id}" if hero_id is not None else "Unknown",
+                )
+                hero_name = sanitize_display_text(raw_hero)
+                outcome = _format_match_outcome(row)
+                kills = row.get("player_kills")
+                deaths = row.get("player_deaths")
+                assists = row.get("player_assists")
+                kda = (
+                    f"{kills}/{deaths}/{assists}"
+                    if kills is not None and deaths is not None and assists is not None
+                    else "?/?/?"
+                )
+                net_worth = row.get("net_worth")
+                nw_text = (
+                    f"{net_worth:,}"
+                    if isinstance(net_worth, int) and not isinstance(net_worth, bool)
+                    else "?"
+                )
+                duration_s = row.get("match_duration_s")
+                dur_text = (
+                    format_duration(duration_s)
+                    if isinstance(duration_s, int) and not isinstance(duration_s, bool)
+                    else "?"
+                )
+                match_lines.append(f"{hero_name}  {outcome}  {kda}  {nw_text}  {dur_text}")
+            recent_value = "\n".join(match_lines)
+        else:
+            recent_value = "No recent matches"
+
+        embed.add_field(name="Recent matches", value=recent_value, inline=False)
+
+        if isinstance(matches_30d, int) and not isinstance(matches_30d, bool):
+            embed.add_field(name="Last 30 days", value=f"{matches_30d} matches", inline=False)
+
+        embed.set_footer(text="deadlock-api.com")
+        _clamp_embed(embed)
+        await interaction.followup.send(
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @dl.command(name="counter", description="Show hero matchup counters from Deadlock analytics")
+    @app_commands.describe(hero="Deadlock hero name")
+    async def counter(
+        self,
+        interaction: discord.Interaction,
+        hero: app_commands.Range[str, 1, 32],
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+
+        query = hero.strip()
+        if not query:
+            await interaction.followup.send(
+                "Please provide a hero name, e.g. `/dl counter Infernus`.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        try:
+            heroes_list = await self._get_heroes()
+            heroes_by_lower: dict[str, dict[str, Any]] = {}
+            hero_names_by_id: dict[int, str] = {}
+            hero_names: list[str] = []
+            for item in heroes_list:
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("id"), int)
+                    and not isinstance(item.get("id"), bool)
+                    and isinstance(item.get("name"), str)
+                ):
+                    hero_names_by_id[item["id"]] = item["name"]
+                    if item.get("disabled") is True:
+                        continue
+                    heroes_by_lower[item["name"].casefold()] = item
+                    hero_names.append(item["name"])
+
+            matched_name, suggestions = resolve_hero_name(query, hero_names)
+            if matched_name is None:
+                safe_query = sanitize_display_text(query, max_len=64)
+                if suggestions:
+                    safe_suggestions = [sanitize_display_text(s) for s in suggestions]
+                    await interaction.followup.send(
+                        f'Unknown or ambiguous hero "{safe_query}". Did you mean: {", ".join(safe_suggestions)}?',
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                else:
+                    await interaction.followup.send(
+                        f'Could not find a hero matching "{safe_query}".',
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                return
+
+            target_hero = heroes_by_lower[matched_name.casefold()]
+            counter_rows = await self._get_counter_stats()
+        except DeadlockAPIError as exc:
+            await interaction.followup.send(
+                exc.user_message,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        target_id: int = target_hero["id"]
+        target_name = sanitize_display_text(target_hero["name"])
+
+        qualifying: list[dict[str, Any]] = []
+        for row in counter_rows:
+            if not isinstance(row, dict):
+                continue
+            if row.get("hero_id") != target_id or row.get("enemy_hero_id") == target_id:
+                continue
+            matches = row.get("matches_played")
+            wins = row.get("wins")
+            if (
+                isinstance(matches, int)
+                and not isinstance(matches, bool)
+                and isinstance(wins, int)
+                and not isinstance(wins, bool)
+                and matches >= MIN_COUNTER_MATCHES
+            ):
+                qualifying.append(row)
+
+        if not qualifying:
+            await interaction.followup.send(
+                f"No matchup data with at least {MIN_COUNTER_MATCHES} matches found for **{target_name}**.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        strong_rows, weak_rows = select_counter_matchups(qualifying)
+
+        def _format_counter_row(row: dict[str, Any]) -> str:
+            enemy_id = row.get("enemy_hero_id")
+            raw_enemy = hero_names_by_id.get(
+                enemy_id,
+                f"Hero #{enemy_id}" if enemy_id is not None else "Unknown",
+            )
+            enemy_name = sanitize_display_text(raw_enemy)
+            wr = format_winrate(row["wins"], row["matches_played"])
+            matches_str = f"{row['matches_played']:,}"
+            kills = row.get("kills")
+            deaths = row.get("deaths")
+            if (
+                isinstance(kills, (int, float))
+                and not isinstance(kills, bool)
+                and isinstance(deaths, (int, float))
+                and not isinstance(deaths, bool)
+            ):
+                kd = kills / deaths if deaths > 0 else float(kills)
+                kd_str = f"{kd:.1f} K/D"
+            else:
+                kd_str = "N/A K/D"
+            return f"{enemy_name}  {wr} WR  ({matches_str} matches)  {kd_str}"
+
+        description = (
+            f"Sample is thin (only {len(qualifying)} qualifying matchup"
+            f"{'' if len(qualifying) == 1 else 's'} with {MIN_COUNTER_MATCHES}+ matches)."
+            if len(qualifying) <= 5
+            else None
+        )
+
+        embed = discord.Embed(
+            title=f"{target_name} counters",
+            description=description,
+            color=discord.Color.orange(),
+        )
+        if strong_rows:
+            embed.add_field(
+                name="Strong against",
+                value="\n".join(_format_counter_row(r) for r in strong_rows),
+                inline=False,
+            )
+        if weak_rows:
+            embed.add_field(
+                name="Weak against",
+                value="\n".join(_format_counter_row(r) for r in weak_rows),
+                inline=False,
+            )
+        embed.set_footer(text="deadlock-api.com")
+        _clamp_embed(embed)
+        await interaction.followup.send(
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @dl.command(name="patch", description="Show the latest Deadlock patch notes")
+    @app_commands.describe(count="Number of recent patches to show (1 to 5)")
+    async def patch(
+        self,
+        interaction: discord.Interaction,
+        count: app_commands.Range[int, 1, 5] = 1,
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+
+        try:
+            patches = await self._get_patches()
+        except DeadlockAPIError as exc:
+            await interaction.followup.send(
+                exc.user_message,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        valid_patches = [p for p in patches if isinstance(p, dict)]
+        if not valid_patches:
+            await interaction.followup.send(
+                "No Deadlock patch notes are available right now.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        for entry in valid_patches[:count]:
+            raw_title = str(entry.get("title") or "Deadlock Patch").strip() or "Deadlock Patch"
+            title = sanitize_display_text(raw_title)
+            link = entry.get("link")
+            url = link.strip() if isinstance(link, str) and link.strip().startswith(("http://", "https://")) else None
+            raw_html = entry.get("content")
+            body = html_to_text(raw_html) if isinstance(raw_html, str) else ""
+            if not body:
+                body = "No patch notes text provided."
+            else:
+                body = discord.utils.escape_mentions(body)
+
+            source = _truncate(str(entry.get("source") or "").strip(), 128)
+            pub_date = _truncate(_format_patch_date(entry.get("pub_date")), 64)
+            footer_parts = [part for part in (source, pub_date) if part]
+            footer_text = " · ".join(footer_parts) if footer_parts else "deadlock-api.com"
+
+            embed = discord.Embed(
+                title=title,
+                url=url,
+                description=body,
+                color=discord.Color.teal(),
+            )
+            embed.set_footer(text=footer_text)
+            _clamp_embed(embed, description_suffix="... (truncated)")
+            await interaction.followup.send(
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(Deadlock(bot))

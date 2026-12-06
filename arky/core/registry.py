@@ -9,6 +9,8 @@ import json
 import sqlite3
 
 from arky.core.db import transaction
+from arky.core.manifest import FeatureManifest
+from modules.deadlock.manifest import MANIFEST as _DEADLOCK_MANIFEST
 
 
 MAX_KEY_LENGTH = 64
@@ -22,19 +24,6 @@ class RegistryError(ValueError):
 
 class ToggleError(ValueError):
     """Raised when a requested feature toggle violates registry or capability rules."""
-
-
-@dataclass(frozen=True)
-class FeatureManifest:
-    key: str
-    name: str
-    description: str
-    extension: str | None
-    commands: tuple[str, ...] = ()
-    requires_llm: bool = False
-    requires_intents: tuple[str, ...] = ()
-    default_enabled: bool = False
-    depends_on: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -54,16 +43,7 @@ class FeatureState:
     reason: str | None
 
 
-MANIFESTS: tuple[FeatureManifest, ...] = (
-    FeatureManifest(
-        key="deadlock",
-        name="Deadlock stats",
-        description="Deadlock player, matchup and patch commands",
-        extension="modules.deadlock.cog",
-        commands=("dl",),
-        default_enabled=True,
-    ),
-)
+MANIFESTS: tuple[FeatureManifest, ...] = (_DEADLOCK_MANIFEST,)
 
 
 def validate_registry(manifests: Iterable[FeatureManifest]) -> None:
@@ -367,10 +347,18 @@ def mark_applied(
         raise ValueError(f"invalid status {status!r}; expected one of ({allowed})")
 
     with transaction(conn):
-        cursor = conn.execute(
-            "UPDATE features "
-            "SET applied_revision = ?, status = ?, reason = ? "
-            "WHERE key = ? AND revision = ?",
-            (revision, status, reason, key, revision),
-        )
+        if status == "failed":
+            cursor = conn.execute(
+                "UPDATE features "
+                "SET status = ?, reason = ? "
+                "WHERE key = ? AND revision = ?",
+                (status, reason, key, revision),
+            )
+        else:
+            cursor = conn.execute(
+                "UPDATE features "
+                "SET applied_revision = ?, status = ?, reason = ? "
+                "WHERE key = ? AND revision = ?",
+                (revision, status, reason, key, revision),
+            )
         return cursor.rowcount > 0
