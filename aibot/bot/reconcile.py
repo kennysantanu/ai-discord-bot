@@ -12,11 +12,11 @@ import time
 from typing import Any
 import weakref
 
-from arky import __version__
-from arky.core.config import Config
-from arky.core.db import transaction
-from arky.core.logging import get_logger
-from arky.core.registry import (
+from aibot import __version__
+from aibot.core.config import Config
+from aibot.core.db import transaction
+from aibot.core.logging import get_logger
+from aibot.core.registry import (
     REQUIRED_INTENTS,
     Capabilities,
     FeatureManifest,

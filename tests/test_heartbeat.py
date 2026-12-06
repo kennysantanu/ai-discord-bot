@@ -15,11 +15,11 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from arky import __version__
-from arky.bot import heartbeat as heartbeat_mod
-from arky.bot.heartbeat import heartbeat_loop, write_heartbeat
-from arky.core.db import connect, transaction
-from arky.core.migrate import current_version, migrate
+from aibot import __version__
+from aibot.bot import heartbeat as heartbeat_mod
+from aibot.bot.heartbeat import heartbeat_loop, write_heartbeat
+from aibot.core.db import connect, transaction
+from aibot.core.migrate import current_version, migrate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -222,7 +222,7 @@ class TestDockerHealthcheck(unittest.TestCase):
 
     def _run_healthcheck(self) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
-        env["ARKY_DB_PATH"] = str(self.db_path)
+        env["AIBOT_DB_PATH"] = str(self.db_path)
         return subprocess.run(
             [sys.executable, "-c", self.script],
             env=env,

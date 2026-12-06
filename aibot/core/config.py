@@ -1,4 +1,4 @@
-"""Typed configuration loading for Arky v2."""
+"""Typed configuration loading for aibot v2."""
 
 from __future__ import annotations
 
@@ -77,21 +77,21 @@ def load_config(
     """Load and validate configuration from a mapping or ``os.environ``."""
     source: Mapping[str, str] = os.environ if env is None else env
 
-    raw_env = _get_stripped(source, "ARKY_ENV")
+    raw_env = _get_stripped(source, "AIBOT_ENV")
     app_env = "dev" if raw_env is None else raw_env
     if app_env not in VALID_ENVS:
         allowed = ", ".join(sorted(VALID_ENVS))
-        raise ConfigError(f"ARKY_ENV must be one of ({allowed}), got {app_env!r}")
+        raise ConfigError(f"AIBOT_ENV must be one of ({allowed}), got {app_env!r}")
 
-    raw_db_path = _get_stripped(source, "ARKY_DB_PATH")
+    raw_db_path = _get_stripped(source, "AIBOT_DB_PATH")
     if raw_db_path is None:
-        db_path = Path("data/arky.db")
+        db_path = Path("data/aibot.db")
     elif not raw_db_path:
-        raise ConfigError("ARKY_DB_PATH must not be empty")
+        raise ConfigError("AIBOT_DB_PATH must not be empty")
     else:
         db_path = Path(raw_db_path)
 
-    raw_guild_id = _get_stripped(source, "ARKY_GUILD_ID")
+    raw_guild_id = _get_stripped(source, "AIBOT_GUILD_ID")
     guild_id: int | None
     if raw_guild_id is None or raw_guild_id == "":
         guild_id = None
@@ -99,9 +99,9 @@ def load_config(
         try:
             guild_id = int(raw_guild_id)
         except ValueError as exc:
-            raise ConfigError(f"ARKY_GUILD_ID must be an integer, got {raw_guild_id!r}") from exc
+            raise ConfigError(f"AIBOT_GUILD_ID must be an integer, got {raw_guild_id!r}") from exc
         if guild_id <= 0:
-            raise ConfigError(f"ARKY_GUILD_ID must be a positive integer, got {guild_id}")
+            raise ConfigError(f"AIBOT_GUILD_ID must be a positive integer, got {guild_id}")
 
     if require_panel and not require_bot:
         discord_token = None
@@ -109,23 +109,23 @@ def load_config(
         raw_token = _get_stripped(source, "DISCORD_TOKEN")
         discord_token = Secret(raw_token) if raw_token else None
 
-    raw_log_level = _get_stripped(source, "ARKY_LOG_LEVEL")
+    raw_log_level = _get_stripped(source, "AIBOT_LOG_LEVEL")
     log_level = "INFO" if raw_log_level is None else raw_log_level.upper()
     if log_level not in VALID_LOG_LEVELS:
         allowed_levels = ", ".join(sorted(VALID_LOG_LEVELS))
         raise ConfigError(
-            f"ARKY_LOG_LEVEL must be one of ({allowed_levels}), got {raw_log_level!r}"
+            f"AIBOT_LOG_LEVEL must be one of ({allowed_levels}), got {raw_log_level!r}"
         )
 
-    raw_panel_host = _get_stripped(source, "ARKY_PANEL_HOST")
+    raw_panel_host = _get_stripped(source, "AIBOT_PANEL_HOST")
     if raw_panel_host is None:
         panel_host = "127.0.0.1"
     elif not raw_panel_host:
-        raise ConfigError("ARKY_PANEL_HOST must not be empty")
+        raise ConfigError("AIBOT_PANEL_HOST must not be empty")
     else:
         panel_host = raw_panel_host
 
-    raw_panel_port = _get_stripped(source, "ARKY_PANEL_PORT")
+    raw_panel_port = _get_stripped(source, "AIBOT_PANEL_PORT")
     if raw_panel_port is None:
         panel_port = 8080
     else:
@@ -133,15 +133,15 @@ def load_config(
             panel_port = int(raw_panel_port)
         except ValueError as exc:
             raise ConfigError(
-                f"ARKY_PANEL_PORT must be an integer, got {raw_panel_port!r}"
+                f"AIBOT_PANEL_PORT must be an integer, got {raw_panel_port!r}"
             ) from exc
         if not 1 <= panel_port <= 65535:
-            raise ConfigError(f"ARKY_PANEL_PORT must be in 1-65535, got {panel_port}")
+            raise ConfigError(f"AIBOT_PANEL_PORT must be in 1-65535, got {panel_port}")
 
-    raw_admin_hash = _get_stripped(source, "ARKY_ADMIN_PASSWORD_HASH")
+    raw_admin_hash = _get_stripped(source, "AIBOT_ADMIN_PASSWORD_HASH")
     admin_password_hash = Secret(raw_admin_hash) if raw_admin_hash else None
 
-    raw_session_secret = _get_stripped(source, "ARKY_SESSION_SECRET")
+    raw_session_secret = _get_stripped(source, "AIBOT_SESSION_SECRET")
     session_secret = Secret(raw_session_secret) if raw_session_secret else None
 
     if require_bot:
@@ -149,16 +149,16 @@ def load_config(
         if discord_token is None:
             missing.append("DISCORD_TOKEN")
         if guild_id is None:
-            missing.append("ARKY_GUILD_ID")
+            missing.append("AIBOT_GUILD_ID")
         if missing:
             raise ConfigError(f"missing required bot configuration: {', '.join(missing)}")
 
     if require_panel:
         missing_panel: list[str] = []
         if admin_password_hash is None:
-            missing_panel.append("ARKY_ADMIN_PASSWORD_HASH")
+            missing_panel.append("AIBOT_ADMIN_PASSWORD_HASH")
         if session_secret is None:
-            missing_panel.append("ARKY_SESSION_SECRET")
+            missing_panel.append("AIBOT_SESSION_SECRET")
         if missing_panel:
             raise ConfigError(
                 f"missing required panel configuration: {', '.join(missing_panel)}"

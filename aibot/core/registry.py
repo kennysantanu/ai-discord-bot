@@ -8,8 +8,8 @@ from datetime import datetime, timezone
 import json
 import sqlite3
 
-from arky.core.db import transaction
-from arky.core.manifest import FeatureManifest
+from aibot.core.db import transaction
+from aibot.core.manifest import FeatureManifest
 from modules.deadlock.manifest import MANIFEST as _DEADLOCK_MANIFEST
 
 

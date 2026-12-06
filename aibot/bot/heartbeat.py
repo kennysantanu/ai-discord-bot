@@ -7,10 +7,10 @@ from datetime import datetime, timezone
 import sqlite3
 from typing import Any
 
-from arky import __version__
-from arky.bot.reconcile import _get_bot_guild_id
-from arky.core.db import transaction
-from arky.core.logging import get_logger
+from aibot import __version__
+from aibot.bot.reconcile import _get_bot_guild_id
+from aibot.core.db import transaction
+from aibot.core.logging import get_logger
 
 logger = get_logger(__name__)
 

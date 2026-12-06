@@ -1,4 +1,4 @@
-"""CLI entrypoint for ``python -m arky``."""
+"""CLI entrypoint for ``python -m aibot``."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ import sqlite3
 import sys
 from typing import Any
 
-from arky.core.config import ConfigError, load_config
-from arky.core.db import connect
-from arky.core.logging import configure_logging, get_logger
-from arky.core.migrate import MigrationError, current_version, default_migrations_dir, migrate
-from arky.core.registry import MANIFESTS, RegistryError, list_features, seed_features, validate_registry
+from aibot.core.config import ConfigError, load_config
+from aibot.core.db import connect
+from aibot.core.logging import configure_logging, get_logger
+from aibot.core.migrate import MigrationError, current_version, default_migrations_dir, migrate
+from aibot.core.registry import MANIFESTS, RegistryError, list_features, seed_features, validate_registry
 
 discord: Any = None
 
@@ -37,12 +37,12 @@ def _discord_error_classes() -> tuple[
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="arky", description="Arky v2 CLI")
+    parser = argparse.ArgumentParser(prog="aibot", description="aibot v2 CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("migrate", help="Apply database migrations and seed features")
 
-    run_parser = subparsers.add_parser("run", help="Run an Arky service")
+    run_parser = subparsers.add_parser("run", help="Run an aibot service")
     run_parser.add_argument("service", choices=("bot", "panel"), help="Service to run")
 
     commands_parser = subparsers.add_parser(
@@ -65,7 +65,7 @@ def _build_parser() -> argparse.ArgumentParser:
     admin_subparsers = admin_parser.add_subparsers(dest="admin_action", required=True)
     hash_pw_parser = admin_subparsers.add_parser(
         "hash-password",
-        help="Generate a scrypt password hash for ARKY_ADMIN_PASSWORD_HASH",
+        help="Generate a scrypt password hash for AIBOT_ADMIN_PASSWORD_HASH",
     )
     hash_pw_parser.add_argument(
         "--stdin",
@@ -108,7 +108,7 @@ def _cmd_run_bot() -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    logger = get_logger("arky.cli")
+    logger = get_logger("aibot.cli")
     login_failure_cls, privileged_intents_cls = _discord_error_classes()
 
     try:
@@ -127,7 +127,7 @@ def _cmd_run_bot() -> int:
                 extra={"migrated": applied, "version": version},
             )
 
-            from arky.bot.runner import run_bot
+            from aibot.bot.runner import run_bot
 
             return asyncio.run(run_bot(cfg, conn))
     except MigrationError as exc:
@@ -171,7 +171,7 @@ def _cmd_run_panel() -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    logger = get_logger("arky.cli")
+    logger = get_logger("aibot.cli")
 
     try:
         with closing(connect(cfg.db_path, busy_timeout_ms=1000, check_same_thread=False)) as conn:
@@ -190,7 +190,7 @@ def _cmd_run_panel() -> int:
                 extra={"migrated": applied, "version": version},
             )
 
-            from arky.panel.runner import run_panel
+            from aibot.panel.runner import run_panel
 
             return run_panel(cfg, conn)
     except MigrationError as exc:
@@ -212,7 +212,7 @@ def _cmd_run_panel() -> int:
 
 
 def _cmd_admin_hash_password(*, from_stdin: bool) -> int:
-    from arky.panel.auth import hash_password
+    from aibot.panel.auth import hash_password
 
     if from_stdin:
         password = sys.stdin.read().rstrip("\r\n")
@@ -255,10 +255,10 @@ def _cmd_commands_clear_global(*, yes: bool) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    logger = get_logger("arky.cli")
+    logger = get_logger("aibot.cli")
     login_failure_cls, privileged_intents_cls = _discord_error_classes()
 
-    from arky.bot.runner import clear_global_commands
+    from aibot.bot.runner import clear_global_commands
 
     try:
         remaining = asyncio.run(clear_global_commands(cfg))

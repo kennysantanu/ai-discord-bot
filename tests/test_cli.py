@@ -1,4 +1,4 @@
-"""Tests for arky CLI and structured logging."""
+"""Tests for aibot CLI and structured logging."""
 
 from __future__ import annotations
 
@@ -15,12 +15,12 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-import arky.__main__ as cli_mod
-from arky.bot import runner as runner_mod
-from arky.core.config import Config, Secret
-from arky.core.db import connect
-from arky.core.logging import configure_logging, get_logger
-from arky.core.migrate import MigrationError
+import aibot.__main__ as cli_mod
+from aibot.bot import runner as runner_mod
+from aibot.core.config import Config, Secret
+from aibot.core.db import connect
+from aibot.core.logging import configure_logging, get_logger
+from aibot.core.migrate import MigrationError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -34,12 +34,12 @@ class TestCli(unittest.TestCase):
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         for key in list(env):
-            if key.startswith("ARKY_") or key == "DISCORD_TOKEN":
+            if key.startswith("AIBOT_") or key == "DISCORD_TOKEN":
                 del env[key]
         if env_overrides:
             env.update(env_overrides)
         return subprocess.run(
-            [sys.executable, "-m", "arky", *args],
+            [sys.executable, "-m", "aibot", *args],
             cwd=REPO_ROOT,
             env=env,
             input=stdin_input,
@@ -50,47 +50,47 @@ class TestCli(unittest.TestCase):
 
     def test_migrate_exits_zero_and_prints_expected_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            db_path = Path(tmpdir) / "arky.db"
-            first = self._run_cli("migrate", env_overrides={"ARKY_DB_PATH": str(db_path)})
+            db_path = Path(tmpdir) / "aibot.db"
+            first = self._run_cli("migrate", env_overrides={"AIBOT_DB_PATH": str(db_path)})
             self.assertEqual(first.returncode, 0, msg=first.stderr)
             self.assertEqual(first.stdout.strip(), "migrated=[1, 2, 3] features=1 version=3")
             self.assertEqual(first.stderr, "")
 
-            second = self._run_cli("migrate", env_overrides={"ARKY_DB_PATH": str(db_path)})
+            second = self._run_cli("migrate", env_overrides={"AIBOT_DB_PATH": str(db_path)})
             self.assertEqual(second.returncode, 0, msg=second.stderr)
             self.assertEqual(second.stdout.strip(), "migrated=[] features=1 version=3")
             self.assertEqual(second.stderr, "")
 
     def test_migrate_error_exits_one_without_traceback(self) -> None:
-        result = self._run_cli("migrate", env_overrides={"ARKY_ENV": "invalid"})
+        result = self._run_cli("migrate", env_overrides={"AIBOT_ENV": "invalid"})
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, "")
         self.assertNotIn("Traceback", result.stderr)
-        self.assertIn("ARKY_ENV", result.stderr)
+        self.assertIn("AIBOT_ENV", result.stderr)
 
     def test_run_panel_requires_hash_and_session_secret(self) -> None:
         missing_both = self._run_cli("run", "panel")
         self.assertEqual(missing_both.returncode, 1)
         self.assertEqual(missing_both.stdout, "")
         self.assertNotIn("Traceback", missing_both.stderr)
-        self.assertIn("ARKY_ADMIN_PASSWORD_HASH", missing_both.stderr)
-        self.assertIn("ARKY_SESSION_SECRET", missing_both.stderr)
+        self.assertIn("AIBOT_ADMIN_PASSWORD_HASH", missing_both.stderr)
+        self.assertIn("AIBOT_SESSION_SECRET", missing_both.stderr)
 
         missing_secret = self._run_cli(
             "run",
             "panel",
-            env_overrides={"ARKY_ADMIN_PASSWORD_HASH": "scrypt$16384$8$1$aa$bb"},
+            env_overrides={"AIBOT_ADMIN_PASSWORD_HASH": "scrypt$16384$8$1$aa$bb"},
         )
         self.assertEqual(missing_secret.returncode, 1)
-        self.assertIn("ARKY_SESSION_SECRET", missing_secret.stderr)
+        self.assertIn("AIBOT_SESSION_SECRET", missing_secret.stderr)
 
         missing_hash = self._run_cli(
             "run",
             "panel",
-            env_overrides={"ARKY_SESSION_SECRET": "test-secret"},
+            env_overrides={"AIBOT_SESSION_SECRET": "test-secret"},
         )
         self.assertEqual(missing_hash.returncode, 1)
-        self.assertIn("ARKY_ADMIN_PASSWORD_HASH", missing_hash.stderr)
+        self.assertIn("AIBOT_ADMIN_PASSWORD_HASH", missing_hash.stderr)
 
     def test_admin_hash_password_refuses_non_tty_without_stdin_flag(self) -> None:
         result = self._run_cli("admin", "hash-password", stdin_input="secret\n")
@@ -99,7 +99,7 @@ class TestCli(unittest.TestCase):
         self.assertIn("--stdin", result.stderr)
 
     def test_admin_hash_password_with_stdin_prints_verifiable_hash(self) -> None:
-        from arky.panel.auth import verify_password
+        from aibot.panel.auth import verify_password
 
         result = self._run_cli("admin", "hash-password", "--stdin", stdin_input="my-pass-123\n")
         self.assertEqual(result.returncode, 0, msg=result.stderr)
@@ -110,7 +110,7 @@ class TestCli(unittest.TestCase):
         self.assertFalse(verify_password("wrong-pass", hashed))
 
     def test_admin_hash_password_tty_uses_getpass(self) -> None:
-        from arky.panel.auth import verify_password
+        from aibot.panel.auth import verify_password
 
         out = io.StringIO()
         fake_stdin = mock.MagicMock()
@@ -126,7 +126,7 @@ class TestCli(unittest.TestCase):
         self.assertTrue(verify_password("tty-secret", hashed))
 
     def test_run_bot_without_discord_token_exits_one_with_config_error(self) -> None:
-        result = self._run_cli("run", "bot", env_overrides={"ARKY_GUILD_ID": "123456"})
+        result = self._run_cli("run", "bot", env_overrides={"AIBOT_GUILD_ID": "123456"})
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, "")
         self.assertNotIn("Traceback", result.stderr)
@@ -161,7 +161,7 @@ class TestCli(unittest.TestCase):
             with (
                 mock.patch.dict(
                     os.environ,
-                    {"DISCORD_TOKEN": "test-tok", "ARKY_GUILD_ID": "999"},
+                    {"DISCORD_TOKEN": "test-tok", "AIBOT_GUILD_ID": "999"},
                     clear=False,
                 ),
                 mock.patch.object(
@@ -306,8 +306,8 @@ class TestCli(unittest.TestCase):
                                 os.environ,
                                 {
                                     "DISCORD_TOKEN": "bad-token",
-                                    "ARKY_GUILD_ID": "123456",
-                                    "ARKY_DB_PATH": str(db_path),
+                                    "AIBOT_GUILD_ID": "123456",
+                                    "AIBOT_DB_PATH": str(db_path),
                                 },
                                 clear=False,
                             ),
@@ -344,7 +344,7 @@ class TestLogging(unittest.TestCase):
     def test_json_logging_includes_standard_and_extra_fields(self) -> None:
         buf = io.StringIO()
         configure_logging("INFO", stream=buf)
-        logger = get_logger("arky.test")
+        logger = get_logger("aibot.test")
         logger.info("hello %s", "world", extra={"feature": "deadlock", "revision": 1})
 
         lines = buf.getvalue().strip().splitlines()
@@ -352,7 +352,7 @@ class TestLogging(unittest.TestCase):
         payload = json.loads(lines[0])
         self.assertIn("ts", payload)
         self.assertEqual(payload["level"], "INFO")
-        self.assertEqual(payload["logger"], "arky.test")
+        self.assertEqual(payload["logger"], "aibot.test")
         self.assertEqual(payload["msg"], "hello world")
         self.assertEqual(payload["feature"], "deadlock")
         self.assertEqual(payload["revision"], 1)

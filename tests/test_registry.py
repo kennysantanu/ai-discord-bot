@@ -1,4 +1,4 @@
-"""Tests for arky.core.registry."""
+"""Tests for aibot.core.registry."""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ import sqlite3
 import tempfile
 import unittest
 
-from arky.core.db import connect, transaction
-from arky.core.migrate import default_migrations_dir, migrate
-from arky.core.registry import (
+from aibot.core.db import connect, transaction
+from aibot.core.migrate import default_migrations_dir, migrate
+from aibot.core.registry import (
     MANIFESTS,
     MAX_ACTOR_LENGTH,
     MAX_KEY_LENGTH,
