@@ -12,19 +12,7 @@ logger = get_logger(__name__)
 
 
 def run_panel(config: Config, conn: sqlite3.Connection) -> int:
-    """Validate panel config and run the FastAPI admin panel under uvicorn."""
-    missing: list[str] = []
-    if config.admin_password_hash is None or not config.admin_password_hash.reveal():
-        missing.append("AIBOT_ADMIN_PASSWORD_HASH")
-    if config.session_secret is None or not config.session_secret.reveal():
-        missing.append("AIBOT_SESSION_SECRET")
-    if missing:
-        print(
-            f"error: missing required panel configuration: {', '.join(missing)}",
-            file=sys.stderr,
-        )
-        return 1
-
+    """Configure and run the FastAPI admin panel under uvicorn."""
     import uvicorn
 
     from aibot.panel.app import PANEL_BUSY_TIMEOUT_MS, create_app
