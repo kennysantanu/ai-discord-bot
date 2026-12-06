@@ -1657,6 +1657,102 @@ class TestPanelSetupFlow(unittest.TestCase):
             )
             self.assertEqual(after_done.status_code, 403)
 
+    def test_setup_get_reuses_valid_nonce_and_first_token_succeeds_after_second_get(
+        self,
+    ) -> None:
+        first = self.client.get("/setup")
+        self.assertEqual(first.status_code, 200)
+        first_set_cookie = first.headers.get("set-cookie", "")
+        self.assertIn(f"{SETUP_COOKIE_NAME}=", first_set_cookie)
+        self.assertIn("Max-Age=3600", first_set_cookie)
+        self.assertIn("HttpOnly", first_set_cookie)
+        self.assertIn("SameSite=lax", first_set_cookie)
+
+        first_nonce = self.client.cookies.get(SETUP_COOKIE_NAME)
+        self.assertIsNotNone(first_nonce)
+        assert first_nonce is not None
+        self.assertRegex(first_nonce, r"^[0-9a-f]{64}$")
+        first_csrf = _extract_csrf(first.text)
+
+        second = self.client.get("/setup")
+        self.assertEqual(second.status_code, 200)
+        second_set_cookie = second.headers.get("set-cookie", "")
+        self.assertIn(f"{SETUP_COOKIE_NAME}={first_nonce}", second_set_cookie)
+        self.assertIn("Max-Age=3600", second_set_cookie)
+        self.assertIn("Path=/", second_set_cookie)
+        self.assertIn("HttpOnly", second_set_cookie)
+        self.assertIn("SameSite=lax", second_set_cookie)
+        self.assertEqual(second.cookies.get(SETUP_COOKIE_NAME), first_nonce)
+        self.assertEqual(self.client.cookies.get(SETUP_COOKIE_NAME), first_nonce)
+        second_csrf = _extract_csrf(second.text)
+        self.assertEqual(second_csrf, first_csrf)
+
+        done = self.client.post(
+            "/setup",
+            data={
+                "csrf_token": first_csrf,
+                "password": "double-load-password-1234",
+                "confirm": "double-load-password-1234",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(done.status_code, 303)
+        self.assertEqual(done.headers["location"], "/")
+        self.assertFalse(needs_setup(self.conn))
+        self.assertIsNotNone(get_credential_hash(self.conn))
+
+    def test_setup_get_replaces_malformed_nonce_cookie(self) -> None:
+        malformed_values = [
+            "",
+            "not-a-valid-nonce",
+            "a" * 63,
+            "a" * 65,
+            "g" * 64,
+            " " * 64,
+        ]
+        for bad_nonce in malformed_values:
+            with self.subTest(bad_nonce=bad_nonce):
+                with TestClient(self.app) as client:
+                    resp = client.get(
+                        "/setup",
+                        headers={"Cookie": f"{SETUP_COOKIE_NAME}={bad_nonce}"},
+                    )
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertIn('name="password"', resp.text)
+                    set_cookie = resp.headers.get("set-cookie", "")
+                    self.assertIn(f"{SETUP_COOKIE_NAME}=", set_cookie)
+                    self.assertIn("Max-Age=3600", set_cookie)
+                    self.assertIn("HttpOnly", set_cookie)
+                    self.assertIn("SameSite=lax", set_cookie)
+                    fresh_nonce = resp.cookies.get(SETUP_COOKIE_NAME)
+                    self.assertIsNotNone(fresh_nonce)
+                    assert fresh_nonce is not None
+                    self.assertNotEqual(fresh_nonce, bad_nonce)
+                    self.assertRegex(fresh_nonce, r"^[0-9a-f]{64}$")
+                    self.assertEqual(client.cookies.get(SETUP_COOKIE_NAME), fresh_nonce)
+                    self.assertTrue(_extract_csrf(resp.text))
+
+        # Submitting with the freshly issued nonce and token completes setup.
+        with TestClient(self.app) as client:
+            resp = client.get(
+                "/setup",
+                headers={"Cookie": f"{SETUP_COOKIE_NAME}=malformed!"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            csrf = _extract_csrf(resp.text)
+            done = client.post(
+                "/setup",
+                data={
+                    "csrf_token": csrf,
+                    "password": "recovered-nonce-password-1",
+                    "confirm": "recovered-nonce-password-1",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(done.status_code, 303)
+            self.assertFalse(needs_setup(self.conn))
+            self.assertIsNotNone(get_credential_hash(self.conn))
+
     def test_setup_busy_db_returns_503_and_rolls_back_credential_on_session_failure(self) -> None:
         import aibot.panel.app as app_mod
 

@@ -10,6 +10,7 @@ import hmac
 from http.cookies import SimpleCookie
 import json
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import threading
@@ -81,6 +82,7 @@ SESSION_COOKIE_MAX_AGE = int(SESSION_TTL.total_seconds())
 _ALWAYS_PUBLIC_PATHS = frozenset({"/healthz", "/static/style.css"})
 _UNAUTH_PATHS = frozenset({"/healthz", "/login", "/setup", "/static/style.css"})
 _DB_BUSY_MESSAGE = "Service temporarily unavailable: database busy"
+_SETUP_NONCE_RE = re.compile(rf"[0-9a-fA-F]{{{SETUP_NONCE_BYTES * 2}}}")
 
 
 def connect_panel(db_path: Path) -> sqlite3.Connection:
@@ -730,7 +732,12 @@ def create_app(
         if not in_setup:
             return PlainTextResponse("Not Found", status_code=404)
 
-        nonce = secrets.token_bytes(SETUP_NONCE_BYTES).hex()
+        existing_nonce = request.cookies.get(SETUP_COOKIE_NAME)
+        if existing_nonce and _SETUP_NONCE_RE.fullmatch(existing_nonce):
+            nonce = existing_nonce
+        else:
+            nonce = secrets.token_bytes(SETUP_NONCE_BYTES).hex()
+
         token = setup_csrf_token(session_secret, nonce)
         response = templates.TemplateResponse(
             request,
