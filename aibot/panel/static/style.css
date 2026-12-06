@@ -189,6 +189,12 @@ pre {
   border-color: #fecaca;
 }
 
+.alert-warn {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-color: #fde68a;
+}
+
 label {
   display: block;
   font-weight: 600;

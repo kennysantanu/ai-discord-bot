@@ -63,15 +63,24 @@ def _build_parser() -> argparse.ArgumentParser:
 
     admin_parser = subparsers.add_parser("admin", help="Admin panel utilities")
     admin_subparsers = admin_parser.add_subparsers(dest="admin_action", required=True)
-    hash_pw_parser = admin_subparsers.add_parser(
-        "hash-password",
-        help="Generate a scrypt password hash (scrypt:<n>:<r>:<p>:<salt_b64>:<hash_b64>) for AIBOT_ADMIN_PASSWORD_HASH",
+    set_pw_parser = admin_subparsers.add_parser(
+        "set-password",
+        help="Set or rotate the admin panel password in SQLite and revoke all sessions",
     )
-    hash_pw_parser.add_argument(
+    set_pw_parser.add_argument(
         "--stdin",
         action="store_true",
         dest="from_stdin",
-        help="Read the password from standard input instead of an interactive TTY",
+        help="Read one password line from standard input instead of an interactive TTY",
+    )
+    reset_pw_parser = admin_subparsers.add_parser(
+        "reset-password",
+        help="Delete the stored admin password, revoke sessions, and return to setup mode",
+    )
+    reset_pw_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Confirm resetting the admin password and revoking all sessions",
     )
 
     return parser
@@ -211,11 +220,15 @@ def _cmd_run_panel() -> int:
         return 1
 
 
-def _cmd_admin_hash_password(*, from_stdin: bool) -> int:
-    from aibot.panel.auth import hash_password
+def _cmd_admin_set_password(*, from_stdin: bool) -> int:
+    from aibot.panel.auth import (
+        PasswordPolicyError,
+        set_credential,
+        validate_password_policy,
+    )
 
     if from_stdin:
-        password = sys.stdin.read().rstrip("\r\n")
+        password = sys.stdin.readline().rstrip("\r\n")
     else:
         if not sys.stdin.isatty():
             print(
@@ -224,16 +237,67 @@ def _cmd_admin_hash_password(*, from_stdin: bool) -> int:
             )
             return 1
         try:
-            password = getpass.getpass("Password: ")
+            password = getpass.getpass("New admin password: ")
+            confirm = getpass.getpass("Confirm admin password: ")
         except (EOFError, KeyboardInterrupt):
             print("error: password input cancelled", file=sys.stderr)
             return 1
+        if password != confirm:
+            print("error: passwords do not match", file=sys.stderr)
+            return 1
 
-    if not password:
-        print("error: password must not be empty", file=sys.stderr)
+    try:
+        validate_password_policy(password)
+    except PasswordPolicyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    print(hash_password(password))
+    try:
+        cfg = load_config()
+        with closing(connect(cfg.db_path)) as conn:
+            with default_migrations_dir() as migrations_dir:
+                migrate(conn, migrations_dir)
+            set_credential(conn, password, actor="cli", overwrite=True)
+    except UnicodeDecodeError as exc:
+        err = MigrationError(f"migration file is not valid UTF-8: {exc}")
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    except (ConfigError, MigrationError, PasswordPolicyError, sqlite3.Error, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    print("Admin password updated; all sessions revoked.")
+    return 0
+
+
+def _cmd_admin_reset_password(*, force: bool) -> int:
+    if not force:
+        print(
+            "refusing to reset admin password without --force: "
+            "this command would delete the stored admin credential, revoke all active "
+            "admin sessions, and return the panel to first-run setup mode. "
+            "Re-run with --force to proceed.",
+            file=sys.stderr,
+        )
+        return 1
+
+    from aibot.panel.auth import delete_credential
+
+    try:
+        cfg = load_config()
+        with closing(connect(cfg.db_path)) as conn:
+            with default_migrations_dir() as migrations_dir:
+                migrate(conn, migrations_dir)
+            delete_credential(conn, actor="cli")
+    except UnicodeDecodeError as exc:
+        err = MigrationError(f"migration file is not valid UTF-8: {exc}")
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    except (ConfigError, MigrationError, sqlite3.Error, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    print("Admin password reset; all sessions revoked. Panel is back in setup mode.")
     return 0
 
 
@@ -308,8 +372,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if args.command == "admin":
-        if args.admin_action == "hash-password":
-            return _cmd_admin_hash_password(from_stdin=bool(args.from_stdin))
+        if args.admin_action == "set-password":
+            return _cmd_admin_set_password(from_stdin=bool(args.from_stdin))
+        if args.admin_action == "reset-password":
+            return _cmd_admin_reset_password(force=bool(args.force))
         parser.error(f"unknown admin action: {args.admin_action}")
         return 2
 

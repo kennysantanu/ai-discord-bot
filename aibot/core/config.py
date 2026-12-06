@@ -58,7 +58,6 @@ class Config:
     log_level: str
     panel_host: str = "127.0.0.1"
     panel_port: int = 8080
-    admin_password_hash: Secret | None = field(default=None, repr=False)
     session_secret: Secret | None = field(default=None, repr=False)
 
 
@@ -138,9 +137,6 @@ def load_config(
         if not 1 <= panel_port <= 65535:
             raise ConfigError(f"AIBOT_PANEL_PORT must be in 1-65535, got {panel_port}")
 
-    raw_admin_hash = _get_stripped(source, "AIBOT_ADMIN_PASSWORD_HASH")
-    admin_password_hash = Secret(raw_admin_hash) if raw_admin_hash else None
-
     raw_session_secret = _get_stripped(source, "AIBOT_SESSION_SECRET")
     session_secret = Secret(raw_session_secret) if raw_session_secret else None
 
@@ -153,17 +149,6 @@ def load_config(
         if missing:
             raise ConfigError(f"missing required bot configuration: {', '.join(missing)}")
 
-    if require_panel:
-        missing_panel: list[str] = []
-        if admin_password_hash is None:
-            missing_panel.append("AIBOT_ADMIN_PASSWORD_HASH")
-        if session_secret is None:
-            missing_panel.append("AIBOT_SESSION_SECRET")
-        if missing_panel:
-            raise ConfigError(
-                f"missing required panel configuration: {', '.join(missing_panel)}"
-            )
-
     return Config(
         env=app_env,
         db_path=db_path,
@@ -172,6 +157,5 @@ def load_config(
         log_level=log_level,
         panel_host=panel_host,
         panel_port=panel_port,
-        admin_password_hash=admin_password_hash,
         session_secret=session_secret,
     )

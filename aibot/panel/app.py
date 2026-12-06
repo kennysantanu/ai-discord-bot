@@ -6,9 +6,11 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
+import hmac
 from http.cookies import SimpleCookie
 import json
 from pathlib import Path
+import secrets
 import sqlite3
 import threading
 import time
@@ -21,7 +23,7 @@ import jinja2
 from starlette.concurrency import run_in_threadpool
 
 from aibot.core import registry
-from aibot.core.config import Config, ConfigError
+from aibot.core.config import Config
 from aibot.core.db import connect, transaction
 from aibot.core.logging import get_logger
 from aibot.core.migrate import MigrationError, current_version, latest_migration_version
@@ -36,17 +38,28 @@ from aibot.core.registry import (
 from aibot.panel.auth import (
     PANEL_ACTOR,
     SESSION_TTL,
+    SETUP_COOKIE_NAME,
+    SETUP_NONCE_BYTES,
+    PasswordPolicyError,
     count_recent_failures,
     create_session,
     csrf_token,
+    get_credential_hash,
+    hash_password,
+    load_or_create_session_secret,
     login_failure_delay,
+    needs_setup,
     prune_login_failures,
     record_login_failure,
     revoke_session,
     session_cookie_name,
+    set_credential,
+    setup_csrf_token,
+    validate_password_policy,
     validate_session,
     verify_csrf,
     verify_password,
+    verify_setup_csrf,
 )
 
 logger = get_logger("aibot.panel.http")
@@ -65,7 +78,8 @@ MAX_PERSONA_EXAMPLES = 50
 MAX_PERSONA_EXAMPLE_BYTES = 500
 SESSION_COOKIE_MAX_AGE = int(SESSION_TTL.total_seconds())
 
-_UNAUTH_PATHS = frozenset({"/healthz", "/login", "/static/style.css"})
+_ALWAYS_PUBLIC_PATHS = frozenset({"/healthz", "/static/style.css"})
+_UNAUTH_PATHS = frozenset({"/healthz", "/login", "/setup", "/static/style.css"})
 _DB_BUSY_MESSAGE = "Service temporarily unavailable: database busy"
 
 
@@ -315,21 +329,25 @@ def _write_csrf_audit(
     method: str,
     path: str,
     now: datetime,
-) -> None:
+) -> bool:
     change = json.dumps({"method": method, "path": path}, sort_keys=True)
-    with db_lock:
-        with transaction(conn):
-            conn.execute(
-                "INSERT INTO audit_log (at, actor, action, target, change_json) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (
-                    now.astimezone(timezone.utc).isoformat(),
-                    PANEL_ACTOR,
-                    "csrf.rejected",
-                    path,
-                    change,
-                ),
-            )
+    try:
+        with db_lock:
+            with transaction(conn):
+                conn.execute(
+                    "INSERT INTO audit_log (at, actor, action, target, change_json) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        now.astimezone(timezone.utc).isoformat(),
+                        PANEL_ACTOR,
+                        "csrf.rejected",
+                        path,
+                        change,
+                    ),
+                )
+    except sqlite3.OperationalError:
+        return False
+    return True
 
 
 class _RequestLogAndHeadersMiddleware:
@@ -451,7 +469,7 @@ class _BodyLimitMiddleware:
 
 
 class _AuthMiddleware:
-    """Require a valid server-side session for every path except /login, /healthz, and style.css."""
+    """Enforce first-run setup gate and require a valid server-side session."""
 
     def __init__(
         self,
@@ -476,6 +494,35 @@ class _AuthMiddleware:
             return
 
         path = str(scope.get("path", "/"))
+        if path in _ALWAYS_PUBLIC_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        try:
+            with self.db_lock:
+                in_setup = needs_setup(self.conn)
+        except sqlite3.OperationalError:
+            if path.startswith("/api/"):
+                err_resp: Response = JSONResponse(
+                    {"detail": "Service temporarily unavailable"}, status_code=503
+                )
+            else:
+                err_resp = PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+            await err_resp(scope, receive, send)
+            return
+
+        if in_setup:
+            if path == "/setup":
+                await self.app(scope, receive, send)
+                return
+            method = str(scope.get("method", "GET")).upper()
+            if method in ("GET", "HEAD"):
+                setup_resp: Response = RedirectResponse("/setup", status_code=303)
+            else:
+                setup_resp = PlainTextResponse("Forbidden: initial setup required", status_code=403)
+            await setup_resp(scope, receive, send)
+            return
+
         if path in _UNAUTH_PATHS:
             await self.app(scope, receive, send)
             return
@@ -488,7 +535,7 @@ class _AuthMiddleware:
                 valid = validate_session(self.conn, self.session_secret, token, now=now)
         except sqlite3.OperationalError:
             if path.startswith("/api/"):
-                err_resp: Response = JSONResponse(
+                err_resp = JSONResponse(
                     {"detail": "Service temporarily unavailable"}, status_code=503
                 )
             else:
@@ -519,18 +566,6 @@ def create_app(
     sleep_fn: Callable[[float], Awaitable[None]] | None = None,
 ) -> FastAPI:
     """Build the configured FastAPI admin panel application."""
-    missing: list[str] = []
-    if config.admin_password_hash is None or not config.admin_password_hash.reveal():
-        missing.append("AIBOT_ADMIN_PASSWORD_HASH")
-    if config.session_secret is None or not config.session_secret.reveal():
-        missing.append("AIBOT_SESSION_SECRET")
-    if missing:
-        raise ConfigError(f"missing required panel configuration: {', '.join(missing)}")
-
-    assert config.admin_password_hash is not None
-    assert config.session_secret is not None
-    admin_password_hash = config.admin_password_hash.reveal()
-    session_secret = config.session_secret.reveal()
     secure_cookie = config.env == "prod"
     cookie_name = session_cookie_name(config.env)
     clock = _default_now if now_fn is None else now_fn
@@ -540,8 +575,29 @@ def create_app(
 
     owned_conn = conn is None
     active_conn = connect_panel(config.db_path) if conn is None else conn
-    if not owned_conn:
-        active_conn.execute(f"PRAGMA busy_timeout={PANEL_BUSY_TIMEOUT_MS}")
+    try:
+        if not owned_conn:
+            active_conn.execute(f"PRAGMA busy_timeout={PANEL_BUSY_TIMEOUT_MS}")
+
+        env_secret = (
+            config.session_secret.reveal()
+            if config.session_secret is not None and config.session_secret.reveal()
+            else None
+        )
+        session_secret, secret_generated = load_or_create_session_secret(
+            active_conn, env_secret
+        )
+        if secret_generated:
+            logger.info("generated and persisted panel session secret")
+
+        if needs_setup(active_conn):
+            logger.warning(
+                "no admin password configured; panel is in first-run setup mode at /setup"
+            )
+    except BaseException:
+        if owned_conn:
+            active_conn.close()
+        raise
 
     db_lock = threading.Lock()
     login_lock = asyncio.Lock()
@@ -606,13 +662,14 @@ def create_app(
         raw_csrf = submitted if isinstance(submitted, str) else None
         if verify_csrf(session_secret, token, raw_csrf):
             return None
-        _write_csrf_audit(
+        if not _write_csrf_audit(
             active_conn,
             db_lock,
             method=request.method,
             path=request.url.path,
             now=clock(),
-        )
+        ):
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
         return PlainTextResponse("Forbidden: invalid CSRF token", status_code=403)
 
     @app.get("/static/style.css")
@@ -662,6 +719,155 @@ def create_app(
             )
         return JSONResponse({"status": "ok", "db": True}, status_code=200)
 
+    @app.get("/setup")
+    async def setup_get(request: Request) -> Response:
+        try:
+            with db_lock:
+                in_setup = needs_setup(active_conn)
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+
+        if not in_setup:
+            return PlainTextResponse("Not Found", status_code=404)
+
+        nonce = secrets.token_bytes(SETUP_NONCE_BYTES).hex()
+        token = setup_csrf_token(session_secret, nonce)
+        response = templates.TemplateResponse(
+            request,
+            "setup.html",
+            _template_ctx(
+                request,
+                authenticated=False,
+                setup_csrf_token=token,
+                error=None,
+                already_completed=False,
+            ),
+        )
+        response.set_cookie(
+            key=SETUP_COOKIE_NAME,
+            value=nonce,
+            max_age=3600,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookie,
+        )
+        return response
+
+    @app.post("/setup")
+    async def setup_post(request: Request) -> Response:
+        form = await request.form()
+        try:
+            with db_lock:
+                in_setup = needs_setup(active_conn)
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+
+        if not in_setup:
+            return PlainTextResponse("Forbidden: setup already completed", status_code=403)
+
+        nonce = request.cookies.get(SETUP_COOKIE_NAME)
+        raw_csrf = form.get("csrf_token")
+        submitted_csrf = raw_csrf if isinstance(raw_csrf, str) else None
+        if not verify_setup_csrf(session_secret, nonce, submitted_csrf):
+            return PlainTextResponse("Forbidden: invalid setup CSRF token", status_code=403)
+
+        assert nonce is not None
+        current_csrf = setup_csrf_token(session_secret, nonce)
+
+        raw_password = form.get("password")
+        raw_confirm = form.get("confirm")
+        password = raw_password if isinstance(raw_password, str) else ""
+        confirm = raw_confirm if isinstance(raw_confirm, str) else ""
+
+        try:
+            validate_password_policy(password)
+        except PasswordPolicyError as exc:
+            return templates.TemplateResponse(
+                request,
+                "setup.html",
+                _template_ctx(
+                    request,
+                    authenticated=False,
+                    setup_csrf_token=current_csrf,
+                    error=str(exc),
+                    already_completed=False,
+                ),
+                status_code=400,
+            )
+
+        if not hmac.compare_digest(password.encode("utf-8"), confirm.encode("utf-8")):
+            return templates.TemplateResponse(
+                request,
+                "setup.html",
+                _template_ctx(
+                    request,
+                    authenticated=False,
+                    setup_csrf_token=current_csrf,
+                    error="Passwords do not match.",
+                    already_completed=False,
+                ),
+                status_code=400,
+            )
+
+        password_hash = await run_in_threadpool(hash_password, password)
+
+        try:
+            with db_lock:
+                with transaction(active_conn):
+                    created = set_credential(
+                        active_conn,
+                        password,
+                        actor=PANEL_ACTOR,
+                        overwrite=False,
+                        now=clock(),
+                        _precomputed_hash=password_hash,
+                    )
+                    if created:
+                        new_token = create_session(
+                            active_conn,
+                            session_secret,
+                            now=clock(),
+                        )
+                    else:
+                        new_token = None
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+
+        if not created:
+            return templates.TemplateResponse(
+                request,
+                "setup.html",
+                _template_ctx(
+                    request,
+                    authenticated=False,
+                    setup_csrf_token=current_csrf,
+                    error="Setup already completed.",
+                    already_completed=True,
+                ),
+                status_code=409,
+            )
+
+        assert new_token is not None
+        response = RedirectResponse("/", status_code=303)
+        response.set_cookie(
+            key=cookie_name,
+            value=new_token,
+            max_age=SESSION_COOKIE_MAX_AGE,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookie,
+        )
+        response.delete_cookie(
+            key=SETUP_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookie,
+        )
+        return response
+
     @app.get("/login")
     async def login_get(request: Request) -> Response:
         token = request.cookies.get(cookie_name)
@@ -695,6 +901,7 @@ def create_app(
                     prior_failures = count_recent_failures(
                         active_conn, PANEL_ACTOR, now=now
                     )
+                    stored_hash = get_credential_hash(active_conn)
             except sqlite3.OperationalError:
                 return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
 
@@ -702,8 +909,10 @@ def create_app(
             if delay > 0:
                 await sleep(delay)
 
-            password_ok = bool(password) and await run_in_threadpool(
-                verify_password, password, admin_password_hash
+            password_ok = (
+                bool(password)
+                and stored_hash is not None
+                and await run_in_threadpool(verify_password, password, stored_hash)
             )
 
             if not password_ok:
@@ -799,6 +1008,7 @@ def create_app(
         now = clock()
         with db_lock:
             status = _build_status_payload(active_conn, now=now)
+            setup_needed = needs_setup(active_conn)
         return templates.TemplateResponse(
             request,
             "dashboard.html",
@@ -807,6 +1017,7 @@ def create_app(
                 auto_refresh=True,
                 status=status,
                 uptime_display=_format_uptime(status["uptime_seconds"]),
+                needs_setup=setup_needed,
             ),
         )
 

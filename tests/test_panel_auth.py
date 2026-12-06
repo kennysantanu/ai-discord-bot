@@ -4,35 +4,52 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
 
-from aibot.core.db import connect
+from aibot.core.db import DatabaseError, connect
 from aibot.core.migrate import migrate
 from aibot.panel.auth import (
     LOGIN_FAILURE_RETENTION,
     LOGIN_WINDOW,
+    MAX_PASSWORD_LENGTH,
+    MIN_PASSWORD_LENGTH,
     PANEL_ACTOR,
     PROD_SESSION_COOKIE_NAME,
     SESSION_COOKIE_NAME,
     SESSION_IDLE_TTL,
+    SESSION_SECRET_CONFIG_KEY,
+    SESSION_SECRET_RETRY_ATTEMPTS,
+    SESSION_SECRET_RETRY_DELAY_SECONDS,
     SESSION_TOUCH_INTERVAL,
     SESSION_TTL,
+    PasswordPolicyError,
     count_recent_failures,
+    create_credential,
     create_session,
     csrf_token,
+    delete_credential,
     hash_password,
     hash_session_token,
+    load_or_create_session_secret,
     login_failure_delay,
+    needs_setup,
     prune_expired_sessions,
     prune_login_failures,
     record_login_failure,
+    revoke_all_sessions,
     revoke_session,
     session_cookie_name,
+    set_credential,
+    setup_csrf_token,
+    validate_password_policy,
     validate_session,
+    verify_credential,
     verify_csrf,
     verify_password,
+    verify_setup_csrf,
 )
 
 
@@ -311,6 +328,280 @@ class TestSessionsCsrfAndThrottling(unittest.TestCase):
         )
         remaining = self.conn.execute("SELECT COUNT(*) FROM login_failures").fetchone()[0]
         self.assertEqual(remaining, 2)
+
+
+class TestCredentialsAndSessionSecret(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.conn = connect(Path(self._tmpdir.name) / "cred.db")
+        migrate(self.conn)
+        self.t0 = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self._tmpdir.cleanup()
+
+    def test_password_policy_rules(self) -> None:
+        with self.assertRaisesRegex(PasswordPolicyError, "whitespace"):
+            validate_password_policy("")
+        with self.assertRaisesRegex(PasswordPolicyError, "whitespace"):
+            validate_password_policy(" " * MIN_PASSWORD_LENGTH)
+        with self.assertRaisesRegex(PasswordPolicyError, "whitespace"):
+            validate_password_policy("\t\n   " * 4)
+        with self.assertRaisesRegex(PasswordPolicyError, "12"):
+            validate_password_policy("short-pass1")
+        with self.assertRaisesRegex(PasswordPolicyError, "1024"):
+            validate_password_policy("a" * (MAX_PASSWORD_LENGTH + 1))
+
+        validate_password_policy("a" * MIN_PASSWORD_LENGTH)
+        validate_password_policy("a" * MAX_PASSWORD_LENGTH)
+
+    def test_create_verify_rotate_and_delete_credential(self) -> None:
+        self.assertTrue(needs_setup(self.conn))
+        self.assertFalse(verify_credential(self.conn, "initial-password-123"))
+
+        # create_credential wins once; second call loses race cleanly.
+        won1 = create_credential(
+            self.conn,
+            "initial-password-123",
+            actor=PANEL_ACTOR,
+            now=self.t0,
+            n=1024,
+            r=8,
+            p=1,
+        )
+        self.assertTrue(won1)
+        self.assertFalse(needs_setup(self.conn))
+        self.assertTrue(verify_credential(self.conn, "initial-password-123"))
+        self.assertFalse(verify_credential(self.conn, "wrong-password-123"))
+
+        won2 = create_credential(
+            self.conn,
+            "other-password-12345",
+            actor=PANEL_ACTOR,
+            now=self.t0 + timedelta(seconds=5),
+            n=1024,
+            r=8,
+            p=1,
+        )
+        self.assertFalse(won2)
+        self.assertTrue(verify_credential(self.conn, "initial-password-123"))
+
+        setup_audits = self.conn.execute(
+            "SELECT actor, action, target FROM audit_log WHERE action = 'admin.setup'"
+        ).fetchall()
+        self.assertEqual(len(setup_audits), 1)
+        self.assertEqual(setup_audits[0]["actor"], PANEL_ACTOR)
+
+        # set_credential refuses overwrite when overwrite=False regardless of actor.
+        self.assertFalse(
+            set_credential(
+                self.conn,
+                "blocked-overwrite-1",
+                actor=PANEL_ACTOR,
+                overwrite=False,
+                n=1024,
+                r=8,
+                p=1,
+            )
+        )
+        self.assertFalse(
+            set_credential(
+                self.conn,
+                "blocked-overwrite-2",
+                actor="cli",
+                overwrite=False,
+                n=1024,
+                r=8,
+                p=1,
+            )
+        )
+        self.assertTrue(verify_credential(self.conn, "initial-password-123"))
+
+        # Create active sessions, then rotate with overwrite=True.
+        secret = "test-secret"
+        tok = create_session(self.conn, secret, now=self.t0)
+        self.assertTrue(validate_session(self.conn, secret, tok, now=self.t0))
+
+        created_before = self.conn.execute(
+            "SELECT created_at FROM admin_credentials WHERE id = 1"
+        ).fetchone()["created_at"]
+
+        rotated = set_credential(
+            self.conn,
+            "rotated-password-456",
+            actor="cli",
+            overwrite=True,
+            now=self.t0 + timedelta(minutes=1),
+            n=1024,
+            r=8,
+            p=1,
+        )
+        self.assertTrue(rotated)
+        self.assertFalse(verify_credential(self.conn, "initial-password-123"))
+        self.assertTrue(verify_credential(self.conn, "rotated-password-456"))
+        self.assertFalse(validate_session(self.conn, secret, tok, now=self.t0 + timedelta(minutes=1)))
+
+        row = self.conn.execute(
+            "SELECT created_at, updated_at FROM admin_credentials WHERE id = 1"
+        ).fetchone()
+        self.assertEqual(row["created_at"], created_before)
+        self.assertNotEqual(row["updated_at"], created_before)
+
+        set_audits = self.conn.execute(
+            "SELECT actor, action FROM audit_log WHERE action = 'admin.password.set'"
+        ).fetchall()
+        self.assertEqual(len(set_audits), 1)
+        self.assertEqual(set_audits[0]["actor"], "cli")
+
+        # overwrite=True also works for non-cli actors (does not depend on actor == 'cli').
+        rotated_other = set_credential(
+            self.conn,
+            "rotated-password-789",
+            actor="ops",
+            overwrite=True,
+            now=self.t0 + timedelta(minutes=1, seconds=30),
+            n=1024,
+            r=8,
+            p=1,
+        )
+        self.assertTrue(rotated_other)
+        self.assertTrue(verify_credential(self.conn, "rotated-password-789"))
+
+        # delete_credential removes row, revokes sessions, and audits reset.
+        tok2 = create_session(self.conn, secret, now=self.t0)
+        self.assertTrue(delete_credential(self.conn, actor="cli", now=self.t0 + timedelta(minutes=2)))
+        self.assertTrue(needs_setup(self.conn))
+        self.assertFalse(verify_credential(self.conn, "rotated-password-789"))
+        self.assertFalse(validate_session(self.conn, secret, tok2, now=self.t0 + timedelta(minutes=2)))
+        self.assertFalse(delete_credential(self.conn, actor="cli", now=self.t0 + timedelta(minutes=3)))
+
+        reset_audits = self.conn.execute(
+            "SELECT actor, action FROM audit_log WHERE action = 'admin.password.reset'"
+        ).fetchall()
+        self.assertEqual(len(reset_audits), 2)
+        self.assertEqual(reset_audits[0]["actor"], "cli")
+
+        # Remaining sqlite3.IntegrityError is mapped to DatabaseError with a clear message.
+        self.conn.execute(
+            "CREATE TRIGGER fail_cred_insert "
+            "BEFORE INSERT ON admin_credentials "
+            "BEGIN SELECT RAISE(ABORT, 'forced integrity failure'); END;"
+        )
+        try:
+            with self.assertRaisesRegex(DatabaseError, "Could not save admin credential"):
+                set_credential(
+                    self.conn,
+                    "blocked-by-trigger-123",
+                    actor="cli",
+                    overwrite=True,
+                    n=1024,
+                    r=8,
+                    p=1,
+                )
+        finally:
+            self.conn.execute("DROP TRIGGER IF EXISTS fail_cred_insert")
+
+        # revoke_all_sessions clears multiple rows.
+        create_session(self.conn, secret, now=self.t0)
+        create_session(self.conn, secret, now=self.t0)
+        self.assertEqual(revoke_all_sessions(self.conn), 2)
+
+    def test_setup_csrf_and_session_secret_persistence(self) -> None:
+        secret = "my-secret"
+        nonce = "0123456789abcdef"
+        token = setup_csrf_token(secret, nonce)
+        self.assertEqual(len(token), 64)
+        self.assertTrue(verify_setup_csrf(secret, nonce, token))
+        self.assertFalse(verify_setup_csrf(secret, None, token))
+        self.assertFalse(verify_setup_csrf(secret, nonce, None))
+        self.assertFalse(verify_setup_csrf(secret, "other-nonce", token))
+        self.assertFalse(verify_setup_csrf("other-secret", nonce, token))
+
+        # Env secret wins and is never written to config.
+        env_val, generated = load_or_create_session_secret(self.conn, "env-provided-secret")
+        self.assertEqual(env_val, "env-provided-secret")
+        self.assertFalse(generated)
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT value_json FROM config WHERE key = ?",
+                (SESSION_SECRET_CONFIG_KEY,),
+            ).fetchone()
+        )
+
+        # Absent env generates 32 random bytes as hex once and persists across calls.
+        gen1, was_gen1 = load_or_create_session_secret(self.conn, None)
+        self.assertTrue(was_gen1)
+        self.assertEqual(len(bytes.fromhex(gen1)), 32)
+        gen2, was_gen2 = load_or_create_session_secret(self.conn, None)
+        self.assertFalse(was_gen2)
+        self.assertEqual(gen1, gen2)
+
+    def test_session_secret_retries_on_lock_and_raises_clear_runtime_error(self) -> None:
+        import aibot.panel.auth as auth_mod
+
+        real_transaction = auth_mod.transaction
+        sleeps: list[float] = []
+        attempts = 0
+
+        def _flaky_transaction(conn: sqlite3.Connection):
+            nonlocal attempts
+            attempts += 1
+            if attempts < SESSION_SECRET_RETRY_ATTEMPTS:
+                raise sqlite3.OperationalError("database is locked")
+            return real_transaction(conn)
+
+        with mock.patch.object(auth_mod, "transaction", side_effect=_flaky_transaction):
+            secret, generated = load_or_create_session_secret(
+                self.conn,
+                None,
+                sleep_fn=sleeps.append,
+            )
+
+        self.assertTrue(generated)
+        self.assertEqual(len(bytes.fromhex(secret)), 32)
+        self.assertEqual(attempts, SESSION_SECRET_RETRY_ATTEMPTS)
+        self.assertEqual(
+            sleeps,
+            [SESSION_SECRET_RETRY_DELAY_SECONDS] * (SESSION_SECRET_RETRY_ATTEMPTS - 1),
+        )
+
+        # Persistent lock exhausts bounded retries and raises RuntimeError naming the lock.
+        sleeps.clear()
+        with mock.patch.object(
+            auth_mod,
+            "transaction",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ) as locked_tx:
+            with self.assertRaisesRegex(RuntimeError, "locked") as ctx:
+                load_or_create_session_secret(
+                    self.conn,
+                    None,
+                    sleep_fn=sleeps.append,
+                )
+
+        self.assertEqual(locked_tx.call_count, SESSION_SECRET_RETRY_ATTEMPTS)
+        self.assertEqual(
+            sleeps,
+            [SESSION_SECRET_RETRY_DELAY_SECONDS] * (SESSION_SECRET_RETRY_ATTEMPTS - 1),
+        )
+        self.assertNotIn(secret, str(ctx.exception))
+
+        # Non-lock OperationalError propagates immediately without retrying.
+        sleeps.clear()
+        with mock.patch.object(
+            auth_mod,
+            "transaction",
+            side_effect=sqlite3.OperationalError("no such table: config"),
+        ) as bad_tx:
+            with self.assertRaisesRegex(sqlite3.OperationalError, "no such table"):
+                load_or_create_session_secret(
+                    self.conn,
+                    None,
+                    sleep_fn=sleeps.append,
+                )
+        self.assertEqual(bad_tx.call_count, 1)
+        self.assertEqual(sleeps, [])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,11 @@
 {% block title %}Dashboard | Bot Admin{% endblock %}
 {% block content %}
 <h1>Dashboard</h1>
+{% if needs_setup %}
+<div class="alert alert-warn" role="alert">
+  Initial setup is not complete. <a href="/setup">Set the admin password</a> to secure this panel.
+</div>
+{% endif %}
 
 <div class="grid">
   <div class="card">
