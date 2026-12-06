@@ -1,13 +1,18 @@
 {% extends "base.html" %}
 {% block title %}Persona | Bot Admin{% endblock %}
+{% block page_title %}Persona{% endblock %}
 {% block content %}
-<h1>Persona</h1>
+<div class="page-header">
+  <div class="page-header-text">
+    <h1>Persona</h1>
+  </div>
+</div>
 
 {% if error %}
 <div class="alert alert-error" role="alert">{{ error }}</div>
 {% endif %}
 
-<div class="card">
+<div class="card persona-editor">
   <form method="post" action="/persona">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="field">
@@ -25,44 +30,48 @@
       <textarea id="examples" name="examples" rows="6">{{ persona.examples_text }}</textarea>
       <div class="help">Up to 50 lines, max 500 UTF-8 bytes per line.</div>
     </div>
-    <button type="submit">Save Persona</button>
+    <button type="submit" class="btn btn-primary">Save Persona</button>
   </form>
 </div>
 
 <h2>History (last 20)</h2>
 {% if history %}
-<table>
-  <thead>
-    <tr>
-      <th>ID</th>
-      <th>Saved At (UTC)</th>
-      <th>Actor</th>
-      <th>Name</th>
-      <th>Prompt Preview</th>
-      <th>Examples</th>
-      <th>Restore</th>
-    </tr>
-  </thead>
-  <tbody>
-    {% for entry in history %}
-    <tr>
-      <td>{{ entry.id }}</td>
-      <td><code>{{ entry.at }}</code></td>
-      <td>{{ entry.actor }}</td>
-      <td>{{ entry.name }}</td>
-      <td><pre>{{ entry.prompt_preview }}</pre></td>
-      <td>{{ entry.examples_count }}</td>
-      <td>
-        <form method="post" action="/persona/restore/{{ entry.id }}">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <button type="submit" class="secondary">Restore</button>
-        </form>
-      </td>
-    </tr>
-    {% endfor %}
-  </tbody>
-</table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Persona history">
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Saved At (UTC)</th>
+        <th>Actor</th>
+        <th>Name</th>
+        <th>Prompt Preview</th>
+        <th>Examples</th>
+        <th>Restore</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for entry in history %}
+      <tr>
+        <td data-label="ID">{{ entry.id }}</td>
+        <td data-label="Saved At (UTC)"><code>{{ entry.at }}</code></td>
+        <td data-label="Actor">{{ entry.actor }}</td>
+        <td data-label="Name">{{ entry.name }}</td>
+        <td data-label="Prompt Preview"><pre>{{ entry.prompt_preview }}</pre></td>
+        <td data-label="Examples">{{ entry.examples_count }}</td>
+        <td data-label="Restore">
+          <form method="post" action="/persona/restore/{{ entry.id }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-primary">Restore</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% else %}
-<p class="muted">No persona history yet.</p>
+<div class="empty-state">
+  <p class="muted">No persona history yet.</p>
+</div>
 {% endif %}
 {% endblock %}

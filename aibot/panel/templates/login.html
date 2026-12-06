@@ -1,8 +1,11 @@
 {% extends "base.html" %}
 {% block title %}Login | Bot Admin{% endblock %}
+{% block page_title %}Login{% endblock %}
 {% block content %}
-<div class="card login-box">
-  <h1>Bot Admin Login</h1>
+<div class="card auth-card">
+  <div class="auth-header">
+    <h1>Bot Admin Login</h1>
+  </div>
   {% if error %}
   <div class="alert alert-error" role="alert">{{ error }}</div>
   {% endif %}
@@ -11,7 +14,7 @@
       <label for="password">Admin Password</label>
       <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
     </div>
-    <button type="submit">Sign in</button>
+    <button type="submit" class="btn btn-primary btn-block">Sign in</button>
   </form>
 </div>
 {% endblock %}

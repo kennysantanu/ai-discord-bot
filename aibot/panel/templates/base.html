@@ -1,30 +1,63 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="no-js">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   {% if auto_refresh %}<meta http-equiv="refresh" content="10">{% endif %}
   <title>{% block title %}Bot Admin{% endblock %}</title>
   <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
 </head>
-<body>
+<body class="{% if authenticated %}app-shell{% else %}auth-shell{% endif %}">
+  <a class="skip-link" href="#main">Skip to main content</a>
   {% if authenticated %}
-  <header>
-    <a class="brand" href="/">Bot Admin</a>
-    <nav>
-      <a href="/">Dashboard</a>
-      <a href="/features">Features</a>
-      <a href="/persona">Persona</a>
-      <a href="/audit">Audit</a>
+  {% set current_path = request.url.path if request is defined else "" %}
+  <header class="mobile-header">
+    <button
+      type="button"
+      class="menu-toggle"
+      aria-controls="sidebar"
+      aria-expanded="false"
+      aria-label="Open navigation"
+    >
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+    </button>
+    <span class="mobile-header-title">{% block page_title %}Bot Admin{% endblock %}</span>
+  </header>
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-header">
+      <a class="brand" href="/">Bot Admin</a>
+      <button
+        type="button"
+        class="sidebar-close"
+        aria-label="Close navigation"
+      >
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+    <nav class="sidebar-nav" aria-label="Primary">
+      <a href="/" class="nav-link"{% if current_path == "/" %} aria-current="page"{% endif %}>Dashboard</a>
+      <a href="/features" class="nav-link"{% if current_path == "/features" or current_path.startswith("/features/") %} aria-current="page"{% endif %}>Features</a>
+      <a href="/persona" class="nav-link"{% if current_path == "/persona" or current_path.startswith("/persona/") %} aria-current="page"{% endif %}>Persona</a>
+      <a href="/audit" class="nav-link"{% if current_path == "/audit" or current_path.startswith("/audit/") %} aria-current="page"{% endif %}>Audit</a>
+    </nav>
+    <div class="sidebar-footer">
       <form method="post" action="/logout">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit" class="secondary">Logout</button>
+        <button type="submit" class="btn btn-secondary btn-block">Logout</button>
       </form>
-    </nav>
-  </header>
+    </div>
+  </aside>
+  <div class="nav-backdrop" id="nav-backdrop" aria-hidden="true"></div>
   {% endif %}
-  <main>
-    {% block content %}{% endblock %}
+  <main id="main" class="content{% if not authenticated %} auth-content{% endif %}">
+    <div class="content-inner">
+      {% block content %}{% endblock %}
+    </div>
   </main>
 </body>
 </html>
