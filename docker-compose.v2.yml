@@ -22,5 +22,39 @@ services:
       retries: 3
       start_period: 30s
 
+  panel:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    pull_policy: build
+    command: ["python", "-m", "arky", "run", "panel"]
+    env_file:
+      - stack.env.v2
+    environment:
+      # Listen on all container interfaces so Docker's loopback port map reaches uvicorn.
+      ARKY_PANEL_HOST: "0.0.0.0"
+      # Scrub Discord token from panel service environment even when shared via env_file.
+      DISCORD_TOKEN: ""
+    volumes:
+      - arky-data:/app/data
+    ports:
+      - "127.0.0.1:${ARKY_PANEL_PUBLISH_PORT:-8080}:8080"
+    depends_on:
+      bot:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, sys, urllib.request; port = os.environ.get('ARKY_PANEL_PORT', '8080'); r = urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=4); sys.exit(0 if r.status == 200 else 1)"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
 volumes:
   arky-data:

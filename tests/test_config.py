@@ -20,6 +20,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.panel_host, "127.0.0.1")
         self.assertEqual(cfg.panel_port, 8080)
         self.assertIsNone(cfg.admin_password_hash)
+        self.assertIsNone(cfg.session_secret)
 
     def test_env_parsing_and_whitespace_stripping(self) -> None:
         cfg = load_config(
@@ -94,6 +95,33 @@ class TestConfig(unittest.TestCase):
         )
         self.assertIsInstance(cfg, Config)
         self.assertEqual(cfg.guild_id, 12345)
+
+    def test_require_panel_missing_fields_and_ignores_discord_token(self) -> None:
+        with self.assertRaises(ConfigError) as ctx_hash:
+            load_config({"ARKY_SESSION_SECRET": "sess-secret"}, require_panel=True)
+        self.assertIn("ARKY_ADMIN_PASSWORD_HASH", str(ctx_hash.exception))
+
+        with self.assertRaises(ConfigError) as ctx_secret:
+            load_config({"ARKY_ADMIN_PASSWORD_HASH": "scrypt$x"}, require_panel=True)
+        self.assertIn("ARKY_SESSION_SECRET", str(ctx_secret.exception))
+
+        with self.assertRaises(ConfigError) as ctx_both:
+            load_config({}, require_panel=True)
+        self.assertIn("ARKY_ADMIN_PASSWORD_HASH", str(ctx_both.exception))
+        self.assertIn("ARKY_SESSION_SECRET", str(ctx_both.exception))
+
+        cfg = load_config(
+            {
+                "ARKY_ADMIN_PASSWORD_HASH": "scrypt$hash",
+                "ARKY_SESSION_SECRET": "sess-secret-value",
+                "DISCORD_TOKEN": "should-never-be-read",
+            },
+            require_panel=True,
+        )
+        self.assertEqual(cfg.admin_password_hash, Secret("scrypt$hash"))
+        self.assertEqual(cfg.session_secret, Secret("sess-secret-value"))
+        self.assertIsNone(cfg.discord_token)
+        self.assertNotIn("sess-secret-value", repr(cfg))
 
     def test_token_never_in_repr(self) -> None:
         secret = "super-secret-discord-token-999"

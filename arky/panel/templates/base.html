@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% if auto_refresh %}<meta http-equiv="refresh" content="10">{% endif %}
+  <title>{% block title %}Arky Admin{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  {% if authenticated %}
+  <header>
+    <a class="brand" href="/">Arky Admin</a>
+    <nav>
+      <a href="/">Dashboard</a>
+      <a href="/features">Features</a>
+      <a href="/persona">Persona</a>
+      <a href="/audit">Audit</a>
+      <form method="post" action="/logout">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="secondary">Logout</button>
+      </form>
+    </nav>
+  </header>
+  {% endif %}
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

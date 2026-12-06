@@ -62,7 +62,7 @@ class TestMigration002AndHeartbeat(unittest.IsolatedAsyncioTestCase):
         self._tmpdir.cleanup()
 
     def test_migration_002_applies_idempotently_and_enforces_single_row(self) -> None:
-        self.assertEqual(current_version(self.conn), 2)
+        self.assertGreaterEqual(current_version(self.conn), 2)
         self.assertEqual(migrate(self.conn), [])
 
         columns = {

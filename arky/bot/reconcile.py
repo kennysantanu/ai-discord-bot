@@ -17,6 +17,7 @@ from arky.core.config import Config
 from arky.core.db import transaction
 from arky.core.logging import get_logger
 from arky.core.registry import (
+    REQUIRED_INTENTS,
     Capabilities,
     FeatureManifest,
     FeatureState,
@@ -260,7 +261,7 @@ def default_capabilities(
 
     return Capabilities(
         has_llm=False,
-        intents=frozenset({"guilds"}),
+        intents=REQUIRED_INTENTS,
         available_extensions=frozenset(available),
     )
 

@@ -250,7 +250,7 @@ class TestRegistryDatabase(unittest.TestCase):
         ):
             validate_toggle(self.conn, "chat", True, full_caps, manifests=manifests)
 
-        # Unmet dependency (base is desired, but still pending — not applied).
+        # Unmet dependency (base is desired, but still pending, not applied).
         base_rev = set_desired(self.conn, "base", True, actor="admin", manifests=manifests)
         with self.assertRaisesRegex(
             ToggleError, r"dependency 'base' must be desired and applied"

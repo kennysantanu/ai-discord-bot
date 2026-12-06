@@ -1,0 +1,281 @@
+"""Stdlib-only tests for arky.panel.auth (hashing, sessions, CSRF, throttling)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import tempfile
+import unittest
+
+from arky.core.db import connect
+from arky.core.migrate import migrate
+from arky.panel.auth import (
+    LOGIN_FAILURE_RETENTION,
+    LOGIN_WINDOW,
+    PANEL_ACTOR,
+    PROD_SESSION_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    SESSION_IDLE_TTL,
+    SESSION_TOUCH_INTERVAL,
+    SESSION_TTL,
+    count_recent_failures,
+    create_session,
+    csrf_token,
+    hash_password,
+    hash_session_token,
+    login_failure_delay,
+    prune_expired_sessions,
+    prune_login_failures,
+    record_login_failure,
+    revoke_session,
+    session_cookie_name,
+    validate_session,
+    verify_csrf,
+    verify_password,
+)
+
+
+class TestPasswordHashing(unittest.TestCase):
+    def test_hash_verify_round_trip_and_wrong_password(self) -> None:
+        encoded = hash_password("correct-horse-battery-staple", n=1024, r=8, p=1)
+        parts = encoded.split("$")
+        self.assertEqual(len(parts), 6)
+        self.assertEqual(parts[0], "scrypt")
+        self.assertEqual(parts[1:4], ["1024", "8", "1"])
+
+        self.assertTrue(verify_password("correct-horse-battery-staple", encoded))
+        self.assertFalse(verify_password("wrong-password", encoded))
+        self.assertFalse(verify_password("", encoded))
+
+    def test_malformed_hashes_return_false(self) -> None:
+        bad_hashes = [
+            "",
+            "plain-text",
+            "pbkdf2$1024$8$1$aa$bb",
+            "scrypt$1024$8$1$onlyfive",
+            "scrypt$notint$8$1$YQ==$Yg==",
+            "scrypt$3$8$1$YQ==$Yg==",  # n not power of 2
+            "scrypt$1024$0$1$YQ==$Yg==",
+            "scrypt$1024$8$0$YQ==$Yg==",
+            "scrypt$1024$8$1$not-valid-b64!$Yg==",
+            "scrypt$1024$8$1$$Yg==",
+            "scrypt$1024$8$1$YQ==$",
+            "scrypt$1073741824$8$1$YQ==$Yg==",  # exceeds maxmem
+        ]
+        for bad in bad_hashes:
+            with self.subTest(bad=bad):
+                self.assertFalse(verify_password("anything", bad))
+
+
+class TestSessionsCsrfAndThrottling(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.conn = connect(Path(self._tmpdir.name) / "auth.db")
+        migrate(self.conn)
+        self.secret = "test-session-secret-0123456789abcdef"
+        self.t0 = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self._tmpdir.cleanup()
+
+    def test_session_storage_hashing_expiry_rotation_and_revocation(self) -> None:
+        token1 = create_session(self.conn, self.secret, now=self.t0)
+        self.assertEqual(len(bytes.fromhex(token1)), 32)
+
+        # DB stores only HMAC-SHA256 hash, never raw token.
+        row = self.conn.execute("SELECT * FROM admin_sessions").fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["token_hash"], hash_session_token(self.secret, token1))
+        self.assertNotEqual(row["token_hash"], token1)
+
+        self.assertTrue(validate_session(self.conn, self.secret, token1, now=self.t0 + timedelta(hours=1)))
+        self.assertFalse(validate_session(self.conn, "other-secret", token1, now=self.t0 + timedelta(hours=1)))
+
+        # Rotate on login removes old session and issues a new token.
+        token2 = create_session(
+            self.conn,
+            self.secret,
+            now=self.t0 + timedelta(hours=2),
+            old_token=token1,
+        )
+        self.assertNotEqual(token1, token2)
+        self.assertFalse(validate_session(self.conn, self.secret, token1, now=self.t0 + timedelta(hours=2)))
+        self.assertTrue(validate_session(self.conn, self.secret, token2, now=self.t0 + timedelta(hours=2)))
+
+        # Expires at 12 hours.
+        expired_at = self.t0 + timedelta(hours=2) + SESSION_TTL + timedelta(seconds=1)
+        self.assertFalse(validate_session(self.conn, self.secret, token2, now=expired_at))
+
+        # Prune removes stale rows on next create_session.
+        token3 = create_session(self.conn, self.secret, now=self.t0)
+        self.assertEqual(prune_expired_sessions(self.conn, now=self.t0 + SESSION_TTL + timedelta(seconds=1)), 1)
+        self.assertFalse(validate_session(self.conn, self.secret, token3, now=self.t0 + timedelta(minutes=1)))
+
+        # Revoke deletes immediately.
+        token4 = create_session(self.conn, self.secret, now=self.t0)
+        self.assertTrue(revoke_session(self.conn, self.secret, token4))
+        self.assertFalse(validate_session(self.conn, self.secret, token4, now=self.t0))
+
+    def test_session_touch_throttling_and_idle_vs_absolute_expiry(self) -> None:
+        token = create_session(self.conn, self.secret, now=self.t0)
+        initial_seen = self.conn.execute(
+            "SELECT last_seen_at FROM admin_sessions"
+        ).fetchone()["last_seen_at"]
+
+        sql_statements: list[str] = []
+        self.conn.set_trace_callback(sql_statements.append)
+        try:
+            # Repeated checks within 60s (e.g. 10s dashboard refreshes) must not write.
+            for secs in (10, 20, 30, 59):
+                self.assertTrue(
+                    validate_session(
+                        self.conn,
+                        self.secret,
+                        token,
+                        now=self.t0 + timedelta(seconds=secs),
+                    )
+                )
+            update_stmts = [s for s in sql_statements if "UPDATE" in s.upper()]
+            self.assertEqual(update_stmts, [])
+            after_59 = self.conn.execute(
+                "SELECT last_seen_at FROM admin_sessions"
+            ).fetchone()["last_seen_at"]
+            self.assertEqual(after_59, initial_seen)
+
+            # At +60s, last_seen_at updates once.
+            self.assertTrue(
+                validate_session(
+                    self.conn,
+                    self.secret,
+                    token,
+                    now=self.t0 + SESSION_TOUCH_INTERVAL,
+                )
+            )
+            update_stmts = [s for s in sql_statements if "UPDATE" in s.upper()]
+            self.assertEqual(len(update_stmts), 1)
+            after_60 = self.conn.execute(
+                "SELECT last_seen_at FROM admin_sessions"
+            ).fetchone()["last_seen_at"]
+            self.assertNotEqual(after_60, initial_seen)
+        finally:
+            self.conn.set_trace_callback(None)
+
+        # Idle timeout: 2 hours without activity expires session even before 12h absolute limit.
+        idle_expired_at = self.t0 + SESSION_TOUCH_INTERVAL + SESSION_IDLE_TTL
+        self.assertFalse(validate_session(self.conn, self.secret, token, now=idle_expired_at))
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+            0,
+        )
+
+        # Active session touched every hour still expires at 12h absolute timeout.
+        active_token = create_session(self.conn, self.secret, now=self.t0)
+        for hour in range(1, 12):
+            self.assertTrue(
+                validate_session(
+                    self.conn,
+                    self.secret,
+                    active_token,
+                    now=self.t0 + timedelta(hours=hour),
+                )
+            )
+        self.assertFalse(
+            validate_session(
+                self.conn,
+                self.secret,
+                active_token,
+                now=self.t0 + SESSION_TTL,
+            )
+        )
+
+        # prune_expired_sessions removes idle-expired sessions too.
+        create_session(self.conn, self.secret, now=self.t0)
+        pruned = prune_expired_sessions(
+            self.conn, now=self.t0 + SESSION_IDLE_TTL + timedelta(seconds=1)
+        )
+        self.assertEqual(pruned, 1)
+
+    def test_cookie_name_by_env(self) -> None:
+        self.assertEqual(session_cookie_name("prod"), PROD_SESSION_COOKIE_NAME)
+        self.assertEqual(session_cookie_name("prod"), "__Host-arky_session")
+        self.assertEqual(session_cookie_name("dev"), SESSION_COOKIE_NAME)
+        self.assertEqual(session_cookie_name("test"), SESSION_COOKIE_NAME)
+
+    def test_csrf_derivation_and_verify(self) -> None:
+        tok = "a" * 64
+        derived = csrf_token(self.secret, tok)
+        self.assertEqual(len(derived), 32)
+        self.assertTrue(verify_csrf(self.secret, tok, derived))
+        self.assertFalse(verify_csrf(self.secret, tok, "0" * 32))
+        self.assertFalse(verify_csrf(self.secret, tok, None))
+        self.assertFalse(verify_csrf(self.secret, "b" * 64, derived))
+
+    def test_progressive_delay_per_account_and_24h_pruning(self) -> None:
+        self.assertEqual(login_failure_delay(0), 0.0)
+        self.assertEqual(login_failure_delay(1), 0.0)
+        self.assertEqual(login_failure_delay(2), 0.5)
+        self.assertEqual(login_failure_delay(3), 1.0)
+        self.assertEqual(login_failure_delay(4), 2.0)
+        self.assertEqual(login_failure_delay(5), 4.0)
+        self.assertEqual(login_failure_delay(6), 4.0)
+        self.assertLessEqual(login_failure_delay(100), 5.0)
+
+        # Failures from different client IPs are counted together per account.
+        ips = ("127.0.0.1", "10.0.0.1", "192.168.1.2", "172.16.0.5", "10.0.0.9")
+        for idx, ip in enumerate(ips, start=1):
+            record_login_failure(
+                self.conn,
+                ip,
+                PANEL_ACTOR,
+                now=self.t0 + timedelta(seconds=idx),
+            )
+            self.assertEqual(
+                count_recent_failures(
+                    self.conn,
+                    PANEL_ACTOR,
+                    now=self.t0 + timedelta(seconds=idx),
+                ),
+                idx,
+            )
+
+        # After 15 minutes pass, recent failure count resets to 0.
+        after = self.t0 + LOGIN_WINDOW + timedelta(seconds=10)
+        self.assertEqual(count_recent_failures(self.conn, PANEL_ACTOR, now=after), 0)
+
+        # Pruning uses DELETE FROM login_failures WHERE at < ? on the at index,
+        # removing rows strictly older than 24h while keeping boundary/newer rows.
+        fresh_ts = self.t0 + LOGIN_FAILURE_RETENTION + timedelta(minutes=1)
+        boundary_ts = fresh_ts - LOGIN_FAILURE_RETENTION
+        record_login_failure(self.conn, "127.0.0.1", PANEL_ACTOR, now=boundary_ts)
+        record_login_failure(self.conn, "127.0.0.1", PANEL_ACTOR, now=fresh_ts)
+
+        plan_rows = self.conn.execute(
+            "EXPLAIN QUERY PLAN DELETE FROM login_failures WHERE at < ?",
+            (boundary_ts.isoformat(timespec="microseconds"),),
+        ).fetchall()
+        plan_text = " ".join(str(row["detail"]) for row in plan_rows)
+        self.assertIn("idx_login_failures_at", plan_text)
+
+        sql_statements: list[str] = []
+        self.conn.set_trace_callback(sql_statements.append)
+        try:
+            removed = prune_login_failures(self.conn, now=fresh_ts)
+        finally:
+            self.conn.set_trace_callback(None)
+
+        self.assertEqual(removed, len(ips))
+        self.assertTrue(
+            any("DELETE FROM LOGIN_FAILURES WHERE AT <" in s.upper() for s in sql_statements),
+            msg=f"expected indexed DELETE, saw: {sql_statements}",
+        )
+        self.assertFalse(
+            any("SELECT" in s.upper() and "LOGIN_FAILURES" in s.upper() for s in sql_statements),
+            msg=f"unexpected SELECT on login_failures during prune: {sql_statements}",
+        )
+        remaining = self.conn.execute("SELECT COUNT(*) FROM login_failures").fetchone()[0]
+        self.assertEqual(remaining, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

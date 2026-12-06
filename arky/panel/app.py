@@ -1,0 +1,1086 @@
+"""FastAPI server-rendered admin panel application."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Iterable
+from contextlib import asynccontextmanager, closing
+from datetime import datetime, timezone
+from http.cookies import SimpleCookie
+import json
+from pathlib import Path
+import sqlite3
+import threading
+import time
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.templating import Jinja2Templates
+import jinja2
+from starlette.concurrency import run_in_threadpool
+
+from arky.core import registry
+from arky.core.config import Config, ConfigError
+from arky.core.db import connect, transaction
+from arky.core.logging import get_logger
+from arky.core.migrate import MigrationError, current_version, latest_migration_version
+from arky.core.registry import (
+    MANIFESTS,
+    REQUIRED_INTENTS,
+    Capabilities,
+    FeatureManifest,
+    ToggleError,
+    list_features,
+)
+from arky.panel.auth import (
+    PANEL_ACTOR,
+    SESSION_TTL,
+    count_recent_failures,
+    create_session,
+    csrf_token,
+    login_failure_delay,
+    prune_login_failures,
+    record_login_failure,
+    revoke_session,
+    session_cookie_name,
+    validate_session,
+    verify_csrf,
+    verify_password,
+)
+
+logger = get_logger("arky.panel.http")
+
+PANEL_DIR = Path(__file__).resolve().parent
+TEMPLATES_DIR = PANEL_DIR / "templates"
+STYLE_CSS_PATH = PANEL_DIR / "static" / "style.css"
+
+PANEL_BUSY_TIMEOUT_MS = 1000
+MAX_BODY_BYTES = 512 * 1024
+HEARTBEAT_STALE_SECONDS = 90.0
+
+MAX_PERSONA_NAME_BYTES = 64
+MAX_PERSONA_PROMPT_BYTES = 20000
+MAX_PERSONA_EXAMPLES = 50
+MAX_PERSONA_EXAMPLE_BYTES = 500
+SESSION_COOKIE_MAX_AGE = int(SESSION_TTL.total_seconds())
+
+_UNAUTH_PATHS = frozenset({"/healthz", "/login", "/static/style.css"})
+_DB_BUSY_MESSAGE = "Service temporarily unavailable: database busy"
+
+
+def connect_panel(db_path: Path) -> sqlite3.Connection:
+    """Open the panel's dedicated SQLite connection with ``busy_timeout=1000``."""
+    return connect(
+        db_path,
+        busy_timeout_ms=PANEL_BUSY_TIMEOUT_MS,
+        check_same_thread=False,
+    )
+
+
+def panel_capabilities(manifests: Iterable[FeatureManifest] = MANIFESTS) -> Capabilities:
+    """Compute panel toggle-validation capabilities without importing extensions or discord."""
+    available = frozenset(
+        manifest.extension for manifest in manifests if manifest.extension is not None
+    )
+    return Capabilities(
+        has_llm=False,
+        intents=REQUIRED_INTENTS,
+        available_extensions=available,
+    )
+
+
+def _utf8_len(value: str) -> int:
+    return len(value.encode("utf-8"))
+
+
+def _default_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _format_uptime(seconds: float | None) -> str:
+    if seconds is None:
+        return "unknown"
+    total = int(max(0.0, seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}d")
+    if hours or days:
+        parts.append(f"{hours}h")
+    if minutes or hours or days:
+        parts.append(f"{minutes}m")
+    parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
+def _parse_cookies(scope: dict[str, Any]) -> dict[str, str]:
+    cookies: dict[str, str] = {}
+    for raw_name, raw_value in scope.get("headers", ()):
+        if raw_name.lower() == b"cookie":
+            jar: SimpleCookie[str] = SimpleCookie()
+            try:
+                jar.load(raw_value.decode("latin-1"))
+            except Exception:
+                continue
+            for key, morsel in jar.items():
+                cookies[key] = morsel.value
+    return cookies
+
+
+def _build_status_payload(
+    conn: sqlite3.Connection,
+    *,
+    now: datetime,
+) -> dict[str, Any]:
+    bot_row = conn.execute(
+        "SELECT started_at, last_beat_at, guild_id, command_count, version, "
+        "gateway_connected, last_reconcile_at FROM bot_status WHERE id = 1"
+    ).fetchone()
+
+    started_at: str | None = None
+    last_beat_at: str | None = None
+    guild_id: str | None = None
+    command_count = 0
+    version: str | None = None
+    gateway_connected = False
+    last_reconcile_at: str | None = None
+    heartbeat_age_seconds: float | None = None
+    uptime_seconds: float | None = None
+
+    if bot_row is not None:
+        started_at = bot_row["started_at"]
+        last_beat_at = bot_row["last_beat_at"]
+        guild_id = bot_row["guild_id"]
+        command_count = int(bot_row["command_count"])
+        version = bot_row["version"]
+        gateway_connected = bool(bot_row["gateway_connected"])
+        last_reconcile_at = bot_row["last_reconcile_at"]
+
+        beat_dt = _parse_iso_utc(last_beat_at)
+        if beat_dt is not None:
+            heartbeat_age_seconds = round(max(0.0, (now - beat_dt).total_seconds()), 1)
+
+        start_dt = _parse_iso_utc(started_at)
+        if start_dt is not None:
+            uptime_seconds = round(max(0.0, (now - start_dt).total_seconds()), 1)
+
+    heartbeat_stale = (
+        heartbeat_age_seconds is None
+        or heartbeat_age_seconds > HEARTBEAT_STALE_SECONDS
+    )
+
+    feature_counts: dict[str, int] = {
+        "applied": 0,
+        "pending": 0,
+        "disabled": 0,
+        "failed": 0,
+        "total": 0,
+    }
+    for state in list_features(conn):
+        if state.status in feature_counts:
+            feature_counts[state.status] += 1
+        feature_counts["total"] += 1
+
+    audit_rows = conn.execute(
+        "SELECT id, at, actor, action, target, change_json "
+        "FROM audit_log ORDER BY id DESC LIMIT 5"
+    ).fetchall()
+    recent_audit = [
+        {
+            "id": int(row["id"]),
+            "at": row["at"],
+            "actor": row["actor"],
+            "action": row["action"],
+            "target": row["target"],
+            "change_json": row["change_json"],
+        }
+        for row in audit_rows
+    ]
+
+    return {
+        "bot_present": bot_row is not None,
+        "started_at": started_at,
+        "last_beat_at": last_beat_at,
+        "heartbeat_age_seconds": heartbeat_age_seconds,
+        "heartbeat_stale": heartbeat_stale,
+        "gateway_connected": gateway_connected,
+        "guild_id": guild_id,
+        "command_count": command_count,
+        "last_reconcile_at": last_reconcile_at,
+        "version": version,
+        "uptime_seconds": uptime_seconds,
+        "feature_counts": feature_counts,
+        "recent_audit": recent_audit,
+    }
+
+
+def _load_persona_view(conn: sqlite3.Connection) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    row = conn.execute(
+        "SELECT name, system_prompt, examples_json FROM persona WHERE id = 1"
+    ).fetchone()
+    if row is None:
+        persona_data = {"name": "", "system_prompt": "", "examples_text": ""}
+    else:
+        try:
+            examples = json.loads(row["examples_json"])
+            if not isinstance(examples, list):
+                examples = []
+        except ValueError:
+            examples = []
+        persona_data = {
+            "name": str(row["name"]),
+            "system_prompt": str(row["system_prompt"]),
+            "examples_text": "\n".join(str(item) for item in examples),
+        }
+
+    history_rows = conn.execute(
+        "SELECT id, at, actor, name, system_prompt, examples_json "
+        "FROM persona_history ORDER BY id DESC LIMIT 20"
+    ).fetchall()
+    history: list[dict[str, Any]] = []
+    for h in history_rows:
+        prompt = str(h["system_prompt"])
+        preview = prompt if len(prompt) <= 120 else prompt[:117] + "..."
+        try:
+            ex = json.loads(h["examples_json"])
+            ex_count = len(ex) if isinstance(ex, list) else 0
+        except ValueError:
+            ex_count = 0
+        history.append(
+            {
+                "id": int(h["id"]),
+                "at": h["at"],
+                "actor": h["actor"],
+                "name": h["name"],
+                "prompt_preview": preview,
+                "examples_count": ex_count,
+            }
+        )
+    return persona_data, history
+
+
+def _load_features_view(
+    conn: sqlite3.Connection,
+    manifests: tuple[FeatureManifest, ...],
+) -> list[dict[str, Any]]:
+    by_key = {m.key: m for m in manifests}
+    items: list[dict[str, Any]] = []
+    for state in list_features(conn):
+        manifest = by_key.get(state.key)
+        items.append(
+            {
+                "key": state.key,
+                "name": manifest.name if manifest is not None else state.key,
+                "description": manifest.description if manifest is not None else "",
+                "desired": state.desired,
+                "revision": state.revision,
+                "applied_revision": state.applied_revision,
+                "status": state.status,
+                "reason": state.reason,
+            }
+        )
+    return items
+
+
+def _parse_bool_form(raw: str | None) -> bool | None:
+    if raw is None:
+        return None
+    normalized = raw.strip().lower()
+    if normalized in ("1", "true", "on", "yes"):
+        return True
+    if normalized in ("0", "false", "off", "no"):
+        return False
+    return None
+
+
+def _write_csrf_audit(
+    conn: sqlite3.Connection,
+    db_lock: threading.Lock,
+    *,
+    method: str,
+    path: str,
+    now: datetime,
+) -> None:
+    change = json.dumps({"method": method, "path": path}, sort_keys=True)
+    with db_lock:
+        with transaction(conn):
+            conn.execute(
+                "INSERT INTO audit_log (at, actor, action, target, change_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    now.astimezone(timezone.utc).isoformat(),
+                    PANEL_ACTOR,
+                    "csrf.rejected",
+                    path,
+                    change,
+                ),
+            )
+
+
+class _RequestLogAndHeadersMiddleware:
+    """Log request method, path, status, and duration; add baseline security headers."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = str(scope.get("method", "GET"))
+        path = str(scope.get("path", "/"))
+        start = time.monotonic()
+        status_code = 500
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                headers = list(message.get("headers", ()))
+                existing = {name.lower() for name, _ in headers}
+                if b"x-content-type-options" not in existing:
+                    headers.append((b"x-content-type-options", b"nosniff"))
+                if b"x-frame-options" not in existing:
+                    headers.append((b"x-frame-options", b"DENY"))
+                if b"referrer-policy" not in existing:
+                    headers.append((b"referrer-policy", b"same-origin"))
+                if path != "/static/style.css" and b"cache-control" not in existing:
+                    headers.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            duration_ms = round((time.monotonic() - start) * 1000.0, 2)
+            logger.info(
+                "%s %s %s",
+                method,
+                path,
+                status_code,
+                extra={
+                    "method": method,
+                    "path": path,
+                    "status": status_code,
+                    "duration_ms": duration_ms,
+                },
+            )
+
+
+class _BodyLimitMiddleware:
+    """Enforce a strict maximum HTTP request body size (512 KB) before parsing."""
+
+    def __init__(self, app: Any, *, max_bytes: int = MAX_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        for raw_name, raw_value in scope.get("headers", ()):
+            if raw_name.lower() == b"content-length":
+                try:
+                    content_length = int(raw_value.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    resp = PlainTextResponse("Invalid Content-Length header", status_code=400)
+                    await resp(scope, receive, send)
+                    return
+                if content_length < 0:
+                    resp = PlainTextResponse("Invalid Content-Length header", status_code=400)
+                    await resp(scope, receive, send)
+                    return
+                if content_length > self.max_bytes:
+                    resp = PlainTextResponse("Request body too large", status_code=413)
+                    await resp(scope, receive, send)
+                    return
+
+        method = str(scope.get("method", "GET")).upper()
+        if method not in ("POST", "PUT", "PATCH"):
+            await self.app(scope, receive, send)
+            return
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            message = await receive()
+            msg_type = message.get("type")
+            if msg_type == "http.disconnect":
+                return
+            if msg_type != "http.request":
+                continue
+            body = message.get("body", b"")
+            total += len(body)
+            if total > self.max_bytes:
+                resp = PlainTextResponse("Request body too large", status_code=413)
+                await resp(scope, receive, send)
+                return
+            if body:
+                chunks.append(body)
+            if not message.get("more_body", False):
+                break
+
+        buffered = b"".join(chunks)
+        sent = False
+
+        async def replay_receive() -> dict[str, Any]:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": buffered, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        await self.app(scope, replay_receive, send)
+
+
+class _AuthMiddleware:
+    """Require a valid server-side session for every path except /login, /healthz, and style.css."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        conn: sqlite3.Connection,
+        db_lock: threading.Lock,
+        session_secret: str,
+        cookie_name: str,
+        now_fn: Callable[[], datetime],
+    ) -> None:
+        self.app = app
+        self.conn = conn
+        self.db_lock = db_lock
+        self.session_secret = session_secret
+        self.cookie_name = cookie_name
+        self.now_fn = now_fn
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", "/"))
+        if path in _UNAUTH_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        cookies = _parse_cookies(scope)
+        token = cookies.get(self.cookie_name)
+        now = self.now_fn()
+        try:
+            with self.db_lock:
+                valid = validate_session(self.conn, self.session_secret, token, now=now)
+        except sqlite3.OperationalError:
+            if path.startswith("/api/"):
+                err_resp: Response = JSONResponse(
+                    {"detail": "Service temporarily unavailable"}, status_code=503
+                )
+            else:
+                err_resp = PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+            await err_resp(scope, receive, send)
+            return
+
+        if not valid or token is None:
+            if path.startswith("/api/"):
+                resp: Response = JSONResponse({"detail": "unauthorized"}, status_code=401)
+            else:
+                resp = RedirectResponse("/login", status_code=303)
+            await resp(scope, receive, send)
+            return
+
+        state = scope.setdefault("state", {})
+        state["session_token"] = token
+        state["csrf_token"] = csrf_token(self.session_secret, token)
+        await self.app(scope, receive, send)
+
+
+def create_app(
+    config: Config,
+    conn: sqlite3.Connection | None = None,
+    *,
+    manifests: Iterable[FeatureManifest] = MANIFESTS,
+    now_fn: Callable[[], datetime] | None = None,
+    sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+) -> FastAPI:
+    """Build the configured FastAPI admin panel application."""
+    missing: list[str] = []
+    if config.admin_password_hash is None or not config.admin_password_hash.reveal():
+        missing.append("ARKY_ADMIN_PASSWORD_HASH")
+    if config.session_secret is None or not config.session_secret.reveal():
+        missing.append("ARKY_SESSION_SECRET")
+    if missing:
+        raise ConfigError(f"missing required panel configuration: {', '.join(missing)}")
+
+    assert config.admin_password_hash is not None
+    assert config.session_secret is not None
+    admin_password_hash = config.admin_password_hash.reveal()
+    session_secret = config.session_secret.reveal()
+    secure_cookie = config.env == "prod"
+    cookie_name = session_cookie_name(config.env)
+    clock = _default_now if now_fn is None else now_fn
+    sleep = asyncio.sleep if sleep_fn is None else sleep_fn
+    manifest_tuple = tuple(manifests)
+    capabilities = panel_capabilities(manifest_tuple)
+
+    owned_conn = conn is None
+    active_conn = connect_panel(config.db_path) if conn is None else conn
+    if not owned_conn:
+        active_conn.execute(f"PRAGMA busy_timeout={PANEL_BUSY_TIMEOUT_MS}")
+
+    db_lock = threading.Lock()
+    login_lock = asyncio.Lock()
+    style_css_bytes = STYLE_CSS_PATH.read_bytes()
+
+    jinja_env = jinja2.Environment(
+        loader=jinja2.FileSystemLoader(str(TEMPLATES_DIR)),
+        autoescape=jinja2.select_autoescape(["html", "xml"]),
+    )
+    templates = Jinja2Templates(env=jinja_env)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if owned_conn:
+                with db_lock:
+                    active_conn.close()
+
+    app = FastAPI(
+        title="Arky Admin",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+    app.state.db_conn = active_conn
+    app.state.db_lock = db_lock
+    app.state.login_lock = login_lock
+
+    # Middleware execution order (outermost -> innermost):
+    # RequestLogAndHeaders -> BodyLimit -> Auth -> Router
+    app.add_middleware(
+        _AuthMiddleware,
+        conn=active_conn,
+        db_lock=db_lock,
+        session_secret=session_secret,
+        cookie_name=cookie_name,
+        now_fn=clock,
+    )
+    app.add_middleware(_BodyLimitMiddleware, max_bytes=MAX_BODY_BYTES)
+    app.add_middleware(_RequestLogAndHeadersMiddleware)
+
+    def _template_ctx(
+        request: Request,
+        *,
+        authenticated: bool = True,
+        auto_refresh: bool = False,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        ctx: dict[str, Any] = {
+            "authenticated": authenticated,
+            "auto_refresh": auto_refresh,
+            "csrf_token": getattr(request.state, "csrf_token", ""),
+        }
+        ctx.update(extra)
+        return ctx
+
+    def _check_csrf(request: Request, submitted: Any) -> Response | None:
+        token = getattr(request.state, "session_token", "")
+        raw_csrf = submitted if isinstance(submitted, str) else None
+        if verify_csrf(session_secret, token, raw_csrf):
+            return None
+        _write_csrf_audit(
+            active_conn,
+            db_lock,
+            method=request.method,
+            path=request.url.path,
+            now=clock(),
+        )
+        return PlainTextResponse("Forbidden: invalid CSRF token", status_code=403)
+
+    @app.get("/static/style.css")
+    async def static_style_css() -> Response:
+        return Response(content=style_css_bytes, media_type="text/css; charset=utf-8")
+
+    @app.get("/healthz")
+    async def healthz() -> JSONResponse:
+        try:
+            db_path = Path(config.db_path)
+            if not db_path.is_file():
+                return JSONResponse(
+                    {"status": "error", "db": False, "reason": "database file unavailable"},
+                    status_code=503,
+                )
+            uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            with closing(
+                sqlite3.connect(uri, uri=True, timeout=PANEL_BUSY_TIMEOUT_MS / 1000.0)
+            ) as check_conn:
+                check_conn.execute(f"PRAGMA busy_timeout={PANEL_BUSY_TIMEOUT_MS}")
+                check_conn.execute("SELECT 1").fetchone()
+                db_version = current_version(check_conn)
+            expected_version = latest_migration_version()
+        except (OSError, sqlite3.Error, MigrationError):
+            return JSONResponse(
+                {"status": "error", "db": False, "reason": "database unavailable"},
+                status_code=503,
+            )
+
+        if db_version < expected_version:
+            return JSONResponse(
+                {
+                    "status": "error",
+                    "db": True,
+                    "reason": f"schema version {db_version} is behind expected {expected_version}",
+                },
+                status_code=503,
+            )
+        if db_version > expected_version:
+            return JSONResponse(
+                {
+                    "status": "error",
+                    "db": True,
+                    "reason": f"schema version {db_version} is ahead of expected {expected_version}",
+                },
+                status_code=503,
+            )
+        return JSONResponse({"status": "ok", "db": True}, status_code=200)
+
+    @app.get("/login")
+    async def login_get(request: Request) -> Response:
+        token = request.cookies.get(cookie_name)
+        if token:
+            try:
+                with db_lock:
+                    if validate_session(active_conn, session_secret, token, now=clock()):
+                        return RedirectResponse("/", status_code=303)
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            _template_ctx(request, authenticated=False, error=None),
+        )
+
+    @app.post("/login")
+    async def login_post(request: Request) -> Response:
+        form = await request.form()
+        raw_password = form.get("password")
+        password = raw_password if isinstance(raw_password, str) else ""
+
+        client_ip = request.client.host if request.client is not None else "unknown"
+        old_token = request.cookies.get(cookie_name)
+
+        async with login_lock:
+            now = clock()
+            try:
+                with db_lock:
+                    prune_login_failures(active_conn, now=now)
+                    prior_failures = count_recent_failures(
+                        active_conn, PANEL_ACTOR, now=now
+                    )
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+
+            delay = login_failure_delay(prior_failures)
+            if delay > 0:
+                await sleep(delay)
+
+            password_ok = bool(password) and await run_in_threadpool(
+                verify_password, password, admin_password_hash
+            )
+
+            if not password_ok:
+                record_now = clock()
+                try:
+                    with db_lock:
+                        with transaction(active_conn):
+                            record_login_failure(
+                                active_conn, client_ip, PANEL_ACTOR, now=record_now
+                            )
+                            failure_count = count_recent_failures(
+                                active_conn, PANEL_ACTOR, now=record_now
+                            )
+                            change = json.dumps(
+                                {
+                                    "account": PANEL_ACTOR,
+                                    "client": client_ip,
+                                    "delay_seconds": delay,
+                                    "failure_count": failure_count,
+                                },
+                                sort_keys=True,
+                            )
+                            active_conn.execute(
+                                "INSERT INTO audit_log (at, actor, action, target, change_json) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (
+                                    record_now.astimezone(timezone.utc).isoformat(),
+                                    PANEL_ACTOR,
+                                    "login.failed",
+                                    "login",
+                                    change,
+                                ),
+                            )
+                except sqlite3.OperationalError:
+                    return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+                return templates.TemplateResponse(
+                    request,
+                    "login.html",
+                    _template_ctx(
+                        request,
+                        authenticated=False,
+                        error="Invalid credentials.",
+                    ),
+                    status_code=401,
+                )
+
+            try:
+                with db_lock:
+                    new_token = create_session(
+                        active_conn,
+                        session_secret,
+                        now=clock(),
+                        old_token=old_token,
+                    )
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+
+        response = RedirectResponse("/", status_code=303)
+        response.set_cookie(
+            key=cookie_name,
+            value=new_token,
+            max_age=SESSION_COOKIE_MAX_AGE,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookie,
+        )
+        return response
+
+    @app.post("/logout")
+    async def logout_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+
+        token = getattr(request.state, "session_token", None)
+        with db_lock:
+            revoke_session(active_conn, session_secret, token)
+
+        response = RedirectResponse("/login", status_code=303)
+        response.delete_cookie(
+            key=cookie_name,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookie,
+        )
+        return response
+
+    @app.get("/")
+    async def dashboard_get(request: Request) -> Response:
+        now = clock()
+        with db_lock:
+            status = _build_status_payload(active_conn, now=now)
+        return templates.TemplateResponse(
+            request,
+            "dashboard.html",
+            _template_ctx(
+                request,
+                auto_refresh=True,
+                status=status,
+                uptime_display=_format_uptime(status["uptime_seconds"]),
+            ),
+        )
+
+    @app.get("/api/status")
+    async def api_status_get() -> JSONResponse:
+        now = clock()
+        with db_lock:
+            status = _build_status_payload(active_conn, now=now)
+        return JSONResponse(status, status_code=200)
+
+    @app.get("/features")
+    async def features_get(request: Request) -> Response:
+        with db_lock:
+            features = _load_features_view(active_conn, manifest_tuple)
+        return templates.TemplateResponse(
+            request,
+            "features.html",
+            _template_ctx(request, features=features, error=None),
+        )
+
+    @app.post("/features/{key}")
+    async def features_toggle_post(request: Request, key: str) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+
+        raw_desired = form.get("desired")
+        desired = _parse_bool_form(raw_desired if isinstance(raw_desired, str) else None)
+        if desired is None:
+            with db_lock:
+                features = _load_features_view(active_conn, manifest_tuple)
+            return templates.TemplateResponse(
+                request,
+                "features.html",
+                _template_ctx(
+                    request,
+                    features=features,
+                    error="Invalid toggle value.",
+                ),
+                status_code=400,
+            )
+
+        try:
+            with db_lock:
+                registry.toggle(
+                    active_conn,
+                    key,
+                    desired,
+                    capabilities,
+                    actor=PANEL_ACTOR,
+                    manifests=manifest_tuple,
+                )
+        except ToggleError as exc:
+            with db_lock:
+                features = _load_features_view(active_conn, manifest_tuple)
+            return templates.TemplateResponse(
+                request,
+                "features.html",
+                _template_ctx(request, features=features, error=str(exc)),
+                status_code=400,
+            )
+
+        return RedirectResponse("/features", status_code=303)
+
+    @app.get("/persona")
+    async def persona_get(request: Request) -> Response:
+        with db_lock:
+            persona_data, history = _load_persona_view(active_conn)
+        return templates.TemplateResponse(
+            request,
+            "persona.html",
+            _template_ctx(request, persona=persona_data, history=history, error=None),
+        )
+
+    @app.post("/persona")
+    async def persona_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+
+        raw_name = form.get("name")
+        raw_prompt = form.get("system_prompt")
+        raw_examples = form.get("examples")
+
+        name = (raw_name if isinstance(raw_name, str) else "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        system_prompt = (raw_prompt if isinstance(raw_prompt, str) else "").replace("\r\n", "\n").replace("\r", "\n")
+        examples_text = (raw_examples if isinstance(raw_examples, str) else "").replace("\r\n", "\n").replace("\r", "\n")
+
+        examples = [line for line in examples_text.split("\n") if line != ""] if examples_text else []
+
+        error: str | None = None
+        if not name:
+            error = "Name is required."
+        elif not system_prompt.strip():
+            error = "System prompt is required."
+        elif _utf8_len(name) > MAX_PERSONA_NAME_BYTES:
+            error = f"Name must be at most {MAX_PERSONA_NAME_BYTES} UTF-8 bytes."
+        elif _utf8_len(system_prompt) > MAX_PERSONA_PROMPT_BYTES:
+            error = f"System prompt must be at most {MAX_PERSONA_PROMPT_BYTES} UTF-8 bytes."
+        elif len(examples) > MAX_PERSONA_EXAMPLES:
+            error = f"Examples must have at most {MAX_PERSONA_EXAMPLES} lines."
+        elif any(_utf8_len(line) > MAX_PERSONA_EXAMPLE_BYTES for line in examples):
+            error = f"Examples: each line must be at most {MAX_PERSONA_EXAMPLE_BYTES} UTF-8 bytes."
+
+        if error is not None:
+            with db_lock:
+                _, history = _load_persona_view(active_conn)
+            submitted = {
+                "name": name,
+                "system_prompt": system_prompt,
+                "examples_text": examples_text,
+            }
+            return templates.TemplateResponse(
+                request,
+                "persona.html",
+                _template_ctx(request, persona=submitted, history=history, error=error),
+                status_code=400,
+            )
+
+        examples_json = json.dumps(examples)
+        now_iso = clock().astimezone(timezone.utc).isoformat()
+        try:
+            with db_lock:
+                with transaction(active_conn):
+                    active_conn.execute(
+                        "INSERT INTO persona (id, name, system_prompt, examples_json) "
+                        "VALUES (1, ?, ?, ?) "
+                        "ON CONFLICT(id) DO UPDATE SET "
+                        "name = excluded.name, "
+                        "system_prompt = excluded.system_prompt, "
+                        "examples_json = excluded.examples_json",
+                        (name, system_prompt, examples_json),
+                    )
+                    cursor = active_conn.execute(
+                        "INSERT INTO persona_history (at, actor, name, system_prompt, examples_json) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (now_iso, PANEL_ACTOR, name, system_prompt, examples_json),
+                    )
+                    history_id = int(cursor.lastrowid or 0)
+                    change = json.dumps(
+                        {
+                            "history_id": history_id,
+                            "name": name,
+                            "system_prompt_len": _utf8_len(system_prompt),
+                            "examples_count": len(examples),
+                        },
+                        sort_keys=True,
+                    )
+                    active_conn.execute(
+                        "INSERT INTO audit_log (at, actor, action, target, change_json) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (now_iso, PANEL_ACTOR, "persona.save", "persona", change),
+                    )
+        except sqlite3.Error:
+            with db_lock:
+                _, history = _load_persona_view(active_conn)
+            submitted = {
+                "name": name,
+                "system_prompt": system_prompt,
+                "examples_text": examples_text,
+            }
+            return templates.TemplateResponse(
+                request,
+                "persona.html",
+                _template_ctx(
+                    request,
+                    persona=submitted,
+                    history=history,
+                    error="Could not save persona due to a database error.",
+                ),
+                status_code=500,
+            )
+
+        return RedirectResponse("/persona", status_code=303)
+
+    @app.post("/persona/restore/{history_id}")
+    async def persona_restore_post(request: Request, history_id: int) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+
+        now_iso = clock().astimezone(timezone.utc).isoformat()
+        try:
+            with db_lock:
+                with transaction(active_conn):
+                    row = active_conn.execute(
+                        "SELECT id, name, system_prompt, examples_json "
+                        "FROM persona_history WHERE id = ?",
+                        (history_id,),
+                    ).fetchone()
+                    if row is None:
+                        persona_data, history = _load_persona_view(active_conn)
+                        return templates.TemplateResponse(
+                            request,
+                            "persona.html",
+                            _template_ctx(
+                                request,
+                                persona=persona_data,
+                                history=history,
+                                error="History entry not found.",
+                            ),
+                            status_code=404,
+                        )
+
+                    active_conn.execute(
+                        "INSERT INTO persona (id, name, system_prompt, examples_json) "
+                        "VALUES (1, ?, ?, ?) "
+                        "ON CONFLICT(id) DO UPDATE SET "
+                        "name = excluded.name, "
+                        "system_prompt = excluded.system_prompt, "
+                        "examples_json = excluded.examples_json",
+                        (row["name"], row["system_prompt"], row["examples_json"]),
+                    )
+                    cursor = active_conn.execute(
+                        "INSERT INTO persona_history (at, actor, name, system_prompt, examples_json) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (now_iso, PANEL_ACTOR, row["name"], row["system_prompt"], row["examples_json"]),
+                    )
+                    new_history_id = int(cursor.lastrowid or 0)
+                    change = json.dumps(
+                        {
+                            "restored_from_id": history_id,
+                            "history_id": new_history_id,
+                            "name": row["name"],
+                        },
+                        sort_keys=True,
+                    )
+                    active_conn.execute(
+                        "INSERT INTO audit_log (at, actor, action, target, change_json) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (now_iso, PANEL_ACTOR, "persona.restore", "persona", change),
+                    )
+        except sqlite3.Error:
+            with db_lock:
+                persona_data, history = _load_persona_view(active_conn)
+            return templates.TemplateResponse(
+                request,
+                "persona.html",
+                _template_ctx(
+                    request,
+                    persona=persona_data,
+                    history=history,
+                    error="Could not restore persona due to a database error.",
+                ),
+                status_code=500,
+            )
+
+        return RedirectResponse("/persona", status_code=303)
+
+    @app.get("/audit")
+    async def audit_get(request: Request) -> Response:
+        with db_lock:
+            rows = active_conn.execute(
+                "SELECT id, at, actor, action, target, change_json "
+                "FROM audit_log ORDER BY id DESC LIMIT 100"
+            ).fetchall()
+            audit_entries = [
+                {
+                    "id": int(r["id"]),
+                    "at": r["at"],
+                    "actor": r["actor"],
+                    "action": r["action"],
+                    "target": r["target"],
+                    "change_json": r["change_json"],
+                }
+                for r in rows
+            ]
+        return templates.TemplateResponse(
+            request,
+            "audit.html",
+            _template_ctx(request, rows=audit_entries),
+        )
+
+    return app

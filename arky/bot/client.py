@@ -13,6 +13,7 @@ from arky.core.logging import get_logger
 from arky.core.migrate import migrate
 from arky.core.registry import (
     MANIFESTS,
+    REQUIRED_INTENTS,
     Capabilities,
     FeatureManifest,
     seed_features,
@@ -108,7 +109,8 @@ class ArkyBot(_BotBase):
             raise ConfigError("ARKY_GUILD_ID is required to instantiate ArkyBot")
 
         intents = discord.Intents.none()
-        intents.guilds = True
+        for intent_name in REQUIRED_INTENTS:
+            setattr(intents, intent_name, True)
 
         super().__init__(
             command_prefix=_never_prefix,
