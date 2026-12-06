@@ -1,11 +1,11 @@
-# Arky v1 to v2 Cutover
+# Arky v1 to v2 cutover
 
-Arky v1 synced slash commands globally (`guild=None`), whereas Arky v2 syncs
+Arky v1 synced slash commands globally (`guild=None`). Arky v2 syncs
 commands only to the single configured guild (`ARKY_GUILD_ID`). If global
 commands from v1 remain registered when v2 starts, Discord displays duplicate
 copies of commands such as `/dl`.
 
-## Cutover Steps
+## Cutover steps
 
 1. **Stop v1**
 
@@ -42,8 +42,7 @@ copies of commands such as `/dl`.
      python -m arky commands clear-global --yes
    ```
 
-   Wait for the log confirming global commands were cleared with
-   `remaining_commands=0`.
+   Wait until the log shows `remaining_commands=0`.
 
 4. **Start v2**
 
@@ -55,3 +54,25 @@ copies of commands such as `/dl`.
 
    In the configured server, open the slash-command picker and verify that
    exactly one copy of `/dl` (and its subcommands) appears.
+
+## Admin panel port
+
+`docker-compose.v2.yml` publishes the admin panel on loopback only:
+
+```yaml
+ports:
+  - "127.0.0.1:${ARKY_PANEL_PUBLISH_PORT:-8080}:8080"
+```
+
+- **Host publish port**: Set the Compose variable `ARKY_PANEL_PUBLISH_PORT`
+  (in your shell or `.env` file) to change the host loopback port without
+  modifying `docker-compose.v2.yml`. For example:
+
+  ```sh
+  ARKY_PANEL_PUBLISH_PORT=9080 docker compose -f docker-compose.v2.yml up -d
+  ```
+
+- **Container port**: Changing `ARKY_PANEL_PORT` inside the container requires
+  updating and rebuilding the port mapping in `docker-compose.v2.yml` so the
+  container side (`:8080`) matches the new listening port. Keep `127.0.0.1` as
+  the host bind address so the panel stays on loopback.

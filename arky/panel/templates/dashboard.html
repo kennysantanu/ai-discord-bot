@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% block title %}Dashboard | Arky Admin{% endblock %}
+{% block content %}
+<h1>Dashboard</h1>
+
+<div class="grid">
+  <div class="card">
+    <div class="metric-label">Heartbeat</div>
+    <div class="metric-value">
+      {% if status.heartbeat_age_seconds is not none %}
+        {{ status.heartbeat_age_seconds }}s ago
+      {% else %}
+        none
+      {% endif %}
+      {% if status.heartbeat_stale %}
+        <span class="badge badge-stale">stale</span>
+      {% else %}
+        <span class="badge badge-ok">healthy</span>
+      {% endif %}
+    </div>
+    <div class="help">{{ status.last_beat_at or "no heartbeat recorded" }}</div>
+  </div>
+
+  <div class="card">
+    <div class="metric-label">Gateway</div>
+    <div class="metric-value">
+      {% if status.gateway_connected %}
+        <span class="badge badge-ok">connected</span>
+      {% else %}
+        <span class="badge badge-disabled">disconnected</span>
+      {% endif %}
+    </div>
+    <div class="help">Guild: {{ status.guild_id or "not set" }}</div>
+  </div>
+
+  <div class="card">
+    <div class="metric-label">Commands</div>
+    <div class="metric-value">{{ status.command_count }}</div>
+    <div class="help">Last reconcile: {{ status.last_reconcile_at or "not yet" }}</div>
+  </div>
+
+  <div class="card">
+    <div class="metric-label">Version &amp; Uptime</div>
+    <div class="metric-value">{{ status.version or "unknown" }}</div>
+    <div class="help">Uptime: {{ uptime_display }}</div>
+  </div>
+</div>
+
+<h2>Features by Status</h2>
+<div class="grid">
+  <div class="card">
+    <div class="metric-label">Applied</div>
+    <div class="metric-value">{{ status.feature_counts.applied }}</div>
+  </div>
+  <div class="card">
+    <div class="metric-label">Pending</div>
+    <div class="metric-value">{{ status.feature_counts.pending }}</div>
+  </div>
+  <div class="card">
+    <div class="metric-label">Disabled</div>
+    <div class="metric-value">{{ status.feature_counts.disabled }}</div>
+  </div>
+  <div class="card">
+    <div class="metric-label">Failed</div>
+    <div class="metric-value">{{ status.feature_counts.failed }}</div>
+  </div>
+</div>
+
+<h2>Recent Audit Events</h2>
+{% if status.recent_audit %}
+<table>
+  <thead>
+    <tr>
+      <th>ID</th>
+      <th>Time (UTC)</th>
+      <th>Actor</th>
+      <th>Action</th>
+      <th>Target</th>
+      <th>Change</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in status.recent_audit %}
+    <tr>
+      <td>{{ row.id }}</td>
+      <td><code>{{ row.at }}</code></td>
+      <td>{{ row.actor }}</td>
+      <td><code>{{ row.action }}</code></td>
+      <td><code>{{ row.target }}</code></td>
+      <td><pre>{{ row.change_json }}</pre></td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">No audit events recorded yet.</p>
+{% endif %}
+{% endblock %}

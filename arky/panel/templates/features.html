@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Features | Arky Admin{% endblock %}
+{% block content %}
+<h1>Features</h1>
+
+{% if error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+{% if features %}
+<table>
+  <thead>
+    <tr>
+      <th>Feature</th>
+      <th>Desired</th>
+      <th>Applied</th>
+      <th>Status</th>
+      <th>Reason</th>
+      <th>Action</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for f in features %}
+    <tr>
+      <td>
+        <strong>{{ f.name }}</strong> <code>({{ f.key }})</code>
+        {% if f.description %}
+        <div class="help">{{ f.description }}</div>
+        {% endif %}
+      </td>
+      <td>{{ "enabled" if f.desired else "disabled" }} (rev {{ f.revision }})</td>
+      <td>rev {{ f.applied_revision }}</td>
+      <td><span class="badge badge-{{ f.status }}">{{ f.status }}</span></td>
+      <td>{{ f.reason or "none" }}</td>
+      <td>
+        <form method="post" action="/features/{{ f.key }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="desired" value="{{ '0' if f.desired else '1' }}">
+          <button type="submit">{{ "Disable" if f.desired else "Enable" }}</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">No features registered.</p>
+{% endif %}
+{% endblock %}

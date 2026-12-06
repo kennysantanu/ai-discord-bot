@@ -59,6 +59,7 @@ class Config:
     panel_host: str = "127.0.0.1"
     panel_port: int = 8080
     admin_password_hash: Secret | None = field(default=None, repr=False)
+    session_secret: Secret | None = field(default=None, repr=False)
 
 
 def _get_stripped(source: Mapping[str, str], key: str) -> str | None:
@@ -71,6 +72,7 @@ def load_config(
     env: Mapping[str, str] | None = None,
     *,
     require_bot: bool = False,
+    require_panel: bool = False,
 ) -> Config:
     """Load and validate configuration from a mapping or ``os.environ``."""
     source: Mapping[str, str] = os.environ if env is None else env
@@ -101,8 +103,11 @@ def load_config(
         if guild_id <= 0:
             raise ConfigError(f"ARKY_GUILD_ID must be a positive integer, got {guild_id}")
 
-    raw_token = _get_stripped(source, "DISCORD_TOKEN")
-    discord_token = Secret(raw_token) if raw_token else None
+    if require_panel and not require_bot:
+        discord_token = None
+    else:
+        raw_token = _get_stripped(source, "DISCORD_TOKEN")
+        discord_token = Secret(raw_token) if raw_token else None
 
     raw_log_level = _get_stripped(source, "ARKY_LOG_LEVEL")
     log_level = "INFO" if raw_log_level is None else raw_log_level.upper()
@@ -136,6 +141,9 @@ def load_config(
     raw_admin_hash = _get_stripped(source, "ARKY_ADMIN_PASSWORD_HASH")
     admin_password_hash = Secret(raw_admin_hash) if raw_admin_hash else None
 
+    raw_session_secret = _get_stripped(source, "ARKY_SESSION_SECRET")
+    session_secret = Secret(raw_session_secret) if raw_session_secret else None
+
     if require_bot:
         missing: list[str] = []
         if discord_token is None:
@@ -144,6 +152,17 @@ def load_config(
             missing.append("ARKY_GUILD_ID")
         if missing:
             raise ConfigError(f"missing required bot configuration: {', '.join(missing)}")
+
+    if require_panel:
+        missing_panel: list[str] = []
+        if admin_password_hash is None:
+            missing_panel.append("ARKY_ADMIN_PASSWORD_HASH")
+        if session_secret is None:
+            missing_panel.append("ARKY_SESSION_SECRET")
+        if missing_panel:
+            raise ConfigError(
+                f"missing required panel configuration: {', '.join(missing_panel)}"
+            )
 
     return Config(
         env=app_env,
@@ -154,4 +173,5 @@ def load_config(
         panel_host=panel_host,
         panel_port=panel_port,
         admin_password_hash=admin_password_hash,
+        session_secret=session_secret,
     )

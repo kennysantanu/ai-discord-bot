@@ -38,8 +38,8 @@ class TestMigrate(unittest.TestCase):
         self.assertEqual(current_version(self.conn), 0)
 
         applied = migrate(self.conn)
-        self.assertEqual(applied, [1, 2])
-        self.assertEqual(current_version(self.conn), 2)
+        self.assertEqual(applied, [1, 2, 3])
+        self.assertEqual(current_version(self.conn), 3)
 
         tables = {
             row["name"]
@@ -54,9 +54,12 @@ class TestMigrate(unittest.TestCase):
                 "config",
                 "features",
                 "persona",
+                "persona_history",
                 "guild_settings",
                 "audit_log",
                 "bot_status",
+                "admin_sessions",
+                "login_failures",
             },
         )
 
@@ -67,6 +70,8 @@ class TestMigrate(unittest.TestCase):
             ).fetchall()
         }
         self.assertIn("idx_audit_log_at", indexes)
+        self.assertIn("idx_persona_history_at", indexes)
+        self.assertIn("idx_login_failures_at", indexes)
 
         # Running a second time returns [] and does not modify history.
         before = self.conn.execute("SELECT * FROM schema_migrations").fetchall()
@@ -77,7 +82,7 @@ class TestMigrate(unittest.TestCase):
     def test_checksum_change_raises_migration_error(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
 
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3])
 
         sql_file = mig_dir / "001_foundation.sql"
         sql_file.write_text(sql_file.read_text(encoding="utf-8") + "\n-- tampered\n", encoding="utf-8")
@@ -88,19 +93,19 @@ class TestMigrate(unittest.TestCase):
     def test_failing_migration_leaves_no_partial_version(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
 
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3])
 
-        bad_file = mig_dir / "003_broken.sql"
+        bad_file = mig_dir / "004_broken.sql"
         bad_file.write_text(
             "CREATE TABLE partial_table (id INTEGER PRIMARY KEY);\n"
             "THIS IS NOT VALID SQL;\n",
             encoding="utf-8",
         )
 
-        with self.assertRaisesRegex(MigrationError, "migration 3"):
+        with self.assertRaisesRegex(MigrationError, "migration 4"):
             migrate(self.conn, mig_dir)
 
-        self.assertEqual(current_version(self.conn), 2)
+        self.assertEqual(current_version(self.conn), 3)
         partial = self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partial_table'"
         ).fetchone()
@@ -108,32 +113,32 @@ class TestMigrate(unittest.TestCase):
 
     def test_deleted_applied_migration_raises(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
-        (mig_dir / "003_extra.sql").write_text(
+        (mig_dir / "004_extra.sql").write_text(
             "CREATE TABLE extra (id INTEGER PRIMARY KEY);\n",
             encoding="utf-8",
         )
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4])
 
-        # Delete earlier applied migration while version 3 remains on disk.
+        # Delete earlier applied migration while version 4 remains on disk.
         (mig_dir / "001_foundation.sql").unlink()
         with self.assertRaisesRegex(MigrationError, "no corresponding file"):
             migrate(self.conn, mig_dir)
 
     def test_database_version_ahead_of_disk_raises(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
-        (mig_dir / "003_extra.sql").write_text(
+        (mig_dir / "004_extra.sql").write_text(
             "CREATE TABLE extra (id INTEGER PRIMARY KEY);\n",
             encoding="utf-8",
         )
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4])
 
-        (mig_dir / "003_extra.sql").unlink()
+        (mig_dir / "004_extra.sql").unlink()
         with self.assertRaisesRegex(MigrationError, "ahead of migrations on disk"):
             migrate(self.conn, mig_dir)
 
     def test_renamed_applied_migration_raises(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3])
 
         (mig_dir / "001_foundation.sql").rename(mig_dir / "001_renamed.sql")
         with self.assertRaisesRegex(MigrationError, "name mismatch"):
@@ -151,7 +156,7 @@ class TestMigrate(unittest.TestCase):
         for keyword, sql in cases:
             with self.subTest(keyword=keyword):
                 mig_dir = _copy_packaged_migrations(self.tmp / f"mig_{keyword.lower()}")
-                (mig_dir / "003_tx.sql").write_text(sql, encoding="utf-8")
+                (mig_dir / "004_tx.sql").write_text(sql, encoding="utf-8")
                 conn = connect(self.tmp / f"tx_{keyword.lower()}.db")
                 try:
                     with self.assertRaisesRegex(MigrationError, keyword):
@@ -162,14 +167,14 @@ class TestMigrate(unittest.TestCase):
 
     def test_quoted_literal_containing_commit_is_accepted_and_applied(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "mig_literal_commit")
-        (mig_dir / "003_literal_commit.sql").write_text(
+        (mig_dir / "004_literal_commit.sql").write_text(
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);\n"
             "INSERT INTO notes (body) VALUES ('hello; COMMIT; world');\n",
             encoding="utf-8",
         )
 
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3])
-        self.assertEqual(current_version(self.conn), 3)
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4])
+        self.assertEqual(current_version(self.conn), 4)
         row = self.conn.execute("SELECT body FROM notes").fetchone()
         self.assertIsNotNone(row)
         self.assertEqual(row["body"], "hello; COMMIT; world")
@@ -194,7 +199,7 @@ class TestMigrate(unittest.TestCase):
 
     def test_non_utf8_migration_raises_migration_error(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "mig_bad_utf8")
-        (mig_dir / "003_invalid_utf8.sql").write_bytes(b"\xff\xfeCREATE TABLE x (id INT);\n")
+        (mig_dir / "004_invalid_utf8.sql").write_bytes(b"\xff\xfeCREATE TABLE x (id INT);\n")
 
         with self.assertRaisesRegex(MigrationError, "UTF-8"):
             migrate(self.conn, mig_dir)
@@ -215,10 +220,10 @@ class TestMigrate(unittest.TestCase):
             futures = [pool.submit(worker), pool.submit(worker)]
             results = sorted(f.result() for f in futures)
 
-        self.assertEqual(results, [[], [1, 2]])
+        self.assertEqual(results, [[], [1, 2, 3]])
         verify_conn = connect(db_path)
         try:
-            self.assertEqual(current_version(verify_conn), 2)
+            self.assertEqual(current_version(verify_conn), 3)
         finally:
             verify_conn.close()
 

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import itertools
 from pathlib import Path
 import sqlite3
+import time
 
 _savepoint_counter = itertools.count(1)
 
@@ -15,21 +16,40 @@ class DatabaseError(sqlite3.DatabaseError):
     """Raised when SQLite connection setup or transaction invariants fail."""
 
 
-def connect(path: Path) -> sqlite3.Connection:
+def connect(
+    path: Path,
+    *,
+    busy_timeout_ms: int = 5000,
+    check_same_thread: bool = True,
+) -> sqlite3.Connection:
     """Open a SQLite connection configured with WAL, busy timeout, and foreign keys."""
+    if busy_timeout_ms < 0:
+        raise ValueError("busy_timeout_ms must be non-negative")
     db_path = Path(path)
     if str(db_path) != ":memory:":
         db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn = sqlite3.connect(
+        db_path,
+        isolation_level=None,
+        check_same_thread=check_same_thread,
+    )
     conn.row_factory = sqlite3.Row
     try:
-        row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        deadline = time.monotonic() + max(busy_timeout_ms, 100) / 1000.0
+        while True:
+            try:
+                row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
         mode = str(row[0]).lower() if row is not None and row[0] is not None else ""
         if mode != "wal":
             raise DatabaseError(
                 f"PRAGMA journal_mode=WAL returned {mode!r}, expected 'wal'"
             )
-        conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA foreign_keys=ON")
     except BaseException:
         conn.close()

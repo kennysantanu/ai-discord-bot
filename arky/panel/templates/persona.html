@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Persona | Arky Admin{% endblock %}
+{% block content %}
+<h1>Persona</h1>
+
+{% if error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+<div class="card">
+  <form method="post" action="/persona">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="field">
+      <label for="name">Name</label>
+      <input id="name" name="name" type="text" required value="{{ persona.name }}">
+      <div class="help">Required. Max 64 UTF-8 bytes. Stored only in SQLite.</div>
+    </div>
+    <div class="field">
+      <label for="system_prompt">System Prompt</label>
+      <textarea id="system_prompt" name="system_prompt" rows="10" required>{{ persona.system_prompt }}</textarea>
+      <div class="help">Required. Max 20,000 UTF-8 bytes.</div>
+    </div>
+    <div class="field">
+      <label for="examples">Examples (one per line)</label>
+      <textarea id="examples" name="examples" rows="6">{{ persona.examples_text }}</textarea>
+      <div class="help">Up to 50 lines, max 500 UTF-8 bytes per line.</div>
+    </div>
+    <button type="submit">Save Persona</button>
+  </form>
+</div>
+
+<h2>History (last 20)</h2>
+{% if history %}
+<table>
+  <thead>
+    <tr>
+      <th>ID</th>
+      <th>Saved At (UTC)</th>
+      <th>Actor</th>
+      <th>Name</th>
+      <th>Prompt Preview</th>
+      <th>Examples</th>
+      <th>Restore</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for entry in history %}
+    <tr>
+      <td>{{ entry.id }}</td>
+      <td><code>{{ entry.at }}</code></td>
+      <td>{{ entry.actor }}</td>
+      <td>{{ entry.name }}</td>
+      <td><pre>{{ entry.prompt_preview }}</pre></td>
+      <td>{{ entry.examples_count }}</td>
+      <td>
+        <form method="post" action="/persona/restore/{{ entry.id }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="secondary">Restore</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">No persona history yet.</p>
+{% endif %}
+{% endblock %}

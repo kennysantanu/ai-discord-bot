@@ -190,6 +190,15 @@ def current_version(conn: sqlite3.Connection) -> int:
     return int(row[0])
 
 
+def latest_migration_version(migrations_dir: Path | None = None) -> int:
+    """Return the highest migration version available on disk, or 0 if none exist."""
+    if migrations_dir is None:
+        with default_migrations_dir() as packaged_dir:
+            return latest_migration_version(packaged_dir)
+    migrations = _discover_migrations(migrations_dir)
+    return max((version for version, _, _ in migrations), default=0)
+
+
 def _busy_timeout_ms(conn: sqlite3.Connection) -> int | None:
     try:
         row = conn.execute("PRAGMA busy_timeout").fetchone()

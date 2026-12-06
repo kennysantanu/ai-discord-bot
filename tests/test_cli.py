@@ -30,6 +30,7 @@ class TestCli(unittest.TestCase):
         self,
         *args: str,
         env_overrides: dict[str, str] | None = None,
+        stdin_input: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         for key in list(env):
@@ -41,6 +42,7 @@ class TestCli(unittest.TestCase):
             [sys.executable, "-m", "arky", *args],
             cwd=REPO_ROOT,
             env=env,
+            input=stdin_input,
             capture_output=True,
             text=True,
             check=False,
@@ -51,12 +53,12 @@ class TestCli(unittest.TestCase):
             db_path = Path(tmpdir) / "arky.db"
             first = self._run_cli("migrate", env_overrides={"ARKY_DB_PATH": str(db_path)})
             self.assertEqual(first.returncode, 0, msg=first.stderr)
-            self.assertEqual(first.stdout.strip(), "migrated=[1, 2] features=1 version=2")
+            self.assertEqual(first.stdout.strip(), "migrated=[1, 2, 3] features=1 version=3")
             self.assertEqual(first.stderr, "")
 
             second = self._run_cli("migrate", env_overrides={"ARKY_DB_PATH": str(db_path)})
             self.assertEqual(second.returncode, 0, msg=second.stderr)
-            self.assertEqual(second.stdout.strip(), "migrated=[] features=1 version=2")
+            self.assertEqual(second.stdout.strip(), "migrated=[] features=1 version=3")
             self.assertEqual(second.stderr, "")
 
     def test_migrate_error_exits_one_without_traceback(self) -> None:
@@ -66,11 +68,62 @@ class TestCli(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("ARKY_ENV", result.stderr)
 
-    def test_run_panel_exits_two(self) -> None:
-        result = self._run_cli("run", "panel")
-        self.assertEqual(result.returncode, 2)
+    def test_run_panel_requires_hash_and_session_secret(self) -> None:
+        missing_both = self._run_cli("run", "panel")
+        self.assertEqual(missing_both.returncode, 1)
+        self.assertEqual(missing_both.stdout, "")
+        self.assertNotIn("Traceback", missing_both.stderr)
+        self.assertIn("ARKY_ADMIN_PASSWORD_HASH", missing_both.stderr)
+        self.assertIn("ARKY_SESSION_SECRET", missing_both.stderr)
+
+        missing_secret = self._run_cli(
+            "run",
+            "panel",
+            env_overrides={"ARKY_ADMIN_PASSWORD_HASH": "scrypt$16384$8$1$aa$bb"},
+        )
+        self.assertEqual(missing_secret.returncode, 1)
+        self.assertIn("ARKY_SESSION_SECRET", missing_secret.stderr)
+
+        missing_hash = self._run_cli(
+            "run",
+            "panel",
+            env_overrides={"ARKY_SESSION_SECRET": "test-secret"},
+        )
+        self.assertEqual(missing_hash.returncode, 1)
+        self.assertIn("ARKY_ADMIN_PASSWORD_HASH", missing_hash.stderr)
+
+    def test_admin_hash_password_refuses_non_tty_without_stdin_flag(self) -> None:
+        result = self._run_cli("admin", "hash-password", stdin_input="secret\n")
+        self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, "")
-        self.assertEqual(result.stderr.strip(), "not implemented in this stage")
+        self.assertIn("--stdin", result.stderr)
+
+    def test_admin_hash_password_with_stdin_prints_verifiable_hash(self) -> None:
+        from arky.panel.auth import verify_password
+
+        result = self._run_cli("admin", "hash-password", "--stdin", stdin_input="my-pass-123\n")
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertEqual(result.stderr, "")
+        hashed = result.stdout.strip()
+        self.assertTrue(hashed.startswith("scrypt$"))
+        self.assertTrue(verify_password("my-pass-123", hashed))
+        self.assertFalse(verify_password("wrong-pass", hashed))
+
+    def test_admin_hash_password_tty_uses_getpass(self) -> None:
+        from arky.panel.auth import verify_password
+
+        out = io.StringIO()
+        fake_stdin = mock.MagicMock()
+        fake_stdin.isatty.return_value = True
+        with (
+            mock.patch.object(sys, "stdin", fake_stdin),
+            mock.patch.object(sys, "stdout", out),
+            mock.patch.object(cli_mod.getpass, "getpass", return_value="tty-secret"),
+        ):
+            rc = cli_mod.main(["admin", "hash-password"])
+        self.assertEqual(rc, 0)
+        hashed = out.getvalue().strip()
+        self.assertTrue(verify_password("tty-secret", hashed))
 
     def test_run_bot_without_discord_token_exits_one_with_config_error(self) -> None:
         result = self._run_cli("run", "bot", env_overrides={"ARKY_GUILD_ID": "123456"})

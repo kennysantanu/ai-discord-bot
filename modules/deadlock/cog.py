@@ -759,7 +759,7 @@ class Deadlock(commands.Cog):
 
         if player is None or not player.strip():
             await interaction.followup.send(
-                "Usage: `/dl profile <player>` — pass a Steam name, 1-10 digit account ID, or 17-digit SteamID64.",
+                "Usage: `/dl profile <player>`. Pass a Steam name, 1-10 digit account ID, or 17-digit SteamID64.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
