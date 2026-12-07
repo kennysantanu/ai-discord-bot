@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}Characters | Bot Admin{% endblock %}
+{% block page_title %}Characters{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div class="page-header-text">
+    <h1>Characters</h1>
+    <p class="page-subtitle muted">Import and inspect character cards stored in the local catalog.</p>
+  </div>
+</div>
+
+{% if notice %}
+<div class="alert {{ notice_class or 'alert-success' }}" role="status" aria-live="polite">{{ notice }}</div>
+{% endif %}
+
+{% if error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+<section class="card character-import-card" aria-labelledby="character-import-heading">
+  <h2 id="character-import-heading" class="card-heading">Import character card</h2>
+  <form method="post" action="/characters/import" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="field">
+      <label for="card-file">Character card file (PNG or JSON)</label>
+      <input
+        id="card-file"
+        name="file"
+        type="file"
+        accept=".png,.json,image/png,application/json"
+        required
+        aria-describedby="card-file-help"
+      >
+      <p id="card-file-help" class="help">
+        Accepts V1, V2, or V3 character cards in PNG or JSON format up to 480 KiB. Unsupported features, placeholders, or lorebook entries are reported as compatibility warnings.
+      </p>
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary">Import card</button>
+    </div>
+  </form>
+</section>
+
+<h2>Imported cards ({{ cards | length }})</h2>
+{% if cards %}
+<div class="table-wrap" tabindex="0" role="region" aria-label="Imported character cards">
+  <table>
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Source Spec</th>
+        <th>Imported (UTC)</th>
+        <th>Assignments</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for card in cards %}
+      <tr>
+        <td data-label="Name">
+          <a href="/characters/{{ card.id }}">{{ card.name }}</a>
+        </td>
+        <td data-label="Source Spec">
+          <code>{{ card.source_spec }}</code>
+        </td>
+        <td data-label="Imported (UTC)">
+          <code>{{ card.created_at_display }}</code>
+        </td>
+        <td data-label="Assignments">{{ card.assignment_count }}</td>
+        <td data-label="Actions">
+          <a href="/characters/{{ card.id }}" class="btn btn-secondary">View</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty-state">
+  <p class="muted">No character cards imported yet.</p>
+</div>
+{% endif %}
+{% endblock %}

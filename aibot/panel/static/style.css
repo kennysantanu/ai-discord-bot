@@ -1173,6 +1173,123 @@ button[aria-disabled="true"],
   cursor: not-allowed;
 }
 
+/* Character cards pages */
+.character-import-card {
+  max-width: 760px;
+}
+
+.character-import-card input[type="file"] {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--text-meta);
+}
+
+.character-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-12) var(--space-24);
+  margin: 0;
+}
+
+.character-meta-item {
+  min-width: 0;
+}
+
+.character-meta-item dt {
+  font-size: var(--text-micro);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-bottom: var(--space-4);
+}
+
+.character-meta-item dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.character-warning-list {
+  margin: var(--space-8) 0 0;
+  padding-left: var(--space-24);
+}
+
+.character-warning-list li {
+  margin-bottom: var(--space-4);
+  overflow-wrap: anywhere;
+}
+
+.character-field-block {
+  margin-bottom: var(--space-16);
+}
+
+.character-field-block:last-child {
+  margin-bottom: 0;
+}
+
+.character-field-block h3 {
+  margin: 0 0 var(--space-8);
+  font-size: var(--text-meta);
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.character-pre {
+  padding: var(--space-12);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-control);
+  background: var(--bg-canvas);
+}
+
+.character-example-block,
+.character-lore-entry {
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-control);
+  padding: var(--space-12) var(--space-16);
+  margin-bottom: var(--space-12);
+  background: var(--bg-canvas);
+}
+
+.character-example-block:last-child,
+.character-lore-entry:last-child {
+  margin-bottom: 0;
+}
+
+.character-example-turn {
+  margin-bottom: var(--space-8);
+}
+
+.character-example-turn:last-child {
+  margin-bottom: 0;
+}
+
+.character-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  margin-bottom: var(--space-8);
+}
+
+.character-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.character-subsection {
+  margin-top: var(--space-16);
+}
+
 /* Chat settings page (scoped to .chat-settings) */
 .chat-settings {
   max-width: 760px;
