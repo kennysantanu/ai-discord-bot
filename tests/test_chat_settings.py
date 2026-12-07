@@ -120,8 +120,8 @@ class TestChatSettingsStorage(unittest.TestCase):
                 uconn.execute(
                     "INSERT INTO config (key, value_json) VALUES ('keep_me', '\"yes\"')"
                 )
-            self.assertEqual(migrate(uconn), [6, 7, 8])
-            self.assertEqual(current_version(uconn), 8)
+            self.assertEqual(migrate(uconn), [6, 7, 8, 9])
+            self.assertEqual(current_version(uconn), 9)
 
             kept = uconn.execute(
                 "SELECT value_json FROM config WHERE key = 'keep_me'"
@@ -135,6 +135,7 @@ class TestChatSettingsStorage(unittest.TestCase):
             self.assertIsNone(seeded.base_url)
             self.assertIsNone(seeded.model)
             self.assertIsNone(seeded.api_key_ciphertext)
+            self.assertEqual(seeded.context_messages, 0)
         finally:
             uconn.close()
 
@@ -654,6 +655,7 @@ class TestChatSettingsStorage(unittest.TestCase):
         row = load_chat_settings_row(self.conn)
         self.assertIsNone(row.default_character_id)
         self.assertEqual(row.context_tokens, DEFAULT_CONTEXT_TOKENS)
+        self.assertEqual(row.context_messages, 0)
 
         card_a = self._import_card("Archivist")
         card_b = self._import_card("Navigator")
@@ -709,6 +711,7 @@ class TestChatSettingsStorage(unittest.TestCase):
         self.assertEqual(
             change,
             {
+                "context_messages": 0,
                 "context_tokens": MIN_CONTEXT_TOKENS,
                 "default_character_id": card_a,
                 "override_count": 2,
@@ -795,6 +798,105 @@ class TestChatSettingsStorage(unittest.TestCase):
         self.assertEqual(thread_snap.override.character_id, card_b)
         assert thread_snap.card is not None
         self.assertEqual(thread_snap.card.id, card_b)
+
+    def test_context_messages_validation_cas_and_audit(self) -> None:
+        from aibot.core.chat_settings import (
+            DEFAULT_CONTEXT_MESSAGES,
+            MAX_CONTEXT_MESSAGES,
+            MIN_CONTEXT_MESSAGES,
+            load_chat_settings_view,
+            load_runtime_chat_settings,
+        )
+
+        initial = load_chat_settings_row(self.conn)
+        self.assertEqual(initial.context_messages, DEFAULT_CONTEXT_MESSAGES)
+        self.assertEqual(
+            load_chat_settings_view(self.conn, key_file=None).context_messages,
+            0,
+        )
+        self.assertEqual(
+            load_runtime_chat_settings(self.conn, key_file=None).context_messages,
+            0,
+        )
+
+        # Explicit opt-in to 10 bumps revision and writes audit.
+        opted_in = update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=0,
+                default_character_id=None,
+                context_tokens=DEFAULT_CONTEXT_TOKENS,
+                context_messages=10,
+            ),
+            actor="panel-admin",
+        )
+        self.assertEqual(opted_in.revision, 1)
+        self.assertEqual(opted_in.context_messages, 10)
+        self.assertEqual(
+            load_chat_settings_view(self.conn, key_file=None).context_messages,
+            10,
+        )
+
+        audit = self.conn.execute(
+            "SELECT change_json FROM audit_log WHERE action = 'chat.profiles.update' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert audit is not None
+        self.assertEqual(json.loads(audit["change_json"])["context_messages"], 10)
+
+        # Boundary 25 and 0 accepted.
+        at_max = update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=1,
+                default_character_id=None,
+                context_tokens=DEFAULT_CONTEXT_TOKENS,
+                context_messages=MAX_CONTEXT_MESSAGES,
+            ),
+            actor="panel-admin",
+        )
+        self.assertEqual(at_max.context_messages, 25)
+
+        at_min = update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=2,
+                default_character_id=None,
+                context_tokens=DEFAULT_CONTEXT_TOKENS,
+                context_messages=MIN_CONTEXT_MESSAGES,
+            ),
+            actor="panel-admin",
+        )
+        self.assertEqual(at_min.context_messages, 0)
+
+        # Out-of-range and non-int values rejected without changing revision.
+        for bad_val in (-1, 26, True, False, "10"):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(ChatSettingsValidationError) as cm:
+                    update_chat_profiles(
+                        self.conn,
+                        ChatProfilesUpdate(
+                            expected_revision=3,
+                            default_character_id=None,
+                            context_tokens=DEFAULT_CONTEXT_TOKENS,
+                            context_messages=bad_val,  # type: ignore[arg-type]
+                        ),
+                        actor="panel-admin",
+                    )
+                self.assertEqual(cm.exception.category, "invalid_context_messages")
+        self.assertEqual(load_chat_settings_row(self.conn).revision, 3)
+
+        # Stale revision rejected.
+        with self.assertRaises(ChatSettingsConflictError):
+            update_chat_profiles(
+                self.conn,
+                ChatProfilesUpdate(
+                    expected_revision=2,
+                    default_character_id=None,
+                    context_tokens=DEFAULT_CONTEXT_TOKENS,
+                    context_messages=5,
+                ),
+                actor="panel-admin",
+            )
 
 
 if __name__ == "__main__":

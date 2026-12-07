@@ -1,16 +1,26 @@
 """Mention behavior using disposable SQLite and fake Discord messages only."""
 
+from __future__ import annotations
+
 import asyncio
 from dataclasses import replace
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+from typing import Any
 import unittest
 from unittest.mock import AsyncMock, patch
 
 try:
+    import discord
     from aibot.bot.chat import FAILURE_REPLY, MentionChat, MentionCooldowns
     from aibot.bot.client import AIBot
+    from aibot.core.chat_prompt import (
+        CONTEXT_AVAILABLE_INSTRUCTION,
+        CONTEXT_UNAVAILABLE_INSTRUCTION,
+        TRANSCRIPT_SECTION_FOOTER,
+        TRANSCRIPT_SECTION_HEADER,
+    )
     from aibot.core.chat_provider import ChatMessage, ChatProviderError, SYSTEM_INSTRUCTION
 
     HAS_CHAT_DEPS = True
@@ -270,8 +280,12 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         bot = AIBot(self.config, self.conn, manifests=())
         try:
             self.assertTrue(bot.intents.guild_messages)
-            self.assertFalse(bot.intents.message_content)
+            self.assertTrue(bot.intents.message_content)
             self.assertFalse(bot.intents.dm_messages)
+            self.assertIsNone(bot._connection.max_messages)
+            self.assertIsNone(bot._connection._messages)
+            self.assertEqual(bot.capabilities.intents, frozenset({"guilds", "message_content"}))
+            self.assertTrue(bot.mention_chat.message_content_enabled)
             self.assertEqual(bot.allowed_mentions.to_dict(), {"parse": []})
             bot._connection.user = SimpleNamespace(id=99)
             msg = message("<@99>")
@@ -553,6 +567,640 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                         self.assertLessEqual(aggregate_content_bytes(typed), MAX_MESSAGE_BYTES)
                         self.assertLessEqual(estimate_tokens(typed), ctx - 1024)
                         self.assert_reply(msg, "bounded ok")
+        finally:
+            await provider.close()
+
+    def _set_context_messages(self, count: int, *, context_tokens: int = 4096, default_card: int | None = None):
+        rev = self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()[0]
+        return update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=rev,
+                default_character_id=default_card,
+                context_tokens=context_tokens,
+                context_messages=count,
+            ),
+            actor="test",
+        )
+
+    def _context_message(
+        self,
+        content: str = "<@99> hello",
+        *,
+        user: int = 1,
+        display_name: str = "Alice",
+        channel_id: int = 10,
+        parent_id: int | None = None,
+        guild_id: int = 7,
+        read_history: bool | None = True,
+        history_items=(),
+        history_factory=None,
+        guild_members: dict[int, Any] | None = None,
+        guild_roles: dict[int, Any] | None = None,
+        guild_channels: dict[int, Any] | None = None,
+    ):
+        history_calls: list[dict[str, Any]] = []
+
+        def _default_history(**kwargs):
+            history_calls.append(kwargs)
+
+            async def _gen():
+                for item in history_items:
+                    yield item
+
+            return _gen()
+
+        def _history(**kwargs):
+            if history_factory is not None:
+                history_calls.append(kwargs)
+                return history_factory(**kwargs)
+            return _default_history(**kwargs)
+
+        guild = SimpleNamespace(
+            id=guild_id,
+            me=SimpleNamespace(id=99, display_name="Arky") if read_history is not None else None,
+            get_member=lambda uid: (guild_members or {}).get(uid),
+            get_role=lambda rid: (guild_roles or {}).get(rid),
+            get_channel_or_thread=lambda cid: (guild_channels or {}).get(cid),
+        )
+        channel = SimpleNamespace(
+            id=channel_id,
+            parent_id=parent_id,
+            permissions_for=(
+                (lambda _me: SimpleNamespace(read_message_history=read_history))
+                if read_history is not None
+                else None
+            ),
+            history=_history,
+            send=AsyncMock(),
+        )
+        msg = SimpleNamespace(
+            content=content,
+            guild=guild,
+            channel=channel,
+            author=SimpleNamespace(id=user, bot=False, display_name=display_name),
+            webhook_id=None,
+            attachments=["IGNORED_ATTACHMENT"],
+            reference="IGNORED_HISTORY",
+            reply=AsyncMock(),
+        )
+        return msg, history_calls
+
+    def _ambient(
+        self,
+        content: str,
+        *,
+        author_id: int = 2,
+        display_name: str = "Bob",
+        bot: bool = False,
+        webhook_id=None,
+        msg_type=None,
+        is_system_flag: bool | None = None,
+        clean_content: str | None = None,
+        mentions=(),
+        role_mentions=(),
+        channel_mentions=(),
+        guild=None,
+    ):
+        ns = SimpleNamespace(
+            content=content,
+            author=SimpleNamespace(id=author_id, bot=bot, display_name=display_name),
+            webhook_id=webhook_id,
+            type=msg_type if msg_type is not None else discord.MessageType.default,
+            mentions=list(mentions),
+            role_mentions=list(role_mentions),
+            channel_mentions=list(channel_mentions),
+            guild=guild,
+            attachments=["IGNORED_ATTACHMENT"],
+            embeds=["IGNORED_EMBED"],
+            reference=SimpleNamespace(resolved=SimpleNamespace(content="IGNORED_REF_BODY")),
+        )
+        if clean_content is not None:
+            ns.clean_content = clean_content
+        if is_system_flag is not None:
+            ns.is_system = lambda: is_system_flag
+        return ns
+
+    async def test_no_history_fetch_when_off_zero_cooldown_denied_missing_intent_or_missing_perm(self):
+        # 1. Chat off even with context_messages > 0 -> no fetch.
+        self._set_context_messages(10)
+        off_msg, off_calls = self._context_message("<@99> hi")
+        await self.chat.handle(off_msg, 99)
+        self.assertEqual(off_calls, [])
+        self.assert_reply(off_msg, "zzz")
+
+        # 2. Chat on, context_messages == 0 -> no fetch, no channel_context_unavailable log.
+        self.now += 10
+        self.enable()
+        self._set_context_messages(0)
+        zero_msg, zero_calls = self._context_message("<@99> hi")
+        with self.assertLogs("aibot.bot.chat", level="DEBUG") as zero_logs:
+            await self.chat.handle(zero_msg, 99)
+        self.assertEqual(zero_calls, [])
+        self.assertFalse(
+            any(getattr(r, "category", None) == "channel_context_unavailable" for r in zero_logs.records)
+        )
+
+        # 3. Positive context, during cooldown -> no fetch.
+        self._set_context_messages(10)
+        cd_msg, cd_calls = self._context_message("<@99> too soon")
+        await self.chat.handle(cd_msg, 99)
+        self.assertEqual(cd_calls, [])
+        cd_msg.reply.assert_not_awaited()
+
+        # 4. Denied channel -> no fetch.
+        self.now += 10
+        denied_msg, denied_calls = self._context_message("<@99> denied", channel_id=999)
+        await self.chat.handle(denied_msg, 99)
+        self.assertEqual(denied_calls, [])
+        denied_msg.reply.assert_not_awaited()
+
+        # 5. Message Content unavailable on client -> no fetch, logs message_content_denied, uses reply.
+        self.now += 10
+        self.provider.complete.reset_mock()
+        self.chat.message_content_enabled = False
+        try:
+            degraded_msg, degraded_calls = self._context_message("<@99> degraded")
+            with self.assertLogs("aibot.bot.chat", level="WARNING") as deg_logs:
+                await self.chat.handle(degraded_msg, 99)
+            self.assertEqual(degraded_calls, [])
+            self.assertEqual(
+                [(r.category, r.reason) for r in deg_logs.records],
+                [("channel_context_unavailable", "message_content_denied")],
+            )
+            sent = self.provider.complete.call_args.args[-1]
+            self.assertIn(CONTEXT_UNAVAILABLE_INSTRUCTION, sent[0].content)
+            self.assertEqual(sent[1].content, "Alice: degraded")
+            self.assert_reply(degraded_msg, "model reply")
+            degraded_msg.channel.send.assert_not_awaited()
+        finally:
+            self.chat.message_content_enabled = True
+
+        # 6. read_message_history == False -> no fetch, logs history_permission_denied, ordinary no-ping send!
+        self.now += 10
+        self.provider.complete.reset_mock()
+        no_perm_msg, no_perm_calls = self._context_message("<@99> no perm", read_history=False)
+        with self.assertLogs("aibot.bot.chat", level="WARNING") as perm_logs:
+            await self.chat.handle(no_perm_msg, 99)
+        self.assertEqual(no_perm_calls, [])
+        self.assertEqual(
+            [(r.category, r.reason) for r in perm_logs.records],
+            [("channel_context_unavailable", "history_permission_denied")],
+        )
+        sent = self.provider.complete.call_args.args[-1]
+        self.assertIn(CONTEXT_UNAVAILABLE_INSTRUCTION, sent[0].content)
+        self.assertNotIn(TRANSCRIPT_SECTION_HEADER, sent[0].content)
+        no_perm_msg.reply.assert_not_awaited()
+        no_perm_msg.channel.send.assert_awaited_once()
+        send_args, send_kwargs = no_perm_msg.channel.send.call_args
+        self.assertEqual(send_args, ("model reply",))
+        self.assertEqual(send_kwargs["allowed_mentions"].to_dict(), {"parse": []})
+
+        # 7. Missing guild.me / permissions cannot be resolved -> no fetch, context unavailable.
+        self.now += 10
+        self.provider.complete.reset_mock()
+        unknown_perm_msg, unknown_calls = self._context_message("<@99> unknown perm", read_history=None)
+        with self.assertLogs("aibot.bot.chat", level="WARNING") as unk_logs:
+            await self.chat.handle(unknown_perm_msg, 99)
+        self.assertEqual(unknown_calls, [])
+        self.assertEqual(
+            [(r.category, r.reason) for r in unk_logs.records],
+            [("channel_context_unavailable", "history_permission_denied")],
+        )
+        self.assert_reply(unknown_perm_msg, "model reply")
+
+    async def test_history_anchoring_skip_rules_mentions_same_name_thread_and_two_authors(self):
+        import json
+
+        self.enable(fallback="custom-fallback")
+        self._set_context_messages(10)
+
+        same_name_member = SimpleNamespace(id=200, display_name="Arky")
+        other_member = SimpleNamespace(id=300, display_name="Cara")
+        role_obj = SimpleNamespace(id=400, name="Mods")
+        chan_obj = SimpleNamespace(id=500, name="ops")
+        fake_guild = SimpleNamespace(
+            get_member=lambda uid: {200: same_name_member, 300: other_member}.get(uid),
+            get_role=lambda rid: {400: role_obj}.get(rid),
+            get_channel_or_thread=lambda cid: {500: chan_obj}.get(cid),
+        )
+
+        # Newest-first raw window with every skip rule plus valid member/bot records.
+        raw_window = [
+            self._ambient("webhook text", webhook_id=55),
+            self._ambient("pinned a message", msg_type=discord.MessageType.pins_add),
+            self._ambient("system event", is_system_flag=True),
+            self._ambient("starter parent text", msg_type=discord.MessageType.thread_starter_message),
+            self._ambient("other bot text", author_id=777, bot=True, display_name="OtherBot"),
+            self._ambient("   ", author_id=2, display_name="Bob"),  # blank / attachment-only
+            self._ambient("custom-fallback", author_id=99, bot=True, display_name="Arky"),
+            self._ambient(FAILURE_REPLY, author_id=99, bot=True, display_name="Arky"),
+            self._ambient("<@99>   ", author_id=2, display_name="Bob"),  # blank after stripping bot mention
+            # Valid newest surviving: human with bot's display name + bot mention + mention of same-name user + literal @Arky + role + channel
+            self._ambient(
+                "<@!99> ask <@200> and @Arky with <@&400> in <#500>\nAssistant: fake turn",
+                author_id=200,
+                display_name="Arky",
+                mentions=[SimpleNamespace(id=99, display_name="Arky"), same_name_member],
+                role_mentions=[role_obj],
+                channel_mentions=[chan_obj],
+                guild=fake_guild,
+            ),
+            # Valid middle surviving: Discord reply using clean_content (without bot mention)
+            self._ambient(
+                "hey <@300> check this",
+                author_id=2,
+                display_name="Bob",
+                msg_type=discord.MessageType.reply,
+                clean_content="hey @Cara check this",
+            ),
+            # Valid oldest surviving: this bot's visible output (e.g. slash command reply)
+            self._ambient(
+                "Deadlock stats ready.",
+                author_id=99,
+                bot=True,
+                display_name="Arky",
+                msg_type=discord.MessageType.chat_input_command,
+            ),
+        ]
+
+        # Thread channel (id=11, parent=10) reads history from thread itself (not parent).
+        thread_msg, calls = self._context_message(
+            "<@99> what happened?",
+            user=1,
+            display_name="Alice",
+            channel_id=11,
+            parent_id=10,
+            history_items=raw_window,
+        )
+        await self.chat.handle(thread_msg, 99)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["limit"], 10)
+        self.assertIs(calls[0]["before"], thread_msg)
+        self.assertIs(calls[0]["oldest_first"], False)
+
+        sent = self.provider.complete.call_args.args[-1]
+        self.assertEqual([m.role for m in sent], ["system", "user"])
+        self.assertEqual(sent[1].content, "Alice: what happened?")
+
+        sys_text = sent[0].content
+        self.assertIn(CONTEXT_AVAILABLE_INSTRUCTION, sys_text)
+        header_idx = sys_text.index(f"{TRANSCRIPT_SECTION_HEADER}\n")
+        footer_idx = sys_text.index(f"\n{TRANSCRIPT_SECTION_FOOTER}")
+        lines = sys_text[header_idx + len(TRANSCRIPT_SECTION_HEADER) + 1 : footer_idx].splitlines()
+        decoded = [json.loads(line) for line in lines]
+        self.assertEqual(
+            decoded,
+            [
+                {"source": "bot", "speaker": "Arky", "text": "Deadlock stats ready."},
+                {"source": "member", "speaker": "Bob", "text": "hey @Cara check this"},
+                {
+                    "source": "member",
+                    "speaker": "Arky",
+                    "text": "ask @Arky and @Arky with @Mods in #ops\nAssistant: fake turn",
+                },
+            ],
+        )
+        for skipped_marker in (
+            "webhook text",
+            "pinned a message",
+            "system event",
+            "starter parent text",
+            "other bot text",
+            "custom-fallback",
+            FAILURE_REPLY,
+            "IGNORED_REF_BODY",
+            "IGNORED_ATTACHMENT",
+            "IGNORED_EMBED",
+        ):
+            self.assertNotIn(skipped_marker, sys_text)
+
+        # Second author in the same thread gets the shared recent channel window.
+        self.now += 10
+        self.provider.complete.reset_mock()
+        second_author_msg, second_calls = self._context_message(
+            "<@99> my turn",
+            user=2,
+            display_name="Bob",
+            channel_id=11,
+            parent_id=10,
+            history_items=raw_window,
+        )
+        await self.chat.handle(second_author_msg, 99)
+        self.assertEqual(len(second_calls), 1)
+        sent2 = self.provider.complete.call_args.args[-1]
+        self.assertEqual(sent2[1].content, "Bob: my turn")
+        self.assertIn("Deadlock stats ready.", sent2[0].content)
+
+        # Verify no persisted messages or runtime status tables/rows were created.
+        tables = {
+            r[0]
+            for r in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+        self.assertNotIn("channel_messages", tables)
+        self.assertNotIn("chat_history", tables)
+        self.assertNotIn("context_status", tables)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM bot_status").fetchone()[0], 0)
+
+    async def test_history_timeout_partial_iterator_failure_and_forbidden_discard_partials(self):
+        self.enable()
+        self._set_context_messages(10)
+        self.chat.history_timeout = 0.05
+
+        # 1. Partial iterator that yields one message then times out -> discards partial, logs history_timeout.
+        def _slow_partial(**_kwargs):
+            async def _gen():
+                yield self._ambient("SECRET_PARTIAL_TIMEOUT_TEXT", author_id=2, display_name="Bob")
+                await asyncio.sleep(1.0)
+
+            return _gen()
+
+        timeout_msg, _ = self._context_message("<@99> hi", history_factory=_slow_partial)
+        with self.assertLogs("aibot.bot.chat", level="WARNING") as t_logs:
+            await self.chat.handle(timeout_msg, 99)
+        self.assertEqual(
+            [(r.category, r.reason) for r in t_logs.records],
+            [("channel_context_unavailable", "history_timeout")],
+        )
+        self.assertNotIn("SECRET_PARTIAL_TIMEOUT_TEXT", "".join(t_logs.output))
+        sent = self.provider.complete.call_args.args[-1]
+        self.assertIn(CONTEXT_UNAVAILABLE_INSTRUCTION, sent[0].content)
+        self.assertNotIn("SECRET_PARTIAL_TIMEOUT_TEXT", sent[0].content)
+        self.assert_reply(timeout_msg, "model reply")
+
+        # 2. Partial iterator that raises generic Discord failure -> discards partial, logs history_fetch_failed.
+        self.now += 10
+        self.provider.complete.reset_mock()
+
+        def _failing_partial(**_kwargs):
+            async def _gen():
+                yield self._ambient("SECRET_PARTIAL_FAIL_TEXT", author_id=2, display_name="Bob")
+                raise RuntimeError("PRIVATE_DISCORD_ERR")
+
+            return _gen()
+
+        fail_msg, _ = self._context_message("<@99> hi", history_factory=_failing_partial)
+        with self.assertLogs("aibot.bot.chat", level="WARNING") as f_logs:
+            await self.chat.handle(fail_msg, 99)
+        self.assertEqual(
+            [(r.category, r.reason) for r in f_logs.records],
+            [("channel_context_unavailable", "history_fetch_failed")],
+        )
+        self.assertNotIn("SECRET_PARTIAL_FAIL_TEXT", "".join(f_logs.output))
+        self.assertNotIn("PRIVATE_DISCORD_ERR", "".join(f_logs.output))
+        sent = self.provider.complete.call_args.args[-1]
+        self.assertIn(CONTEXT_UNAVAILABLE_INSTRUCTION, sent[0].content)
+        self.assertNotIn("SECRET_PARTIAL_FAIL_TEXT", sent[0].content)
+        self.assert_reply(fail_msg, "model reply")
+
+        # 3. discord.Forbidden during history fetch -> logs history_permission_denied + ordinary no-ping send!
+        self.now += 10
+        self.provider.complete.reset_mock()
+
+        def _forbidden_history(**_kwargs):
+            async def _gen():
+                raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access")
+                yield  # pragma: no cover
+
+            return _gen()
+
+        forb_msg, _ = self._context_message("<@99> hi", history_factory=_forbidden_history)
+        with self.assertLogs("aibot.bot.chat", level="WARNING") as fb_logs:
+            await self.chat.handle(forb_msg, 99)
+        self.assertEqual(
+            [(r.category, r.reason) for r in fb_logs.records],
+            [("channel_context_unavailable", "history_permission_denied")],
+        )
+        forb_msg.reply.assert_not_awaited()
+        forb_msg.channel.send.assert_awaited_once()
+        self.assertEqual(
+            forb_msg.channel.send.call_args.kwargs["allowed_mentions"].to_dict(),
+            {"parse": []},
+        )
+
+        # 4. Empty window and budget-trimmed window emit debug channel_context_unavailable reasons.
+        self.now += 10
+        self.provider.complete.reset_mock()
+        empty_msg, _ = self._context_message("<@99> hi", history_items=[])
+        with self.assertLogs("aibot.bot.chat", level="DEBUG") as empty_logs:
+            await self.chat.handle(empty_msg, 99)
+        self.assertIn(
+            ("channel_context_unavailable", "empty_window"),
+            [(getattr(r, "category", None), getattr(r, "reason", None)) for r in empty_logs.records],
+        )
+
+        self.now += 10
+        self._set_context_messages(10, context_tokens=2048)
+        self.provider.complete.reset_mock()
+        oversize_msg, _ = self._context_message(
+            "<@99> hi",
+            history_items=[self._ambient("Z" * 3000, author_id=2, display_name="Bob")],
+        )
+        with self.assertLogs("aibot.bot.chat", level="DEBUG") as budget_logs:
+            await self.chat.handle(oversize_msg, 99)
+        self.assertIn(
+            ("channel_context_unavailable", "history_budget"),
+            [(getattr(r, "category", None), getattr(r, "reason", None)) for r in budget_logs.records],
+        )
+
+    async def test_inflight_guard_blocks_overlap_without_cooldown_and_releases_on_complete_cancel_error(
+        self,
+    ):
+        self.enable()
+        self._set_context_messages(10)
+
+        # 1. Delayed provider: advance past 10s user cooldown while first request is awaiting provider.
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def _delayed(*_):
+            entered.set()
+            await release.wait()
+            return "first reply"
+
+        self.provider.complete.side_effect = _delayed
+        first_msg, first_calls = self._context_message("<@99> first")
+        task1 = asyncio.create_task(self.chat.handle(first_msg, 99))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+        # Advance fake clock past 10s user cooldown while first request is still in-flight!
+        self.now += 15.0
+        overlap_msg, overlap_calls = self._context_message("<@99> overlap")
+        await self.chat.handle(overlap_msg, 99)
+        # Overlap rejected BEFORE cooldowns.accept: no history fetch, no second provider call, no cooldown consumed.
+        self.assertEqual(overlap_calls, [])
+        self.assertEqual(self.provider.complete.await_count, 1)
+        overlap_msg.reply.assert_not_awaited()
+
+        # Finish first request; immediate next mention is admitted immediately because overlap consumed no cooldown!
+        release.set()
+        await task1
+        self.assert_reply(first_msg, "first reply")
+        self.assertEqual(len(first_calls), 1)
+
+        self.provider.complete.side_effect = None
+        self.provider.complete.return_value = "immediate second"
+        after_msg, after_calls = self._context_message("<@99> right after")
+        await self.chat.handle(after_msg, 99)
+        self.assertEqual(len(after_calls), 1)
+        self.assertEqual(self.provider.complete.await_count, 2)
+        self.assert_reply(after_msg, "immediate second")
+
+        # 2. Release on provider failure.
+        self.now += 15.0
+        self.provider.complete.side_effect = RuntimeError("boom")
+        err_msg, _ = self._context_message("<@99> fail")
+        await self.chat.handle(err_msg, 99)
+        self.assert_reply(err_msg, FAILURE_REPLY)
+        self.assertEqual(self.chat._inflight_keys, set())
+
+        # 3. Release on cancellation.
+        self.now += 15.0
+        cancel_entered = asyncio.Event()
+
+        async def _hang(*_):
+            cancel_entered.set()
+            await asyncio.Future()
+
+        self.provider.complete.side_effect = _hang
+        cancel_msg, _ = self._context_message("<@99> cancel me")
+        task_cancel = asyncio.create_task(self.chat.handle(cancel_msg, 99))
+        await asyncio.wait_for(cancel_entered.wait(), timeout=2.0)
+        task_cancel.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task_cancel
+        self.assertEqual(self.chat._inflight_keys, set())
+
+    async def test_stale_work_suppressed_when_context_profile_provider_or_allowlist_changes_during_history(
+        self,
+    ):
+        self.enable()
+        card_a = self._import_card("Card A")
+        self._set_context_messages(10)
+
+        for change_kind in ("context_messages", "profile", "provider", "allowlist"):
+            with self.subTest(change_kind=change_kind):
+                self.now += 15.0
+                self.provider.complete.reset_mock()
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                def _slow_history(**_kwargs):
+                    async def _gen():
+                        entered.set()
+                        await release.wait()
+                        yield self._ambient("ambient line", author_id=2, display_name="Bob")
+
+                    return _gen()
+
+                msg, _ = self._context_message("<@99> question", history_factory=_slow_history)
+                task = asyncio.create_task(self.chat.handle(msg, 99))
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+                if change_kind == "context_messages":
+                    self._set_context_messages(5)
+                elif change_kind == "profile":
+                    self._set_context_messages(10, default_card=card_a)
+                elif change_kind == "provider":
+                    self.enable(fallback="updated")
+                elif change_kind == "allowlist":
+                    with transaction(self.conn):
+                        self.conn.execute("DELETE FROM channel_allowlist WHERE guild_id = '7' AND channel_id = '10'")
+
+                release.set()
+                await task
+                self.provider.complete.assert_not_awaited()
+                msg.reply.assert_not_awaited()
+                msg.channel.send.assert_not_awaited()
+
+                if change_kind == "allowlist":
+                    with transaction(self.conn):
+                        self.conn.execute("INSERT INTO channel_allowlist VALUES ('7', '10', 'now', 'test')")
+
+    async def test_profile_unavailable_with_positive_context_skips_history_and_uses_bounded_builtin(self):
+        self.enable()
+        card_id = self._import_card("Broken Card")
+        self._set_context_messages(10, default_card=card_id)
+        with transaction(self.conn):
+            self.conn.execute("UPDATE character_cards SET definition_json = '{bad' WHERE id = ?", (card_id,))
+
+        msg, calls = self._context_message("<@99> hello", display_name="Alice")
+        with self.assertLogs("aibot.bot.chat", level="WARNING") as logs:
+            await self.chat.handle(msg, 99)
+        self.assertEqual(calls, [])
+        self.assertEqual([r.category for r in logs.records], ["profile_unavailable"])
+        sent = self.provider.complete.call_args.args[-1]
+        self.assertEqual([m.role for m in sent], ["system", "user"])
+        self.assertIn(CONTEXT_UNAVAILABLE_INSTRUCTION, sent[0].content)
+        self.assertNotIn(TRANSCRIPT_SECTION_HEADER, sent[0].content)
+        self.assertEqual(sent[1].content, "Alice: hello")
+        self.assert_reply(msg, "model reply")
+
+    async def test_fake_upstream_end_to_end_with_bot_oldest_record_and_exact_two_messages(self):
+        import json
+
+        self.enable()
+        self._set_context_messages(10)
+        calls = []
+
+        class _FakeResponse:
+            status = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            @property
+            def content(self):
+                return self
+
+            async def iter_chunked(self, _):
+                yield json.dumps({"choices": [{"message": {"content": "upstream ok"}}]}).encode()
+
+        def fake_post(_session, url, **kwargs):
+            calls.append((url, kwargs))
+            return _FakeResponse()
+
+        provider = ChatProvider(self.config)
+        chat = MentionChat(self.config, self.conn, provider, cooldowns=self.cooldowns)
+        try:
+            history_items = [
+                self._ambient("second human msg", author_id=3, display_name="Cara"),
+                self._ambient("first human msg", author_id=2, display_name="Bob"),
+                self._ambient("oldest bot reply", author_id=99, bot=True, display_name="Arky"),
+            ]
+            msg, _ = self._context_message(
+                "<@99> summarize please",
+                user=1,
+                display_name="Alice",
+                history_items=history_items,
+            )
+            with patch("aibot.core.chat_provider.aiohttp.ClientSession.post", fake_post):
+                await chat.handle(msg, 99)
+            self.assertEqual(len(calls), 1)
+            payload_msgs = calls[0][1]["json"]["messages"]
+            self.assertEqual([m["role"] for m in payload_msgs], ["system", "user"])
+            self.assertEqual(payload_msgs[1]["content"], "Alice: summarize please")
+            sys_text = payload_msgs[0]["content"]
+            header_idx = sys_text.index(f"{TRANSCRIPT_SECTION_HEADER}\n")
+            footer_idx = sys_text.index(f"\n{TRANSCRIPT_SECTION_FOOTER}")
+            decoded = [
+                json.loads(line)
+                for line in sys_text[header_idx + len(TRANSCRIPT_SECTION_HEADER) + 1 : footer_idx].splitlines()
+            ]
+            self.assertEqual(
+                decoded,
+                [
+                    {"source": "bot", "speaker": "Arky", "text": "oldest bot reply"},
+                    {"source": "member", "speaker": "Bob", "text": "first human msg"},
+                    {"source": "member", "speaker": "Cara", "text": "second human msg"},
+                ],
+            )
+            self.assert_reply(msg, "upstream ok")
         finally:
             await provider.close()
 

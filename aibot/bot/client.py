@@ -211,20 +211,29 @@ class AIBot(_BotBase):
         config: Config,
         conn: sqlite3.Connection,
         manifests: Iterable[FeatureManifest] = MANIFESTS,
+        *,
+        enable_message_content: bool = True,
     ) -> None:
         if discord is None or commands is None or _AIBotCommandTree is None:
             raise RuntimeError("discord.py is required to instantiate AIBot")
         if config.guild_id is None:
             raise ConfigError("AIBOT_GUILD_ID is required to instantiate AIBot")
 
+        active_intents = (
+            REQUIRED_INTENTS
+            if enable_message_content
+            else REQUIRED_INTENTS - {"message_content"}
+        )
         intents = discord.Intents.none()
-        for intent_name in REQUIRED_INTENTS:
+        for intent_name in active_intents:
             setattr(intents, intent_name, True)
         intents.guild_messages = True
+        intents.dm_messages = False
 
         super().__init__(
             command_prefix=_never_prefix,
             intents=intents,
+            max_messages=None,
             allowed_mentions=discord.AllowedMentions.none(),
             tree_cls=_AIBotCommandTree,
             help_command=None,
@@ -239,16 +248,26 @@ class AIBot(_BotBase):
         self.loaded_extensions: set[str] = set()
         self.started_at: str = datetime.now(timezone.utc).isoformat()
         self.setup_complete: asyncio.Event = asyncio.Event()
+        self.message_content_enabled: bool = bool(intents.message_content)
 
         from aibot.bot.chat import MentionChat
         from aibot.core.chat_provider import ChatProvider
 
         self.chat_provider = ChatProvider(config)
-        self.mention_chat = MentionChat(config, conn, self.chat_provider)
+        self.mention_chat = MentionChat(
+            config,
+            conn,
+            self.chat_provider,
+            message_content_enabled=self.message_content_enabled,
+        )
 
         from aibot.bot.reconcile import default_capabilities
 
-        self.capabilities: Capabilities = default_capabilities(self.config, self.manifests)
+        self.capabilities: Capabilities = default_capabilities(
+            self.config,
+            self.manifests,
+            intents=active_intents,
+        )
 
     async def load_extension(self, name: str, *, package: str | None = None) -> None:
         await super().load_extension(name, package=package)

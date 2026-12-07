@@ -9,9 +9,8 @@ guild, data volume, or provider key for automated tests.
 Install `requirements.txt` in an isolated environment. Run these checks:
 
 ```sh
-python -m unittest tests.test_chat_provider tests.test_chat_panel tests.test_chat_listener -v
-python -m unittest tests.test_chat_settings tests.test_config -v
-python -m unittest discover -v
+python -m unittest tests.test_chat_prompt tests.test_chat_provider tests.test_chat_listener tests.test_chat_panel tests.test_chat_settings tests.test_client_startup tests.test_runner tests.test_reconcile tests.test_migrate tests.test_cli -v
+python -m unittest discover -s tests -v
 ```
 
 The settings tests cover migration 005 to 006, singleton constraints, encrypted
@@ -42,25 +41,50 @@ and SNI without connecting to real hosts. They do not prove a real TLS handshake
 ## Separate Discord application and provider checks
 
 Use a separate Discord test application, test guild, and temporary database.
-Leave privileged Message Content disabled. Enable guild message events and allow
-one test channel. Run an isolated panel and bot with a fake upstream whose request
-counter and payloads you can inspect.
+Enable the **Message Content** privileged intent in the test app's Developer
+Portal, enable guild message events, allow one test channel, and grant **Read
+Message History** in that channel. Run an isolated panel and bot with a fake
+upstream whose request counter and payloads you can inspect. Use synthetic text
+and allow cooldowns to expire between steps.
 
 Check these behaviors in the test guild:
 
 1. With chat off, send a bare direct mention. Expect `zzz` and zero upstream calls.
 2. Send a reply ping, role mention, bot-authored message, or message in a denied
    channel. Expect no chat reply and no upstream calls.
-3. Enable chat through the panel. Expect one fixed verification request.
-4. Send a direct mention with text in an allowed thread. Expect one inference
-   request with only the current text and static instruction, then one bounded
-   Discord reply. Check that nobody is pinged, including the reply author.
-5. Repeat within each cooldown and fill the configured test capacity. Expect
-   silent drops and no additional inference requests.
-6. Delay a fake response and change settings or remove channel eligibility.
-   Release the response. Expect no Discord reply from that turn.
-7. Remove the encryption file while off and mention the bot. Expect the local
-   fallback. Verify key replacement and clearing in the panel with fixture keys.
+3. Enable chat through the panel with **Recent channel context** at `0`. Expect
+   one fixed verification request. Send a direct mention with text in an allowed
+   channel or thread and verify the legacy two-message request with no ambient
+   text, one bounded reply, and zero pings.
+4. Explicitly save **Recent channel context** as `10` (expect zero provider
+   probes). Have a second account post a unique plain-text line without
+   mentioning the bot. Mention the bot from the first account and inspect the
+   upstream request: verify the line appears as a quoted JSON record in the
+   system message (`source: "member"`) and that the current user message carries
+   the first account's prefix. Mention from the second account and verify the
+   same recent channel history is available.
+5. Deny **Read Message History** for the bot while keeping view and send
+   permissions. Repeat the mention. Verify the unavailable context instruction,
+   no transcript section, the fixed `history_permission_denied` diagnostic, and
+   one ordinary no-ping channel message instead of a referenced reply. Restore
+   the permission and verify history resumes.
+6. Put distinct lines in the parent channel, an allowed thread, and a sibling
+   thread. Mention in the allowed thread and verify only the thread's line is
+   present (parent and sibling lines absent). Mention in the sibling thread and
+   verify matching isolation.
+7. Disable **Message Content** in the isolated test app's Developer Portal and
+   restart the bot. Verify the `channel_context_unavailable` diagnostic with
+   reason `message_content_denied`, a direct-mention response with context
+   unavailable, and absence of ambient text. Restore **Message Content** and
+   restart the test app to confirm history resumes.
+8. Repeat within each cooldown, overlap a mention from the same user in the same
+   channel while a delayed request is in flight, and fill the configured test
+   capacity. Expect silent drops and no additional history fetches or inference
+   requests.
+9. Delay a fake response and change settings, context count, or channel
+   eligibility. Release the response. Expect no Discord reply from that turn.
+10. Remove the encryption file while off and mention the bot. Expect the local
+    fallback. Verify key replacement and clearing in the panel with fixture keys.
 
 Use ordinary short prompts to smoke-test keyless LM Studio, OpenAI, and a Chat
 Completions-capable OpenCode Go model only when dedicated test endpoints and

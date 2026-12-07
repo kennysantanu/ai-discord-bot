@@ -47,8 +47,11 @@ from aibot.core.config import Config
 from aibot.core.chat_prompt import estimate_usable_content_bytes
 from aibot.core.chat_provider import ChatProvider, ChatProviderError
 from aibot.core.chat_settings import (
+    DEFAULT_CONTEXT_MESSAGES,
     DEFAULT_CONTEXT_TOKENS,
+    MAX_CONTEXT_MESSAGES,
     MAX_CONTEXT_TOKENS,
+    MIN_CONTEXT_MESSAGES,
     MIN_CONTEXT_TOKENS,
     ChannelOverrideChange,
     ChatProfilesUpdate,
@@ -870,6 +873,7 @@ def _load_chat_profiles_view(
     usable_bytes = estimate_usable_content_bytes(
         settings.context_tokens,
         char_name=selected_default_name,
+        context_messages=settings.context_messages,
     )
     return {
         "cards": card_options,
@@ -879,6 +883,9 @@ def _load_chat_profiles_view(
         "min_context_tokens": MIN_CONTEXT_TOKENS,
         "max_context_tokens": MAX_CONTEXT_TOKENS,
         "default_context_tokens": DEFAULT_CONTEXT_TOKENS,
+        "min_context_messages": MIN_CONTEXT_MESSAGES,
+        "max_context_messages": MAX_CONTEXT_MESSAGES,
+        "default_context_messages": DEFAULT_CONTEXT_MESSAGES,
         "guild_id": guild_id,
         "channel_assignments": channel_assignments,
     }
@@ -2597,6 +2604,7 @@ def create_app(
         revision: int,
         default_character_id: int | None,
         context_tokens: int,
+        context_messages: int,
         submitted_guild_id: str,
         raw_overrides: list[tuple[str, str]],
     ) -> None:
@@ -2651,6 +2659,7 @@ def create_app(
                     expected_revision=revision,
                     default_character_id=default_character_id,
                     context_tokens=context_tokens,
+                    context_messages=context_messages,
                     channel_overrides=tuple(changes),
                 ),
                 actor=PANEL_ACTOR,
@@ -2676,6 +2685,7 @@ def create_app(
                 else _parse_strict_int(cleaned_default)
             )
             context_tokens = _parse_strict_int(form.get("context_tokens"))
+            context_messages = _parse_strict_int(form.get("context_messages"))
             raw_guild = form.get("guild_id", "")
             if not isinstance(raw_guild, str):
                 raise ValueError()
@@ -2697,6 +2707,7 @@ def create_app(
                 revision=revision,
                 default_character_id=default_character_id,
                 context_tokens=context_tokens,
+                context_messages=context_messages,
                 submitted_guild_id=submitted_guild_id,
                 raw_overrides=raw_overrides,
             )

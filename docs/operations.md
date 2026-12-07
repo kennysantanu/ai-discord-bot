@@ -54,7 +54,7 @@ commands reply ephemerally to the invoker with no channel-visible output.
 The bot publishes visible channels from its gateway cache on ready and on each
 heartbeat tick so the panel stays token-free. During an upgrade, the panel
 returns `503` on `/healthz` until the bot has started and applied pending
-migrations, including `005_channels.sql` and `006_chat_settings.sql`.
+migrations, including `005_channels.sql` through `009_chat_context.sql`.
 
 ## Chat
 
@@ -74,8 +74,28 @@ invalid Fernet file does not block application startup. File-backed Compose
 secret sources must still exist for Docker to mount them.
 
 Enabled mentions send the current text to the provider. Other users' mention
-tokens and channel IDs remain in that text. Review the
-[outbound text behavior](chat.md#reply-behavior) before enabling chat for a guild.
+tokens and channel IDs remain in that text. **Recent channel context** starts
+at `0` on fresh installs and upgrades. Setting a positive value (`1–25`) sends
+recent messages from the same allowed channel or thread to the configured
+provider on accepted mentions, which can include people who never mentioned the
+bot. The bot stores no transcript; the configured provider's retention policy
+applies. Review the [outbound text and context behavior](chat.md#reply-behavior)
+before enabling chat or recent channel context for a guild.
+
+For recent channel context, enable the **Message Content** privileged intent in
+the Discord Developer Portal and grant the bot **Read Message History** in each
+allowed channel (threads inherit channel access). The bot sets
+`max_messages=None` so enabling Message Content does not keep a rolling gateway
+message cache. If Discord rejects Message Content at Gateway Identify (`4014`),
+the bot logs `channel_context_unavailable` with reason `message_content_denied`,
+cleans up the failed attempt, and makes one fresh connection attempt without
+Message Content and with channel context disabled. Direct mentions continue to
+work through Discord's mention content exception; restart the bot after
+restoring Message Content access in the Developer Portal to resume channel
+context. If **Read Message History** is denied in a channel while context is
+positive, the bot logs `history_permission_denied`, answers from the current
+message with context unavailable, and posts one ordinary no-ping channel message
+instead of a referenced reply.
 
 ## Panel password
 

@@ -389,8 +389,16 @@ class TestReconcile(unittest.IsolatedAsyncioTestCase):
     def test_default_capabilities_detects_deadlock_extension(self) -> None:
         caps = default_capabilities(self.bot.config, MANIFESTS)
         self.assertFalse(caps.has_llm)
-        self.assertEqual(caps.intents, frozenset({"guilds"}))
+        self.assertEqual(caps.intents, frozenset({"guilds", "message_content"}))
         self.assertIn("modules.deadlock.cog", caps.available_extensions)
+
+        degraded = default_capabilities(
+            self.bot.config,
+            MANIFESTS,
+            intents=frozenset({"guilds"}),
+        )
+        self.assertEqual(degraded.intents, frozenset({"guilds"}))
+        self.assertNotIn("message_content", degraded.intents)
 
     async def test_restart_loads_applied_extension_and_syncs_once(self) -> None:
         # First process reconciles alpha so DB holds status='applied' and applied_revision == revision.

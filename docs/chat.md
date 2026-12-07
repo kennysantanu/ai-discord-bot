@@ -159,8 +159,8 @@ migration records or edit the schema to bypass the version check.
 
 ## Assistant profiles and context
 
-After migrations 007 and 008, **Chat settings** includes an **Assistant profiles
-and context** form (`POST /chat/profiles`) with three controls:
+After migrations 007 through 009, **Chat settings** includes an **Assistant profiles
+and context** form (`POST /chat/profiles`) with four controls:
 
 - **Default assistant**: choose **Built-in assistant** (initial default) or an
   imported character card from the **Characters** page. Cards assigned as the
@@ -169,6 +169,15 @@ and context** form (`POST /chat/profiles`) with three controls:
   to `4096`. The help text shows an approximate usable request size estimate
   after subtracting the mandatory fixed system text. Actual capacity varies with
   non-ASCII text, emoji, and active card fields.
+- **Recent channel context**: an integer from `0` to `25`, defaulting to `0` on
+  both fresh installs and upgrades (`10` is a typical value). Setting `0` turns
+  off recent channel context completely and skips history fetches. With a count
+  above `0`, accepted mentions can send up to that many recent messages from the
+  same allowed channel or thread to the configured provider. This can include
+  people who have never mentioned the bot. The bot keeps no transcript, and the
+  configured provider's retention policy applies. The Discord app needs **Message
+  Content** access in the Developer Portal and the bot needs **Read Message
+  History** in that channel.
 - **Allowed channel assignments**: set each catalogued allowed channel to
   **Inherit** (uses **Default assistant**), **Built-in assistant** (explicitly
   overrides a card default), or a specific character card. Threads inherit their
@@ -177,18 +186,21 @@ and context** form (`POST /chat/profiles`) with three controls:
   bumps the settings revision; re-adding the channel starts on **Inherit**.
 
 Select **Save assistant settings** to store these controls. Saving assistant
-profiles, model context size, or per-channel overrides never probes or contacts
-the provider and never reads the encryption file, even when model replies are on
-or provider settings are blank. Saves use the same revision compare-and-swap
-check as other chat settings, bump `chat_settings.revision`, and record a
-`chat.profiles.update` audit entry containing IDs and counts only.
+profiles, model context size, recent channel context, or per-channel overrides
+never probes or contacts the provider and never reads the encryption file, even
+when model replies are on or provider settings are blank. Saves use the same
+revision compare-and-swap check as other chat settings, bump
+`chat_settings.revision`, and record a `chat.profiles.update` audit entry
+containing IDs and counts only.
 
-When **Built-in assistant** is active, the bot sends the unchanged two-message
-legacy payload (the static instruction plus up to 4,000 characters of current
-user text) at every context setting. If a selected character card is missing,
-corrupt, or invalid when a mention is handled, the bot falls back to **Built-in
-assistant** for that mention and logs `profile_unavailable` without card or
-prompt content.
+When **Built-in assistant** is active and **Recent channel context** is `0`, the
+bot sends the unchanged two-message legacy payload (the static instruction plus
+up to 4,000 characters of current user text) at every context setting. If a
+selected character card is missing, corrupt, or invalid when a mention is
+handled, the bot falls back to **Built-in assistant** for that mention, skips
+history reads, and logs `profile_unavailable` without card or prompt content
+(using the legacy path at `0`, or the bounded built-in path with context
+unavailable when positive).
 
 Every mention request sends exactly two messages (`system` and `user`) bounded
 by both a `24,576`-byte (`24 KiB`) aggregate UTF-8 content cap and an estimated
@@ -196,14 +208,23 @@ input-token limit of `context_tokens - 1024` (reserving `512` output tokens and
 `512` variance tokens). Input tokens are estimated as
 `8 + sum(8 + ceil(utf8_bytes / 2))` per message (`24` framing tokens across two
 messages, leaving `context_tokens - 1048` estimated content tokens across both
-messages). For a character card, the bot reserves the mandatory fixed system
-text (application instruction and sanitized assistant name, up to `512` UTF-8
-bytes) and the current user text (first capped at 4,000 Unicode code points,
-then trimmed if needed to fit), expands `{{char}}` and `{{user}}` once inside
-card fields and examples only (never in Discord user text), drops or
-prefix-trims optional static fields in fixed order (`scenario`, `personality`,
-`description`, `reply_guidance`, `main_guidance`) when needed, and admits
-recognized example dialogue blocks whole in order until the first overflow.
+messages). For bounded requests, the bot reserves the mandatory fixed system
+text (application instruction, context state guidance, and sanitized assistant
+name, up to `512` UTF-8 bytes) and the current user text (first capped at 4,000
+Unicode code points, prefixed with `DisplayName: ` when **Recent channel
+context** is above `0`, and trimmed if needed to fit). For a character card, it
+expands `{{char}}` and `{{user}}` once inside card fields and examples only
+(never in Discord text), drops or prefix-trims optional static fields in fixed
+order (`scenario`, `personality`, `description`, `reply_guidance`,
+`main_guidance`) when needed, fits whole recent channel transcript records
+newest first inside the system message (emitted oldest first as one-line compact
+JSON objects with `source`, `speaker`, and `text` between a fixed header and
+closing delimiter before `Reply guidance`), and admits recognized example
+dialogue blocks whole in order until the first overflow. When **Recent channel
+context** is above `0` and no record is admitted (blocked, failed, timed out,
+empty/all-skipped window, or newest record exceeds budget), the system message
+explicitly states that recent channel context is unavailable and omits the
+transcript section.
 
 ## Reply behavior
 
@@ -215,19 +236,32 @@ including threads whose parent is allowed. It requires a literal `<@BOT_ID>` or
 When off, a bare mention replies with the configured fallback. When on, a bare
 mention is silent. The bot removes its own direct mention tokens and sends the
 remaining current text, bounded to 4,000 characters (and further bounded to the
-configured context budget when a character card is active), together with either
-the built-in static instruction or the resolved character card's system message.
-Other users' mention tokens, role mentions, and channel tokens remain in that
-text, including their Discord IDs. The bot does not anonymize text or redact secrets
-typed into the message. Inform guild users that enabled mentions forward this
-text to the configured provider and are subject to that provider's data handling.
-Attachments, reply references, saved
-persona, and conversation history are not sent. No tools are available.
+configured context budget when a character card or recent channel context is
+active), together with either the built-in static instruction or the assembled
+system message. Other users' mention tokens, role mentions, and channel tokens
+remain in the current message text, including their Discord IDs. For opt-in
+recent channel context (`context_messages > 0`), the bot makes one bounded
+on-demand history read (`limit=N`, `before=message`, 5-second total timeout, no
+retries or pagination) in the triggering channel or thread only, filters out
+webhooks, system events, thread-starter parent references, other bots, blank
+text, the configured fallback as posted, and `FAILURE_REPLY`, cleans other
+mentions using local metadata where available, keeps no transcript after
+inference, and treats quoted lines as untrusted background (`source: "bot"` for
+this bot's prior messages and `source: "member"` for people). The bot does not
+anonymize text or redact secrets typed into messages. Inform guild users that
+enabled mentions (and recent messages from the same channel or thread when
+recent channel context is above `0`) forward text to the configured provider and
+are subject to that provider's data handling. Attachments, embeds, reply
+reference bodies, and saved persona are not sent. No tools are available.
 
 Both modes accept at most one mention per user per 10 seconds and per channel or
 thread per 3 seconds. Cooldowns use monotonic time and at most 4,096 expiring
-entries per bot process. Cooldown and capacity drops are silent. Restarting the
-bot clears this in-memory state.
+entries per bot process. Cooldown and capacity drops are silent. When chat is on
+with a positive **Recent channel context** setting, the bot also tracks an
+in-flight `(channel_id, author_id)` guard checked before cooldown admission so
+an overlapping mention from the same author in the same channel drops without
+consuming cooldown or starting a second history fetch or provider call.
+Restarting the bot clears this in-memory state.
 
 Each transport instance accepts at most four in-flight calls and rejects excess
 calls without a queue. Calls have a 20-second deadline, a 64 KiB response-body
@@ -242,13 +276,29 @@ category, such as `destination_rejected`, `deadline`, `upstream_status`, or
 `local_credentials_rejected`. Unknown categories become `transport_error`.
 Public errors remain generic. Unexpected bot failures use `request_failed`.
 
-Settings are read for every event. Before posting any reply, the bot checks the
-settings revision and channel eligibility again. Requests already sent cannot be
-recalled. Any revision change, including a fallback-only edit, suppresses an
-in-flight reply. That deliberate tradeoff uses one revision for all settings.
-Eligibility changes after the final check or replies already posted cannot be
-recalled.
+Settings are read for every event. Before history fetch, provider dispatch, and
+posting any reply, the bot checks the settings revision and channel eligibility
+again. Requests already sent cannot be recalled. Any revision change, including
+a fallback-only edit or context count change, suppresses stale work at the next
+gate. That deliberate tradeoff uses one revision for all settings. Eligibility
+changes after the final check or replies already posted cannot be recalled.
 
-The listener enables guild message events and leaves privileged Message Content
-disabled. Real gateway delivery and content visibility still require verification
-in a separate test application and test guild. See [verification](chat-verification.md).
+The client enables guild message events, disables DM message events, sets
+`max_messages=None` (no rolling gateway message cache), and requests the
+privileged **Message Content** intent. Enable **Message Content** in the Discord
+Developer Portal and grant **Read Message History** in allowed channels for
+recent channel context. If Discord rejects Message Content at Gateway Identify
+(`4014` / `PrivilegedIntentsRequired`), the bot logs
+`channel_context_unavailable` with reason `message_content_denied`, cleans up
+the failed client and its background tasks, and makes one fresh startup attempt
+with Message Content cleared and channel context disabled. Direct mentions keep
+working through Discord's content exception; restart the bot after restoring
+Message Content in the Developer Portal. Runtime history access failures log
+`channel_context_unavailable` with fixed reasons (`message_content_denied`,
+`history_permission_denied`, `history_timeout`, `history_fetch_failed`; debug
+`empty_window` or `history_budget`) without message content and continue with
+current-message inference. When **Read Message History** is known to be denied
+at send time with positive context, the bot posts one ordinary no-ping message
+to the channel instead of a referenced reply. Real gateway delivery and content
+visibility still require verification in a separate test application and test
+guild. See [verification](chat-verification.md).
