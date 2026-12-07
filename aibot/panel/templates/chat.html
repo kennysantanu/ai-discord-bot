@@ -33,7 +33,7 @@
       <input type="hidden" name="revision" value="{{ chat.revision }}">
       <input type="hidden" name="action" value="disable">
       <button type="submit" class="btn chat-off-btn" aria-describedby="chat-off-help">Turn chat off</button>
-      <p id="chat-off-help" class="help chat-off-help">Stops model replies right away. Does not contact the provider or need the encryption file.</p>
+      <p id="chat-off-help" class="help chat-off-help">Stops new model replies. A reply that the bot is already sending to Discord may still post. Does not contact the provider or need the encryption file.</p>
     </form>
   </section>
 
@@ -89,7 +89,7 @@
         {% if key_status == "configured" %}
         A key is stored for this provider's origin. Stored keys are never shown.
         {% elif key_status == "unreadable" %}
-        The stored key cannot be read with this panel's encryption file. To turn model replies on or change the base URL or model, replace or clear the key in the same save. Exception: a save that turns model replies off can change the base URL path or model on the same origin and keep this key. Edits to only the reply-when-off text and <strong>Turn chat off</strong> still work.
+        The stored key cannot be read with this panel's encryption file. To turn model replies on or change the base URL or model, replace or clear the key in the same save. Replacing the key requires a readable encryption file. Clearing the key does not. Exception: a save that turns model replies off can change the base URL path or model on the same origin and keep this key. Edits to only the reply-when-off text and <strong>Turn chat off</strong> still work.
         {% else %}
         No key is stored. Requests are sent without an API key.
         {% endif %}
@@ -112,7 +112,7 @@
       <div class="chat-verify-note" data-chat-verify-note>
         <h2 class="chat-verify-heading">When saving contacts the provider</h2>
         <p id="chat-verify-when">Save sends one fixed test prompt to the provider before storing anything when you turn model replies on. Save also sends the test prompt when you change the base URL, model, or key while both the base URL and model are set, unless the same save turns model replies off. If verification fails, nothing is saved.</p>
-        <p id="chat-verify-never">A save that turns model replies off, an edit to only the reply-when-off text, and <strong>Turn chat off</strong> never contact the provider. After a save or <strong>Turn chat off</strong>, the bot posts no reply that it started before the change. A provider request that is already running still finishes, but the bot discards its reply.</p>
+        <p id="chat-verify-never">A save that turns model replies off, an edit to only the reply-when-off text, and <strong>Turn chat off</strong> never contact the provider. After a save or <strong>Turn chat off</strong>, the bot discards replies that it started before the change. A provider request that is already running still finishes, but the bot discards its reply. A reply that the bot is already sending to Discord may still post.</p>
       </div>
       <div class="form-actions">
         <button type="submit" class="btn btn-primary" aria-describedby="chat-verify-when chat-verify-never">Save</button>
