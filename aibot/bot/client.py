@@ -31,6 +31,116 @@ except ModuleNotFoundError:  # pragma: no cover - host tests may run without dis
 
 logger = get_logger(__name__)
 
+GLOBAL_PURGE_TIMEOUT_SECONDS = 10.0
+GLOBAL_PURGE_ACTION_SKIPPED = "skipped"
+GLOBAL_PURGE_ACTION_PURGED = "purged"
+GLOBAL_PURGE_ACTION_FAILED = "failed"
+
+
+async def purge_global_commands(
+    bot: Any,
+    *,
+    timeout: float = GLOBAL_PURGE_TIMEOUT_SECONDS,
+) -> int:
+    """Purge stale global application commands on startup without failing startup."""
+
+    async def _run() -> int:
+        try:
+            if bot.application_id is None:
+                raise RuntimeError("missing application_id")
+            existing = await bot.http.get_global_commands(bot.application_id)
+        except Exception as exc:
+            reason = f"read_failed: {type(exc).__name__}: {exc}"
+            logger.warning(
+                "global command purge action=%s count=%d reason=%s",
+                GLOBAL_PURGE_ACTION_FAILED,
+                0,
+                reason,
+                extra={
+                    "action": GLOBAL_PURGE_ACTION_FAILED,
+                    "count": 0,
+                    "reason": reason,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return 0
+
+        observed_count = len(existing) if existing is not None else 0
+        if observed_count == 0:
+            logger.info(
+                "global command purge action=%s count=%d",
+                GLOBAL_PURGE_ACTION_SKIPPED,
+                0,
+                extra={"action": GLOBAL_PURGE_ACTION_SKIPPED, "count": 0},
+            )
+            return 0
+
+        try:
+            remaining = await bot.http.bulk_upsert_global_commands(
+                bot.application_id,
+                payload=[],
+            )
+        except Exception as exc:
+            reason = f"overwrite_failed: {type(exc).__name__}: {exc}"
+            logger.warning(
+                "global command purge action=%s count=%d reason=%s",
+                GLOBAL_PURGE_ACTION_FAILED,
+                0,
+                reason,
+                extra={
+                    "action": GLOBAL_PURGE_ACTION_FAILED,
+                    "count": 0,
+                    "reason": reason,
+                    "observed_count": observed_count,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return 0
+
+        remaining_count = len(remaining) if remaining is not None else 0
+        if remaining_count > 0:
+            reason = f"non_empty_response: {remaining_count} global commands remained"
+            logger.warning(
+                "global command purge action=%s count=%d reason=%s",
+                GLOBAL_PURGE_ACTION_FAILED,
+                0,
+                reason,
+                extra={
+                    "action": GLOBAL_PURGE_ACTION_FAILED,
+                    "count": 0,
+                    "reason": reason,
+                    "observed_count": observed_count,
+                    "remaining_count": remaining_count,
+                },
+            )
+            return 0
+
+        logger.info(
+            "global command purge action=%s count=%d",
+            GLOBAL_PURGE_ACTION_PURGED,
+            observed_count,
+            extra={"action": GLOBAL_PURGE_ACTION_PURGED, "count": observed_count},
+        )
+        return observed_count
+
+    try:
+        return await asyncio.wait_for(_run(), timeout=timeout)
+    except asyncio.TimeoutError:
+        reason = f"timeout after {timeout:.1f}s"
+        logger.warning(
+            "global command purge action=%s count=%d reason=%s",
+            GLOBAL_PURGE_ACTION_FAILED,
+            0,
+            reason,
+            extra={
+                "action": GLOBAL_PURGE_ACTION_FAILED,
+                "count": 0,
+                "reason": reason,
+                "timeout_s": timeout,
+            },
+        )
+        return 0
+
 
 def _never_prefix(_bot: Any, _message: Any) -> list[str]:
     return []
@@ -158,11 +268,12 @@ class AIBot(_BotBase):
         return await check_guild_interaction(interaction, self.config.guild_id)
 
     async def setup_hook(self) -> None:
-        """Run migrations, seed features, and reconcile once before connecting to gateway."""
+        """Run migrations, seed features, purge global commands, and reconcile once."""
         from aibot.bot.reconcile import reconcile_once
 
         validate_registry(self.manifests)
         migrate(self.conn)
         seed_features(self.conn, self.manifests)
+        await purge_global_commands(self)
         await reconcile_once(self, self.conn, self.manifests, self.capabilities)
         self.setup_complete.set()
