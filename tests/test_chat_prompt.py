@@ -21,6 +21,7 @@ from aibot.core.chat_prompt import (
     build_messages,
     effective_content_byte_ceiling,
     estimate_tokens,
+    estimate_usable_content_bytes,
     expand_macros,
     fits_two_message_budget,
     resolve_profile,
@@ -218,6 +219,75 @@ class TestProfileResolution(unittest.TestCase):
         self.assertTrue(resolved_corrupt.is_builtin)
         self.assertTrue(resolved_corrupt.unavailable)
 
+        # Non-list examples field on the card row itself still falls back to Built-in.
+        bad_examples_field = CharacterCardRecord(
+            id=1,
+            name="BadExamplesField",
+            source_spec="chara_card_v2",
+            normalizer_version=1,
+            definition={"description": "Valid", "examples": "not-a-list"},  # type: ignore[dict-item]
+            definition_json='{"description":"Valid","examples":"not-a-list"}',
+            import_hash="bad-ex-field",
+            created_at="2026-12-07T00:00:00+00:00",
+            assignment_count=0,
+        )
+        resolved_bad_ex = resolve_profile(_settings_row(default_character_id=1), None, bad_examples_field)
+        self.assertTrue(resolved_bad_ex.is_builtin)
+        self.assertTrue(resolved_bad_ex.unavailable)
+
+    def test_malformed_example_block_is_skipped_without_rejecting_valid_card(self) -> None:
+        definition = {
+            "description": "Keeper of the archive.",
+            "personality": "Concise.",
+            "scenario": "",
+            "system_prompt": "",
+            "post_history_instructions": "",
+            "examples": [
+                [
+                    {"speaker": "user", "content": "First question?"},
+                    {"speaker": "char", "content": "First answer."},
+                ],
+                [
+                    {"speaker": "invalid_speaker", "content": "Malformed block."},
+                ],
+                "not-even-a-list",
+                [],
+                [
+                    {"speaker": "user", "content": "Second question?"},
+                    {"speaker": "char", "content": "Second answer."},
+                ],
+            ],
+        }
+        card = CharacterCardRecord(
+            id=1,
+            name="Archivist",
+            source_spec="chara_card_v2",
+            normalizer_version=1,
+            definition=definition,
+            definition_json=json.dumps(definition),
+            import_hash="mixed-examples",
+            created_at="2026-12-07T00:00:00+00:00",
+            assignment_count=0,
+        )
+        resolved = resolve_profile(_settings_row(default_character_id=1), None, card)
+        self.assertFalse(resolved.is_builtin)
+        self.assertFalse(resolved.unavailable)
+        self.assertEqual(resolved.card, card)
+
+        assembled = assemble_prompt(
+            profile=resolved,
+            user_text="Hello.",
+            author_name="Sam",
+            context_tokens=DEFAULT_CONTEXT_TOKENS,
+        )
+        sys_text = assembled.messages[0].content
+        self.assertIn("Sam: First question?\nArchivist: First answer.", sys_text)
+        self.assertIn("Sam: Second question?\nArchivist: Second answer.", sys_text)
+        self.assertNotIn("Malformed block.", sys_text)
+        self.assertNotIn("not-even-a-list", sys_text)
+        self.assertEqual(assembled.admitted_examples, 2)
+        self.assertEqual(assembled.skipped_examples, 3)
+
 
 class TestSnapshotsAndAllocator(unittest.TestCase):
     def test_legacy_snapshot_unchanged_at_min_default_max_context(self) -> None:
@@ -324,6 +394,16 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
         # At 32,768: 24,576 fits even on odd split, 24,577 fails aggregate byte cap.
         self.assertTrue(fits_two_message_budget("a" * 12289, "b" * 12287, 32768))
         self.assertFalse(fits_two_message_budget("a" * 12289, "b" * 12288, 32768))
+
+        # Usable content byte estimate subtracts mandatory fixed system text and matches budget boundary.
+        for ctx in (MIN_CONTEXT_TOKENS, DEFAULT_CONTEXT_TOKENS, 13336, MAX_CONTEXT_TOKENS):
+            for name in (None, "Archivist", "🦊" * 64):
+                with self.subTest(context_tokens=ctx, char_name=name):
+                    usable = estimate_usable_content_bytes(ctx, char_name=name)
+                    mandatory = _build_mandatory_system_text(sanitize_char_name(name))
+                    self.assertLess(usable, effective_content_byte_ceiling(ctx))
+                    self.assertTrue(fits_two_message_budget(mandatory, "a" * usable, ctx))
+                    self.assertFalse(fits_two_message_budget(mandatory, "a" * (usable + 1), ctx))
 
     def test_odd_byte_user_input_trims_system_to_exact_rounded_token_budget(self) -> None:
         # Odd user length forces ceil(U/2) rounding against context_tokens=2048.

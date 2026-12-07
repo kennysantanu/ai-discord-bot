@@ -157,6 +157,54 @@ previous image. Restore the corresponding secret backup separately when needed.
 Changes made after the database backup are lost on restore. Do not remove
 migration records or edit the schema to bypass the version check.
 
+## Assistant profiles and context
+
+After migrations 007 and 008, **Chat settings** includes an **Assistant profiles
+and context** form (`POST /chat/profiles`) with three controls:
+
+- **Default assistant**: choose **Built-in assistant** (initial default) or an
+  imported character card from the **Characters** page. Cards assigned as the
+  default or as a channel override cannot be deleted until unassigned.
+- **Model context size**: an integer from `2048` to `32768` tokens, defaulting
+  to `4096`. The help text shows an approximate usable request size estimate
+  after subtracting the mandatory fixed system text. Actual capacity varies with
+  non-ASCII text, emoji, and active card fields.
+- **Allowed channel assignments**: set each catalogued allowed channel to
+  **Inherit** (uses **Default assistant**), **Built-in assistant** (explicitly
+  overrides a card default), or a specific character card. Threads inherit their
+  parent channel's override, or **Default assistant** when the parent is set to
+  **Inherit**. Removing a channel from the allowlist deletes its override and
+  bumps the settings revision; re-adding the channel starts on **Inherit**.
+
+Select **Save assistant settings** to store these controls. Saving assistant
+profiles, model context size, or per-channel overrides never probes or contacts
+the provider and never reads the encryption file, even when model replies are on
+or provider settings are blank. Saves use the same revision compare-and-swap
+check as other chat settings, bump `chat_settings.revision`, and record a
+`chat.profiles.update` audit entry containing IDs and counts only.
+
+When **Built-in assistant** is active, the bot sends the unchanged two-message
+legacy payload (the static instruction plus up to 4,000 characters of current
+user text) at every context setting. If a selected character card is missing,
+corrupt, or invalid when a mention is handled, the bot falls back to **Built-in
+assistant** for that mention and logs `profile_unavailable` without card or
+prompt content.
+
+Every mention request sends exactly two messages (`system` and `user`) bounded
+by both a `24,576`-byte (`24 KiB`) aggregate UTF-8 content cap and an estimated
+input-token limit of `context_tokens - 1024` (reserving `512` output tokens and
+`512` variance tokens). Input tokens are estimated as
+`8 + sum(8 + ceil(utf8_bytes / 2))` per message (`24` framing tokens across two
+messages, leaving `context_tokens - 1048` estimated content tokens across both
+messages). For a character card, the bot reserves the mandatory fixed system
+text (application instruction and sanitized assistant name, up to `512` UTF-8
+bytes) and the current user text (first capped at 4,000 Unicode code points,
+then trimmed if needed to fit), expands `{{char}}` and `{{user}}` once inside
+card fields and examples only (never in Discord user text), drops or
+prefix-trims optional static fields in fixed order (`scenario`, `personality`,
+`description`, `reply_guidance`, `main_guidance`) when needed, and admits
+recognized example dialogue blocks whole in order until the first overflow.
+
 ## Reply behavior
 
 The permanent listener runs independently of the slash-command feature registry.
@@ -166,7 +214,9 @@ including threads whose parent is allowed. It requires a literal `<@BOT_ID>` or
 
 When off, a bare mention replies with the configured fallback. When on, a bare
 mention is silent. The bot removes its own direct mention tokens and sends the
-remaining current text, bounded to 4,000 characters, with a static instruction.
+remaining current text, bounded to 4,000 characters (and further bounded to the
+configured context budget when a character card is active), together with either
+the built-in static instruction or the resolved character card's system message.
 Other users' mention tokens, role mentions, and channel tokens remain in that
 text, including their Discord IDs. The bot does not anonymize text or redact secrets
 typed into the message. Inform guild users that enabled mentions forward this

@@ -572,6 +572,10 @@ class TestChatPanel(_ChatPanelFixture):
         return import_character_card(self.conn, payload, actor="test").card_id
 
     async def test_profiles_controls_render_save_independent_of_provider_zero_probes_csrf_and_audit(self):
+        from aibot.core.chat_prompt import (
+            effective_content_byte_ceiling,
+            estimate_usable_content_bytes,
+        )
         from aibot.core.chat_settings import load_channel_chat_override
 
         self._seed_guild_catalog_and_allow("10", "general")
@@ -588,6 +592,10 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertIn("Default assistant", page.text)
         self.assertIn("Model context size", page.text)
         self.assertIn("estimate", page.text.lower())
+        default_usable = estimate_usable_content_bytes(4096)
+        self.assertLess(default_usable, effective_content_byte_ceiling(4096))
+        self.assertIn(f"up to {default_usable:,} ASCII characters", page.text)
+        self.assertNotIn(f"up to {effective_content_byte_ceiling(4096):,} ASCII characters", page.text)
         self.assertIn("Built-in assistant", page.text)
         self.assertIn("Inherit", page.text)
         self.assertIn("#general", page.text)
@@ -654,11 +662,13 @@ class TestChatPanel(_ChatPanelFixture):
             },
         )
 
-        # Effective selections render accurately on reload.
+        # Effective selections and subtracted usable-size estimate render accurately on reload.
         reloaded = await self.client.get("/chat")
         self.assertEqual(reloaded.status_code, 200)
         self.assertIn('data-effective-selection="10">Navigator<', reloaded.text)
         self.assertIn('data-effective-selection="20">Built-in assistant<', reloaded.text)
+        saved_usable = estimate_usable_content_bytes(8192, char_name="Archivist")
+        self.assertIn(f"up to {saved_usable:,} ASCII characters", reloaded.text)
 
         # Stale revision -> 409; out-of-range context_tokens / unknown card / unallowed channel -> 400.
         stale = await self.client.post(

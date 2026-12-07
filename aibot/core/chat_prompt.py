@@ -171,6 +171,22 @@ def effective_content_byte_ceiling(context_tokens: int) -> int:
     return min(MAX_MESSAGE_BYTES, 2 * (context_tokens - CONTENT_TOKEN_OVERHEAD))
 
 
+def estimate_usable_content_bytes(
+    context_tokens: int,
+    *,
+    char_name: str | None = None,
+) -> int:
+    """Estimate usable UTF-8 content bytes after reserving mandatory fixed system text."""
+    mandatory_bytes = utf8_byte_length(
+        _build_mandatory_system_text(sanitize_char_name(char_name))
+    )
+    remaining_tokens = max(
+        0,
+        (context_tokens - CONTENT_TOKEN_OVERHEAD) - ((mandatory_bytes + 1) // 2),
+    )
+    return min(max(0, MAX_MESSAGE_BYTES - mandatory_bytes), 2 * remaining_tokens)
+
+
 def fits_two_message_budget(
     system_content: str,
     user_content: str,
@@ -183,6 +199,19 @@ def fits_two_message_budget(
         return False
     content_tokens = ((s_bytes + 1) // 2) + ((u_bytes + 1) // 2)
     return content_tokens <= context_tokens - CONTENT_TOKEN_OVERHEAD
+
+
+def _is_valid_example_block(block: object) -> bool:
+    if not isinstance(block, list) or not block:
+        return False
+    for turn in block:
+        if not isinstance(turn, dict):
+            return False
+        if turn.get("speaker") not in _VALID_EXAMPLE_SPEAKERS:
+            return False
+        if not isinstance(turn.get("content"), str):
+            return False
+    return True
 
 
 def _is_valid_card_snapshot(
@@ -203,19 +232,8 @@ def _is_valid_card_snapshot(
         if val is not None and not isinstance(val, str):
             return False
     raw_examples = card.definition.get("examples")
-    if raw_examples is not None:
-        if not isinstance(raw_examples, list):
-            return False
-        for block in raw_examples:
-            if not isinstance(block, list) or not block:
-                return False
-            for turn in block:
-                if not isinstance(turn, dict):
-                    return False
-                if turn.get("speaker") not in _VALID_EXAMPLE_SPEAKERS:
-                    return False
-                if not isinstance(turn.get("content"), str):
-                    return False
+    if raw_examples is not None and not isinstance(raw_examples, list):
+        return False
     return True
 
 
@@ -468,10 +486,15 @@ def assemble_prompt(
             break
 
     # Step 4 (PR 3: no history/lore yet): Admit whole recognized example blocks in order.
-    raw_examples = defn.get("examples") or []
+    raw_examples = defn.get("examples")
+    if not isinstance(raw_examples, list):
+        raw_examples = []
     admitted_examples: list[str] = []
     skipped_examples = 0
     for idx, block in enumerate(raw_examples):
+        if not _is_valid_example_block(block):
+            skipped_examples += 1
+            continue
         rendered_block = _render_example_block(block, names)
         trial_examples = admitted_examples + [rendered_block]
         candidate_system = _render_system_message(
@@ -480,7 +503,7 @@ def assemble_prompt(
         if fits_two_message_budget(candidate_system, final_user, validated_context):
             admitted_examples.append(rendered_block)
         else:
-            skipped_examples = len(raw_examples) - idx
+            skipped_examples += len(raw_examples) - idx
             break
 
     # Step 5: Final validation before dispatch.

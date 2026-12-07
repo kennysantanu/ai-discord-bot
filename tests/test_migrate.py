@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -293,13 +294,13 @@ class TestMigrate(unittest.TestCase):
                     "VALUES ('7', '10', ?)",
                     (card_id,),
                 )
-            with self.assertRaises(Exception):
+            with self.assertRaises(sqlite3.IntegrityError):
                 with transaction(uconn):
                     uconn.execute("DELETE FROM character_cards WHERE id = ?", (card_id,))
-            with self.assertRaises(Exception):
+            with self.assertRaises(sqlite3.IntegrityError):
                 with transaction(uconn):
                     uconn.execute("UPDATE chat_settings SET context_tokens = 2047 WHERE id = 1")
-            with self.assertRaises(Exception):
+            with self.assertRaises(sqlite3.IntegrityError):
                 with transaction(uconn):
                     uconn.execute("UPDATE chat_settings SET context_tokens = 32769 WHERE id = 1")
 
@@ -308,6 +309,13 @@ class TestMigrate(unittest.TestCase):
                 uconn.execute("DELETE FROM channel_allowlist WHERE guild_id = '7' AND channel_id = '10'")
             remaining = uconn.execute("SELECT COUNT(*) FROM channel_chat_overrides").fetchone()[0]
             self.assertEqual(remaining, 0)
+
+            # FK restrict on chat_settings.default_character_id also rejects card deletion.
+            with transaction(uconn):
+                uconn.execute("UPDATE chat_settings SET default_character_id = ? WHERE id = 1", (card_id,))
+            with self.assertRaises(sqlite3.IntegrityError):
+                with transaction(uconn):
+                    uconn.execute("DELETE FROM character_cards WHERE id = ?", (card_id,))
         finally:
             uconn.close()
 

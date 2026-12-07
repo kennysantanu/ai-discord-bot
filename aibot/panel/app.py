@@ -44,7 +44,7 @@ from aibot.core.character_cards import (
     list_character_cards,
 )
 from aibot.core.config import Config
-from aibot.core.chat_prompt import effective_content_byte_ceiling
+from aibot.core.chat_prompt import estimate_usable_content_bytes
 from aibot.core.chat_provider import ChatProvider, ChatProviderError
 from aibot.core.chat_settings import (
     DEFAULT_CONTEXT_TOKENS,
@@ -798,6 +798,7 @@ def _load_chat_profiles_view(
         card_labels[card.id] = label
         card_options.append({"id": card.id, "name": card.name, "label": label})
 
+    selected_default_name: str | None = None
     if settings.default_character_id is None:
         default_selection = ""
         default_assistant_label = "Built-in assistant"
@@ -807,6 +808,10 @@ def _load_chat_profiles_view(
             settings.default_character_id,
             "Built-in assistant (unavailable)",
         )
+        for card in cards:
+            if card.id == settings.default_character_id:
+                selected_default_name = card.name
+                break
 
     guild_id = _current_guild_id(conn)
     channel_assignments: list[dict[str, Any]] = []
@@ -862,7 +867,10 @@ def _load_chat_profiles_view(
                 }
             )
 
-    usable_bytes = effective_content_byte_ceiling(settings.context_tokens)
+    usable_bytes = estimate_usable_content_bytes(
+        settings.context_tokens,
+        char_name=selected_default_name,
+    )
     return {
         "cards": card_options,
         "default_selection": default_selection,
