@@ -143,6 +143,7 @@ _SETTINGS_NOTICES: dict[str, str] = {
     "session-revoked": "Session revoked.",
 }
 _SQLITE_INT64_MAX = (1 << 63) - 1
+_MAX_PANEL_ERROR_CHARS = 500
 _CHARACTER_LIST_NOTICES: dict[str, tuple[str, str]] = {
     "deleted": ("Character card deleted.", "alert-success"),
 }
@@ -182,6 +183,15 @@ def panel_capabilities(manifests: Iterable[FeatureManifest] = MANIFESTS) -> Capa
 
 def _utf8_len(value: str) -> int:
     return len(value.encode("utf-8"))
+
+
+def _truncate_panel_error(message: str, *, max_chars: int = _MAX_PANEL_ERROR_CHARS) -> str:
+    """Bound panel alert error text by Unicode code points before Jinja escaping."""
+    if len(message) <= max_chars:
+        return message
+    if max_chars <= 3:
+        return message[:max_chars]
+    return f"{message[: max_chars - 3]}..."
 
 
 def _default_now() -> datetime:
@@ -2110,7 +2120,7 @@ def create_app(
             _template_ctx(
                 request,
                 cards=cards,
-                error=error,
+                error=_truncate_panel_error(error) if error is not None else None,
                 notice=notice,
                 notice_class=notice_class,
             ),
@@ -2151,7 +2161,7 @@ def create_app(
             _template_ctx(
                 request,
                 card=_build_character_detail_view(card),
-                error=error,
+                error=_truncate_panel_error(error) if error is not None else None,
                 notice=notice,
                 notice_class=notice_class,
             ),
@@ -2260,14 +2270,14 @@ def create_app(
             return await run_in_threadpool(
                 _characters_list_page,
                 request,
-                error=str(exc),
+                error=_truncate_panel_error(str(exc)),
                 status_code=status,
             )
         except (CharacterCardParseError, CharacterCardError) as exc:
             return await run_in_threadpool(
                 _characters_list_page,
                 request,
-                error=str(exc),
+                error=_truncate_panel_error(str(exc)),
                 status_code=400,
             )
         except sqlite3.OperationalError:
@@ -2338,10 +2348,10 @@ def create_app(
                 error="Character card not found.",
                 status_code=404,
             )
-        except CharacterCardConflictError as exc:
+        except CharacterCardConflictError:
             conflict_msg = (
-                f"Cannot delete this character card because it is currently referenced by "
-                f"{exc.assignment_count} assignment(s)."
+                "Cannot delete this character card because it is currently referenced by "
+                "channel assignments."
             )
             return await run_in_threadpool(
                 _character_detail_page,
