@@ -1328,7 +1328,10 @@ class TestPanelApp(unittest.TestCase):
                 self.assertIn(f'"{elem_id}"', app_js.text)
         self.assertNotIn("innerHTML", app_js.text)
         self.assertNotIn("location.assign", app_js.text)
-        self.assertNotIn("aria-busy", app_js.text)
+        dash_start = app_js.text.index('getElementById("dashboard-live")')
+        features_start = app_js.text.index('querySelector("[data-features-list]")')
+        dashboard_js_block = app_js.text[dash_start:features_start]
+        self.assertNotIn("aria-busy", dashboard_js_block)
         self.assertIn("Status updates paused, retrying", app_js.text)
         self.assertIn("Status updates resumed", app_js.text)
         self.assertIn("Session expired. ", app_js.text)
@@ -1875,16 +1878,403 @@ class TestPanelApp(unittest.TestCase):
                 self.assertEqual(dom.nav_hrefs, ["/", "/features", "/persona", "/audit"])
                 self.assertEqual(dom.active_nav_hrefs, [expected_active])
                 self.assertEqual(dom.tables_outside_wrap, 0)
-                self.assertGreater(len(dom.table_wrap_attrs), 0)
-                for tabindex, role, aria_label in dom.table_wrap_attrs:
-                    self.assertEqual(tabindex, "0")
-                    self.assertEqual(role, "region")
-                    self.assertTrue(aria_label and aria_label.strip())
-                self.assertGreater(len(dom.td_data_labels), 0)
-                self.assertTrue(
-                    all(label is not None and label.strip() != "" for label in dom.td_data_labels),
-                    msg=f"{path} had table cells missing data-label: {dom.td_data_labels}",
+                if path == "/features":
+                    self.assertEqual(len(dom.table_wrap_attrs), 0)
+                    self.assertIn("data-feature-card", resp.text)
+                else:
+                    self.assertGreater(len(dom.table_wrap_attrs), 0)
+                    for tabindex, role, aria_label in dom.table_wrap_attrs:
+                        self.assertEqual(tabindex, "0")
+                        self.assertEqual(role, "region")
+                        self.assertTrue(aria_label and aria_label.strip())
+                    self.assertGreater(len(dom.td_data_labels), 0)
+                    self.assertTrue(
+                        all(label is not None and label.strip() != "" for label in dom.td_data_labels),
+                        msg=f"{path} had table cells missing data-label: {dom.td_data_labels}",
+                    )
+
+    def test_features_cards_switch_fallback_empty_state_and_json_toggle(self) -> None:
+        llm_manifest = FeatureManifest(
+            key="ai_chat",
+            name="AI Chat",
+            description="Requires LLM capability",
+            extension=None,
+            requires_llm=True,
+        )
+        custom_manifests = (*MANIFESTS, llm_manifest)
+        seed_features(self.conn, custom_manifests)
+        registry.mark_applied(
+            self.conn,
+            "deadlock",
+            0,
+            "applied",
+            reason="synced on startup",
+        )
+        app = self._create_app(
+            self.config,
+            self.conn,
+            manifests=custom_manifests,
+            now_fn=self.clock,
+        )
+        with TestClient(app) as client:
+            csrf = self._login(client)
+
+            page = client.get("/features")
+            self.assertEqual(page.status_code, 200)
+            # Card layout (no table), name, key, status pill, description, command roots, revisions, reason.
+            self.assertNotIn("<table", page.text)
+            self.assertIn("data-feature-card", page.text)
+            self.assertIn('data-feature-key="deadlock"', page.text)
+            self.assertIn("Deadlock stats", page.text)
+            self.assertIn("<code>/dl</code>", page.text)
+            self.assertIn("enabled (rev 0)", page.text)
+            self.assertIn("rev 0", page.text)
+            self.assertIn("synced on startup", page.text)
+            # Switch markup with accessible feature name (no aria-checked on native checkbox),
+            # no-JS Enable/Disable fallback buttons, single polite live region (no role="alert" on card error).
+            self.assertRegex(
+                page.text,
+                r'<input[^>]+id="feature-switch-deadlock"[^>]+type="checkbox"[^>]+role="switch"',
+            )
+            self.assertNotIn("aria-checked", page.text)
+            self.assertIn('<label class="switch" for="feature-switch-deadlock">', page.text)
+            self.assertIn('<span class="visually-hidden">Deadlock stats</span>', page.text)
+            self.assertIn(">Disable</button>", page.text)
+            self.assertIn(">Enable</button>", page.text)
+            self.assertRegex(
+                page.text,
+                r'<div[^>]+id="features-announce"[^>]+role="status"[^>]+aria-live="polite"',
+            )
+            self.assertIn(
+                '<div class="alert alert-error feature-error" data-feature-error hidden></div>',
+                page.text,
+            )
+
+            # JSON toggle happy path: 200, expected fields, no redirect, uses registry.toggle, writes audit.
+            with mock.patch.object(registry, "toggle", wraps=registry.toggle) as wrapped:
+                ok_json = client.post(
+                    "/features/deadlock",
+                    data={"csrf_token": csrf, "desired": "0"},
+                    headers={"X-Panel-Toggle": "1", "Accept": "application/json"},
+                    follow_redirects=False,
                 )
+            self.assertEqual(ok_json.status_code, 200)
+            self.assertEqual(wrapped.call_count, 1)
+            payload = ok_json.json()
+            self.assertEqual(
+                set(payload.keys()),
+                {
+                    "key",
+                    "desired",
+                    "applied",
+                    "revision",
+                    "applied_revision",
+                    "status",
+                    "reason",
+                    "error",
+                },
+            )
+            self.assertEqual(payload["key"], "deadlock")
+            self.assertFalse(payload["desired"])
+            self.assertFalse(payload["applied"])
+            self.assertEqual(payload["revision"], 1)
+            self.assertEqual(payload["applied_revision"], 0)
+            self.assertEqual(payload["status"], "pending")
+            self.assertIsNone(payload["reason"])
+            self.assertIsNone(payload["error"])
+
+            audit_count_after_ok = self.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'feature.set' AND target = 'deadlock'"
+            ).fetchone()[0]
+            self.assertEqual(audit_count_after_ok, 1)
+
+            # No-change JSON toggle returns 200 without bumping revision or writing audit.
+            noop_json = client.post(
+                "/features/deadlock",
+                data={"csrf_token": csrf, "desired": "0"},
+                headers={"X-Panel-Toggle": "1", "Accept": "application/json"},
+                follow_redirects=False,
+            )
+            self.assertEqual(noop_json.status_code, 200)
+            self.assertEqual(noop_json.json()["revision"], 1)
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'feature.set' AND target = 'deadlock'"
+                ).fetchone()[0],
+                1,
+            )
+
+            # JSON toggle capability rejection (ToggleError): 400 with error reason, row unchanged, no new audit.
+            rej_json = client.post(
+                "/features/ai_chat",
+                data={"csrf_token": csrf, "desired": "1"},
+                headers={"X-Panel-Toggle": "1", "Accept": "application/json"},
+                follow_redirects=False,
+            )
+            self.assertEqual(rej_json.status_code, 400)
+            rej_payload = rej_json.json()
+            self.assertEqual(rej_payload["key"], "ai_chat")
+            self.assertFalse(rej_payload["desired"])
+            self.assertFalse(rej_payload["applied"])
+            self.assertEqual(rej_payload["revision"], 0)
+            self.assertEqual(rej_payload["applied_revision"], 0)
+            self.assertEqual(rej_payload["status"], "disabled")
+            self.assertIn("LLM capability is required", rej_payload["error"])
+            ai_row = self.conn.execute(
+                "SELECT desired, revision, status FROM features WHERE key = 'ai_chat'"
+            ).fetchone()
+            self.assertEqual(ai_row["desired"], 0)
+            self.assertEqual(ai_row["revision"], 0)
+            self.assertEqual(ai_row["status"], "disabled")
+
+            # Unknown feature key on JSON path returns 404.
+            unknown_json = client.post(
+                "/features/nonexistent_feature",
+                data={"csrf_token": csrf, "desired": "1"},
+                headers={"X-Panel-Toggle": "1", "Accept": "application/json"},
+                follow_redirects=False,
+            )
+            self.assertEqual(unknown_json.status_code, 404)
+            unknown_payload = unknown_json.json()
+            self.assertEqual(unknown_payload["key"], "nonexistent_feature")
+            self.assertEqual(unknown_payload["status"], "unknown")
+            self.assertIn("unknown feature", unknown_payload["error"])
+
+            # JSON toggle invalid desired: 400 with error reason, row unchanged.
+            bad_json = client.post(
+                "/features/deadlock",
+                data={"csrf_token": csrf, "desired": "maybe"},
+                headers={"X-Panel-Toggle": "1", "Accept": "application/json"},
+                follow_redirects=False,
+            )
+            self.assertEqual(bad_json.status_code, 400)
+            bad_payload = bad_json.json()
+            self.assertEqual(bad_payload["key"], "deadlock")
+            self.assertFalse(bad_payload["desired"])
+            self.assertEqual(bad_payload["revision"], 1)
+            self.assertIn("Invalid toggle value", bad_payload["error"])
+
+            # JSON toggle missing CSRF returns 403 and writes csrf.rejected audit.
+            csrf_missing = client.post(
+                "/features/deadlock",
+                data={"desired": "1"},
+                headers={"X-Panel-Toggle": "1", "Accept": "application/json"},
+                follow_redirects=False,
+            )
+            self.assertEqual(csrf_missing.status_code, 403)
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'csrf.rejected'"
+                ).fetchone()[0],
+                1,
+            )
+
+            # JSON toggle wrong (non-empty) CSRF returns 403, writes csrf.rejected audit,
+            # and leaves the feature row unchanged.
+            csrf_wrong = client.post(
+                "/features/deadlock",
+                data={"csrf_token": "wrong-csrf-token-value", "desired": "1"},
+                headers={"X-Panel-Toggle": "1", "Accept": "application/json"},
+                follow_redirects=False,
+            )
+            self.assertEqual(csrf_wrong.status_code, 403)
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'csrf.rejected'"
+                ).fetchone()[0],
+                2,
+            )
+            dl_row = self.conn.execute(
+                "SELECT desired, revision, status FROM features WHERE key = 'deadlock'"
+            ).fetchone()
+            self.assertEqual(dl_row["desired"], 0)
+            self.assertEqual(dl_row["revision"], 1)
+            self.assertEqual(dl_row["status"], "pending")
+
+            # Reconcile failure stores a fixed user-facing reason and never exposes exception text in toggle JSON.
+            import asyncio
+            from aibot.bot.reconcile import LOAD_FAILURE_REASON, reconcile_once
+            from aibot.core.registry import Capabilities
+
+            class _FailingBot:
+                guild_id = 123
+                loaded_extensions: set[str] = set()
+
+                async def load_extension(self, _name: str) -> None:
+                    raise RuntimeError("secret-internal-db-path /var/private/token")
+
+            registry.set_desired(
+                self.conn, "deadlock", True, actor="admin", manifests=custom_manifests
+            )
+            reconcile_caps = Capabilities(
+                has_llm=False,
+                intents=frozenset({"guilds"}),
+                available_extensions=frozenset({"modules.deadlock.cog"}),
+            )
+            asyncio.run(reconcile_once(_FailingBot(), self.conn, custom_manifests, reconcile_caps))
+            failed_json = client.post(
+                "/features/deadlock",
+                data={"csrf_token": csrf, "desired": "1"},
+                headers={"X-Panel-Toggle": "1", "Accept": "application/json"},
+                follow_redirects=False,
+            )
+            self.assertEqual(failed_json.status_code, 200)
+            failed_payload = failed_json.json()
+            self.assertEqual(failed_payload["status"], "failed")
+            self.assertEqual(failed_payload["reason"], LOAD_FAILURE_REASON)
+            self.assertNotIn("RuntimeError", failed_json.text)
+            self.assertNotIn("secret-internal-db-path", failed_json.text)
+
+            # Non-JSON POST still redirects 303 to /features.
+            form_post = client.post(
+                "/features/deadlock",
+                data={"csrf_token": csrf, "desired": "0"},
+                follow_redirects=False,
+            )
+            self.assertEqual(form_post.status_code, 303)
+            self.assertEqual(form_post.headers["location"], "/features")
+
+            # Empty registry state renders short explanation.
+            with transaction(self.conn):
+                self.conn.execute("DELETE FROM features")
+            empty_page = client.get("/features")
+            self.assertEqual(empty_page.status_code, 200)
+            self.assertNotIn("data-feature-card", empty_page.text)
+            self.assertIn("No features are registered", empty_page.text)
+
+    def test_persona_field_errors_preserved_values_counters_guard_restore_and_notices(
+        self,
+    ) -> None:
+        csrf = self._login()
+
+        # Initial empty persona page: empty history, byte-counter hooks, unsaved-guard hooks, polite live region.
+        initial = self.client.get("/persona")
+        self.assertEqual(initial.status_code, 200)
+        self.assertIn("No persona history yet.", initial.text)
+        self.assertIn('data-max-bytes="64"', initial.text)
+        self.assertIn('data-max-bytes="20000"', initial.text)
+        self.assertIn('data-max-lines="50"', initial.text)
+        self.assertIn('data-max-line-bytes="500"', initial.text)
+        self.assertIn('data-byte-counter="name"', initial.text)
+        self.assertIn('data-byte-counter="system_prompt"', initial.text)
+        self.assertIn('data-byte-counter="examples"', initial.text)
+        self.assertIn("data-unsaved-guard", initial.text)
+        self.assertIn("data-dirty-indicator", initial.text)
+        self.assertRegex(
+            initial.text,
+            r'<div[^>]+id="persona-notice"[^>]+role="status"[^>]+aria-live="polite"',
+        )
+
+        # Verify app.js contains TextEncoder, beforeunload, dialog upgrade, and fix hooks (no aria-checked).
+        app_js = self.client.get("/static/app.js")
+        self.assertEqual(app_js.status_code, 200)
+        self.assertIn("TextEncoder", app_js.text)
+        self.assertIn("beforeunload", app_js.text)
+        self.assertIn("X-Panel-Toggle", app_js.text)
+        self.assertIn("showModal", app_js.text)
+        self.assertIn("features-enhanced", app_js.text)
+        self.assertIn("aria-disabled", app_js.text)
+        self.assertIn("pageshow", app_js.text)
+        self.assertIn("replaceState", app_js.text)
+        self.assertNotIn("aria-checked", app_js.text)
+
+        # Multi-field invalid submission: field-level errors on all three fields, no global alert-error, values preserved.
+        over_name = "N" * 65
+        over_prompt = "P" * 20001
+        over_examples = "E" * 501
+        all_bad = self.client.post(
+            "/persona",
+            data={
+                "csrf_token": csrf,
+                "name": over_name,
+                "system_prompt": over_prompt,
+                "examples": over_examples,
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(all_bad.status_code, 400)
+        self.assertNotIn("alert-error", all_bad.text)
+        self.assertIn('id="name-error"', all_bad.text)
+        self.assertIn('id="system_prompt-error"', all_bad.text)
+        self.assertIn('id="examples-error"', all_bad.text)
+        self.assertIn(f'value="{over_name}"', all_bad.text)
+        self.assertIn(over_prompt, all_bad.text)
+        self.assertIn(over_examples, all_bad.text)
+        self.assertRegex(
+            all_bad.text,
+            r'<input[^>]+id="name"[^>]+aria-invalid="true"[^>]+aria-describedby="name-error name-help name-counter"',
+        )
+        self.assertRegex(
+            all_bad.text,
+            r'<textarea[^>]+id="system_prompt"[^>]+aria-invalid="true"[^>]+aria-describedby="system_prompt-error system_prompt-help system_prompt-counter"',
+        )
+        self.assertRegex(
+            all_bad.text,
+            r'<textarea[^>]+id="examples"[^>]+aria-invalid="true"[^>]+aria-describedby="examples-error examples-help examples-counter"',
+        )
+
+        # Single-field error preserves valid sibling fields without marking valid fields aria-invalid.
+        partial_bad = self.client.post(
+            "/persona",
+            data={
+                "csrf_token": csrf,
+                "name": "Kept & <Name>",
+                "system_prompt": "   ",
+                "examples": "Line one\nLine two",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(partial_bad.status_code, 400)
+        self.assertNotIn('id="name-error"', partial_bad.text)
+        self.assertIn('id="system_prompt-error"', partial_bad.text)
+        self.assertNotIn('id="examples-error"', partial_bad.text)
+        self.assertIn('value="Kept &amp; &lt;Name&gt;"', partial_bad.text)
+        self.assertIn("Line one\nLine two", partial_bad.text)
+        self.assertEqual(partial_bad.text.count('aria-invalid="true"'), 1)
+
+        # Valid save redirects with notice=saved and renders polite status notice + two-step restore markup.
+        saved = self.client.post(
+            "/persona",
+            data={
+                "csrf_token": csrf,
+                "name": "Arky v1",
+                "system_prompt": "First prompt body.",
+                "examples": "User: hi\nBot: hey",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(saved.status_code, 303)
+        self.assertEqual(saved.headers["location"], "/persona?notice=saved")
+
+        after_save = self.client.get(saved.headers["location"])
+        self.assertEqual(after_save.status_code, 200)
+        self.assertIn("Persona saved.", after_save.text)
+        self.assertIn("alert-success", after_save.text)
+        self.assertIn("<details class=\"restore-disclosure\"", after_save.text)
+        self.assertIn("data-restore-trigger", after_save.text)
+        self.assertIn(">Confirm restore</button>", after_save.text)
+        self.assertIn('id="restore-dialog"', after_save.text)
+        self.assertIn("replaces the active persona and any unsaved edits", after_save.text)
+
+        # Unknown notice query parameter is ignored (never reflected).
+        weird_notice = self.client.get("/persona?notice=<script>alert(1)</script>")
+        self.assertEqual(weird_notice.status_code, 200)
+        self.assertNotIn("<script>alert(1)</script>", weird_notice.text)
+        self.assertNotIn("alert-success", weird_notice.text)
+
+        # Restore redirects with notice=restored and renders polite status notice.
+        history_id = self.conn.execute("SELECT id FROM persona_history ORDER BY id ASC LIMIT 1").fetchone()["id"]
+        restored = self.client.post(
+            f"/persona/restore/{history_id}",
+            data={"csrf_token": csrf},
+            follow_redirects=False,
+        )
+        self.assertEqual(restored.status_code, 303)
+        self.assertEqual(restored.headers["location"], "/persona?notice=restored")
+        after_restore = self.client.get(restored.headers["location"])
+        self.assertEqual(after_restore.status_code, 200)
+        self.assertIn("Persona restored from history.", after_restore.text)
+        self.assertIn("alert-success", after_restore.text)
 
 
 class TestPanelSetupFlow(unittest.TestCase):

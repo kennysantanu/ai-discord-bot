@@ -8,51 +8,91 @@
   </div>
 </div>
 
+<div id="features-announce" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+
 {% if error %}
 <div class="alert alert-error" role="alert">{{ error }}</div>
 {% endif %}
 
 {% if features %}
-<div class="table-wrap" tabindex="0" role="region" aria-label="Features">
-  <table>
-    <thead>
-      <tr>
-        <th>Feature</th>
-        <th>Desired</th>
-        <th>Applied</th>
-        <th>Status</th>
-        <th>Reason</th>
-        <th>Action</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for f in features %}
-      <tr>
-        <td data-label="Feature">
-          <strong>{{ f.name }}</strong> <code>({{ f.key }})</code>
-          {% if f.description %}
-          <div class="help">{{ f.description }}</div>
-          {% endif %}
-        </td>
-        <td data-label="Desired">{{ "enabled" if f.desired else "disabled" }} (rev {{ f.revision }})</td>
-        <td data-label="Applied">rev {{ f.applied_revision }}</td>
-        <td data-label="Status"><span class="badge badge-{{ f.status }}">{{ f.status }}</span></td>
-        <td data-label="Reason">{{ f.reason or "none" }}</td>
-        <td data-label="Action">
-          <form method="post" action="/features/{{ f.key }}">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <input type="hidden" name="desired" value="{{ '0' if f.desired else '1' }}">
-            <button type="submit" class="btn btn-primary">{{ "Disable" if f.desired else "Enable" }}</button>
-          </form>
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+<div class="feature-list" data-features-list>
+  {% for f in features %}
+  <article
+    class="card feature-card"
+    data-feature-card
+    data-feature-key="{{ f.key }}"
+    data-feature-name="{{ f.name }}"
+  >
+    <div class="feature-card-header">
+      <div class="feature-title-group">
+        <h2 class="feature-name">{{ f.name }}</h2>
+        <code class="feature-key">{{ f.key }}</code>
+        <span class="badge badge-{{ f.status }}" data-feature-status>{{ f.status }}</span>
+      </div>
+      <div class="feature-actions">
+        <form method="post" action="/features/{{ f.key }}" class="feature-toggle-form" data-feature-form>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="desired" value="{{ '0' if f.desired else '1' }}">
+          <div class="feature-switch-control">
+            <label class="switch" for="feature-switch-{{ f.key }}">
+              <input
+                id="feature-switch-{{ f.key }}"
+                type="checkbox"
+                role="switch"
+                class="switch-input"
+                data-feature-switch
+                {% if f.desired %}checked{% endif %}
+              >
+              <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+              <span class="visually-hidden">{{ f.name }}</span>
+            </label>
+            <span class="switch-state-text" data-feature-switch-text aria-hidden="true">{{ "Enabled" if f.desired else "Disabled" }}</span>
+            <span class="feature-saving-indicator muted" data-feature-saving hidden>Saving…</span>
+          </div>
+          <div class="feature-fallback-control">
+            <button type="submit" class="btn btn-primary" data-feature-fallback-btn>{{ "Disable" if f.desired else "Enable" }}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="feature-card-body">
+      {% if f.description %}
+      <p class="feature-description">{{ f.description }}</p>
+      {% endif %}
+      <dl class="feature-meta">
+        <div class="feature-meta-item">
+          <dt>Commands</dt>
+          <dd>
+            {% if f.commands %}
+              {% for cmd in f.commands %}<code>/{{ cmd }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+            {% else %}
+              <span class="muted">None</span>
+            {% endif %}
+          </dd>
+        </div>
+        <div class="feature-meta-item">
+          <dt>Desired</dt>
+          <dd data-feature-desired>{{ "enabled" if f.desired else "disabled" }} (rev {{ f.revision }})</dd>
+        </div>
+        <div class="feature-meta-item">
+          <dt>Applied</dt>
+          <dd data-feature-applied>rev {{ f.applied_revision }}</dd>
+        </div>
+      </dl>
+      <div class="feature-reason" data-feature-reason{% if not f.reason %} hidden{% endif %}>
+        <span class="feature-reason-label">Reason:</span>
+        <span data-feature-reason-text>{{ f.reason or "" }}</span>
+      </div>
+      <div class="alert alert-error feature-error" data-feature-error hidden></div>
+    </div>
+  </article>
+  {% endfor %}
 </div>
 {% else %}
 <div class="empty-state">
-  <p class="muted">No features registered.</p>
+  <p>No features are registered in this bot.</p>
+  <p class="muted">Feature modules appear here once they are registered and seeded in the database.</p>
 </div>
 {% endif %}
 {% endblock %}

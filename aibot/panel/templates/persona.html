@@ -8,29 +8,91 @@
   </div>
 </div>
 
+<div
+  id="persona-notice"
+  role="status"
+  aria-live="polite"
+  aria-atomic="true"
+  class="{% if notice %}alert alert-success{% else %}visually-hidden{% endif %}"
+>{% if notice %}{{ notice }}{% endif %}</div>
+
 {% if error %}
 <div class="alert alert-error" role="alert">{{ error }}</div>
 {% endif %}
 
 <div class="card persona-editor">
-  <form method="post" action="/persona">
+  <form
+    id="persona-form"
+    method="post"
+    action="/persona"
+    data-persona-form
+    data-unsaved-guard
+    data-has-errors="{{ '1' if errors else '0' }}"
+  >
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <div class="field">
+
+    <div class="field{% if errors and errors.get('name') %} field-invalid{% endif %}" data-field="name">
       <label for="name">Name</label>
-      <input id="name" name="name" type="text" required value="{{ persona.name }}">
-      <div class="help">Required. Max 64 UTF-8 bytes. Stored only in SQLite.</div>
+      <input
+        id="name"
+        name="name"
+        type="text"
+        required
+        value="{{ persona.name }}"
+        data-max-bytes="64"
+        {% if errors and errors.get('name') %}aria-invalid="true" aria-describedby="name-error name-help name-counter"{% else %}aria-describedby="name-help name-counter"{% endif %}
+      >
+      <div class="field-meta">
+        <div id="name-help" class="help">Required. Max 64 UTF-8 bytes. Stored only in SQLite.</div>
+        <div id="name-counter" class="byte-counter" data-byte-counter="name" hidden></div>
+      </div>
+      {% if errors and errors.get('name') %}
+      <p id="name-error" class="field-error" role="alert">{{ errors.get('name') }}</p>
+      {% endif %}
     </div>
-    <div class="field">
+
+    <div class="field{% if errors and errors.get('system_prompt') %} field-invalid{% endif %}" data-field="system_prompt">
       <label for="system_prompt">System Prompt</label>
-      <textarea id="system_prompt" name="system_prompt" rows="10" required>{{ persona.system_prompt }}</textarea>
-      <div class="help">Required. Max 20,000 UTF-8 bytes.</div>
+      <textarea
+        id="system_prompt"
+        name="system_prompt"
+        rows="10"
+        required
+        data-max-bytes="20000"
+        {% if errors and errors.get('system_prompt') %}aria-invalid="true" aria-describedby="system_prompt-error system_prompt-help system_prompt-counter"{% else %}aria-describedby="system_prompt-help system_prompt-counter"{% endif %}
+      >{{ persona.system_prompt }}</textarea>
+      <div class="field-meta">
+        <div id="system_prompt-help" class="help">Required. Max 20,000 UTF-8 bytes.</div>
+        <div id="system_prompt-counter" class="byte-counter" data-byte-counter="system_prompt" hidden></div>
+      </div>
+      {% if errors and errors.get('system_prompt') %}
+      <p id="system_prompt-error" class="field-error" role="alert">{{ errors.get('system_prompt') }}</p>
+      {% endif %}
     </div>
-    <div class="field">
+
+    <div class="field{% if errors and errors.get('examples') %} field-invalid{% endif %}" data-field="examples">
       <label for="examples">Examples (one per line)</label>
-      <textarea id="examples" name="examples" rows="6">{{ persona.examples_text }}</textarea>
-      <div class="help">Up to 50 lines, max 500 UTF-8 bytes per line.</div>
+      <textarea
+        id="examples"
+        name="examples"
+        rows="6"
+        data-max-lines="50"
+        data-max-line-bytes="500"
+        {% if errors and errors.get('examples') %}aria-invalid="true" aria-describedby="examples-error examples-help examples-counter"{% else %}aria-describedby="examples-help examples-counter"{% endif %}
+      >{{ persona.examples_text }}</textarea>
+      <div class="field-meta">
+        <div id="examples-help" class="help">Up to 50 lines, max 500 UTF-8 bytes per line.</div>
+        <div id="examples-counter" class="byte-counter" data-byte-counter="examples" hidden></div>
+      </div>
+      {% if errors and errors.get('examples') %}
+      <p id="examples-error" class="field-error" role="alert">{{ errors.get('examples') }}</p>
+      {% endif %}
     </div>
-    <button type="submit" class="btn btn-primary">Save Persona</button>
+
+    <div class="form-actions">
+      <button id="persona-save" type="submit" class="btn btn-primary" data-persona-save>Save Persona</button>
+      <span id="persona-dirty-indicator" class="dirty-indicator" data-dirty-indicator hidden>Unsaved changes</span>
+    </div>
   </form>
 </div>
 
@@ -59,16 +121,57 @@
         <td data-label="Prompt Preview"><pre>{{ entry.prompt_preview }}</pre></td>
         <td data-label="Examples">{{ entry.examples_count }}</td>
         <td data-label="Restore">
-          <form method="post" action="/persona/restore/{{ entry.id }}">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <button type="submit" class="btn btn-primary">Restore</button>
-          </form>
+          <details class="restore-disclosure" data-restore-disclosure>
+            <summary class="btn btn-secondary restore-summary" data-restore-trigger>
+              Restore<span class="visually-hidden"> version from {{ entry.at }}</span>
+            </summary>
+            <div class="restore-confirm-box">
+              <p class="restore-confirm-text">
+                Restore version from <code>{{ entry.at }}</code> ({{ entry.name }})? This replaces the active persona and any unsaved edits.
+              </p>
+              <form
+                method="post"
+                action="/persona/restore/{{ entry.id }}"
+                class="restore-form"
+                data-restore-form
+                data-restore-id="{{ entry.id }}"
+                data-restore-at="{{ entry.at }}"
+                data-restore-name="{{ entry.name }}"
+              >
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-danger">Confirm restore</button>
+              </form>
+            </div>
+          </details>
         </td>
       </tr>
       {% endfor %}
     </tbody>
   </table>
 </div>
+
+<dialog
+  id="restore-dialog"
+  class="confirm-dialog"
+  aria-labelledby="restore-dialog-title"
+  aria-describedby="restore-dialog-desc"
+  data-restore-dialog
+>
+  <div class="dialog-body">
+    <h2 id="restore-dialog-title" class="dialog-title">Restore persona?</h2>
+    <p id="restore-dialog-desc" class="dialog-desc">
+      Restore the version saved at <code id="restore-dialog-at"></code> (<span id="restore-dialog-name"></span>)?
+      This replaces the active persona and any unsaved edits.
+    </p>
+    <div class="dialog-actions">
+      <button type="button" class="btn btn-secondary" id="restore-dialog-cancel" data-dialog-cancel>Cancel</button>
+      <form method="post" action="" id="restore-dialog-form" class="dialog-confirm-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-danger" id="restore-dialog-confirm">Confirm restore</button>
+      </form>
+    </div>
+  </div>
+</dialog>
 {% else %}
 <div class="empty-state">
   <p class="muted">No persona history yet.</p>

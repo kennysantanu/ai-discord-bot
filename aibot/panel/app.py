@@ -35,6 +35,7 @@ from aibot.core.registry import (
     Capabilities,
     FeatureManifest,
     ToggleError,
+    UnknownFeatureError,
     list_features,
 )
 from aibot.panel.auth import (
@@ -88,6 +89,10 @@ _ALWAYS_PUBLIC_PATHS = frozenset({"/healthz", "/static/style.css", "/static/app.
 _UNAUTH_PATHS = frozenset({"/healthz", "/login", "/setup", "/static/style.css", "/static/app.js"})
 _DB_BUSY_MESSAGE = "Service temporarily unavailable: database busy"
 _SETUP_NONCE_RE = re.compile(rf"[0-9a-fA-F]{{{SETUP_NONCE_BYTES * 2}}}")
+_PERSONA_NOTICES: dict[str, str] = {
+    "saved": "Persona saved.",
+    "restored": "Persona restored from history.",
+}
 
 
 def connect_panel(db_path: Path) -> sqlite3.Connection:
@@ -433,6 +438,7 @@ def _load_features_view(
                 "key": state.key,
                 "name": manifest.name if manifest is not None else state.key,
                 "description": manifest.description if manifest is not None else "",
+                "commands": list(manifest.commands) if manifest is not None else [],
                 "desired": state.desired,
                 "revision": state.revision,
                 "applied_revision": state.applied_revision,
@@ -441,6 +447,64 @@ def _load_features_view(
             }
         )
     return items
+
+
+def _load_feature_json_payload(
+    conn: sqlite3.Connection,
+    key: str,
+    *,
+    error: str | None = None,
+) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT key, desired, revision, applied_revision, status, reason "
+        "FROM features WHERE key = ?",
+        (key,),
+    ).fetchone()
+    if row is None:
+        return {
+            "key": key,
+            "desired": False,
+            "applied": False,
+            "revision": 0,
+            "applied_revision": 0,
+            "status": "unknown",
+            "reason": None,
+            "error": error,
+        }
+    desired = bool(row["desired"])
+    revision = int(row["revision"])
+    applied_revision = int(row["applied_revision"])
+    status = str(row["status"])
+    return {
+        "key": str(row["key"]),
+        "desired": desired,
+        "applied": status == "applied" and applied_revision == revision,
+        "revision": revision,
+        "applied_revision": applied_revision,
+        "status": status,
+        "reason": row["reason"],
+        "error": error,
+    }
+
+
+def _feature_json_error(key: str, message: str, status: int) -> JSONResponse:
+    return JSONResponse(
+        {
+            "key": key,
+            "desired": False,
+            "applied": False,
+            "revision": 0,
+            "applied_revision": 0,
+            "status": "unknown",
+            "reason": None,
+            "error": message,
+        },
+        status_code=status,
+    )
+
+
+def _is_toggle_json_request(request: Request) -> bool:
+    return request.headers.get("x-panel-toggle", "").strip() == "1"
 
 
 def _parse_bool_form(raw: str | None) -> bool | None:
@@ -791,6 +855,8 @@ def create_app(
         ctx: dict[str, Any] = {
             "authenticated": authenticated,
             "csrf_token": getattr(request.state, "csrf_token", ""),
+            "errors": {},
+            "notice": None,
         }
         ctx.update(extra)
         return ctx
@@ -1196,9 +1262,21 @@ def create_app(
         if csrf_error is not None:
             return csrf_error
 
+        is_json = _is_toggle_json_request(request)
         raw_desired = form.get("desired")
         desired = _parse_bool_form(raw_desired if isinstance(raw_desired, str) else None)
         if desired is None:
+            if is_json:
+                try:
+                    with db_lock:
+                        payload = _load_feature_json_payload(
+                            active_conn,
+                            key,
+                            error="Invalid toggle value.",
+                        )
+                except sqlite3.OperationalError:
+                    return _feature_json_error(key, _DB_BUSY_MESSAGE, 503)
+                return JSONResponse(payload, status_code=400)
             with db_lock:
                 features = _load_features_view(active_conn, manifest_tuple)
             return templates.TemplateResponse(
@@ -1222,7 +1300,14 @@ def create_app(
                     actor=PANEL_ACTOR,
                     manifests=manifest_tuple,
                 )
-        except ToggleError as exc:
+                payload = (
+                    _load_feature_json_payload(active_conn, key, error=None)
+                    if is_json
+                    else None
+                )
+        except UnknownFeatureError as exc:
+            if is_json:
+                return _feature_json_error(key, str(exc), 404)
             with db_lock:
                 features = _load_features_view(active_conn, manifest_tuple)
             return templates.TemplateResponse(
@@ -1231,17 +1316,52 @@ def create_app(
                 _template_ctx(request, features=features, error=str(exc)),
                 status_code=400,
             )
+        except ToggleError as exc:
+            if is_json:
+                try:
+                    with db_lock:
+                        rej_payload = _load_feature_json_payload(
+                            active_conn,
+                            key,
+                            error=str(exc),
+                        )
+                except sqlite3.OperationalError:
+                    return _feature_json_error(key, _DB_BUSY_MESSAGE, 503)
+                return JSONResponse(rej_payload, status_code=400)
+            with db_lock:
+                features = _load_features_view(active_conn, manifest_tuple)
+            return templates.TemplateResponse(
+                request,
+                "features.html",
+                _template_ctx(request, features=features, error=str(exc)),
+                status_code=400,
+            )
+        except sqlite3.OperationalError:
+            if is_json:
+                return _feature_json_error(key, _DB_BUSY_MESSAGE, 503)
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
 
+        if is_json:
+            assert payload is not None
+            return JSONResponse(payload, status_code=200)
         return RedirectResponse("/features", status_code=303)
 
     @app.get("/persona")
     async def persona_get(request: Request) -> Response:
+        notice_key = request.query_params.get("notice", "").strip()
+        notice = _PERSONA_NOTICES.get(notice_key)
         with db_lock:
             persona_data, history = _load_persona_view(active_conn)
         return templates.TemplateResponse(
             request,
             "persona.html",
-            _template_ctx(request, persona=persona_data, history=history, error=None),
+            _template_ctx(
+                request,
+                persona=persona_data,
+                history=history,
+                error=None,
+                notice=notice,
+            ),
         )
 
     @app.post("/persona")
@@ -1255,38 +1375,63 @@ def create_app(
         raw_prompt = form.get("system_prompt")
         raw_examples = form.get("examples")
 
-        name = (raw_name if isinstance(raw_name, str) else "").replace("\r\n", "\n").replace("\r", "\n").strip()
-        system_prompt = (raw_prompt if isinstance(raw_prompt, str) else "").replace("\r\n", "\n").replace("\r", "\n")
-        examples_text = (raw_examples if isinstance(raw_examples, str) else "").replace("\r\n", "\n").replace("\r", "\n")
+        name_submitted = (
+            (raw_name if isinstance(raw_name, str) else "")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+        )
+        name = name_submitted.strip()
+        system_prompt = (
+            (raw_prompt if isinstance(raw_prompt, str) else "")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+        )
+        examples_text = (
+            (raw_examples if isinstance(raw_examples, str) else "")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+        )
 
         examples = [line for line in examples_text.split("\n") if line != ""] if examples_text else []
 
-        error: str | None = None
+        errors: dict[str, str] = {}
         if not name:
-            error = "Name is required."
-        elif not system_prompt.strip():
-            error = "System prompt is required."
+            errors["name"] = "Name is required."
         elif _utf8_len(name) > MAX_PERSONA_NAME_BYTES:
-            error = f"Name must be at most {MAX_PERSONA_NAME_BYTES} UTF-8 bytes."
-        elif _utf8_len(system_prompt) > MAX_PERSONA_PROMPT_BYTES:
-            error = f"System prompt must be at most {MAX_PERSONA_PROMPT_BYTES} UTF-8 bytes."
-        elif len(examples) > MAX_PERSONA_EXAMPLES:
-            error = f"Examples must have at most {MAX_PERSONA_EXAMPLES} lines."
-        elif any(_utf8_len(line) > MAX_PERSONA_EXAMPLE_BYTES for line in examples):
-            error = f"Examples: each line must be at most {MAX_PERSONA_EXAMPLE_BYTES} UTF-8 bytes."
+            errors["name"] = f"Name must be at most {MAX_PERSONA_NAME_BYTES} UTF-8 bytes."
 
-        if error is not None:
+        if not system_prompt.strip():
+            errors["system_prompt"] = "System prompt is required."
+        elif _utf8_len(system_prompt) > MAX_PERSONA_PROMPT_BYTES:
+            errors["system_prompt"] = (
+                f"System prompt must be at most {MAX_PERSONA_PROMPT_BYTES} UTF-8 bytes."
+            )
+
+        if len(examples) > MAX_PERSONA_EXAMPLES:
+            errors["examples"] = f"Examples must have at most {MAX_PERSONA_EXAMPLES} lines."
+        elif any(_utf8_len(line) > MAX_PERSONA_EXAMPLE_BYTES for line in examples):
+            errors["examples"] = (
+                f"Examples: each line must be at most {MAX_PERSONA_EXAMPLE_BYTES} UTF-8 bytes."
+            )
+
+        if errors:
             with db_lock:
                 _, history = _load_persona_view(active_conn)
             submitted = {
-                "name": name,
+                "name": name_submitted,
                 "system_prompt": system_prompt,
                 "examples_text": examples_text,
             }
             return templates.TemplateResponse(
                 request,
                 "persona.html",
-                _template_ctx(request, persona=submitted, history=history, error=error),
+                _template_ctx(
+                    request,
+                    persona=submitted,
+                    history=history,
+                    error=None,
+                    errors=errors,
+                ),
                 status_code=400,
             )
 
@@ -1328,7 +1473,7 @@ def create_app(
             with db_lock:
                 _, history = _load_persona_view(active_conn)
             submitted = {
-                "name": name,
+                "name": name_submitted,
                 "system_prompt": system_prompt,
                 "examples_text": examples_text,
             }
@@ -1344,7 +1489,7 @@ def create_app(
                 status_code=500,
             )
 
-        return RedirectResponse("/persona", status_code=303)
+        return RedirectResponse("/persona?notice=saved", status_code=303)
 
     @app.post("/persona/restore/{history_id}")
     async def persona_restore_post(request: Request, history_id: int) -> Response:
@@ -1419,7 +1564,7 @@ def create_app(
                 status_code=500,
             )
 
-        return RedirectResponse("/persona", status_code=303)
+        return RedirectResponse("/persona?notice=restored", status_code=303)
 
     @app.get("/audit")
     async def audit_get(request: Request) -> Response:
