@@ -2,7 +2,9 @@
 
 import asyncio
 from dataclasses import replace
+from html.parser import HTMLParser
 import json
+import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -31,8 +33,9 @@ from aibot.core.migrate import default_migrations_dir, migrate
 from aibot.panel.auth import create_credential, create_session, csrf_token, session_cookie_name
 
 
-@unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
-class TestChatPanel(unittest.IsolatedAsyncioTestCase):
+class _ChatPanelFixture(unittest.IsolatedAsyncioTestCase):
+    """Disposable migrated database, fixture credentials, and a fake provider."""
+
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name)
@@ -70,6 +73,9 @@ class TestChatPanel(unittest.IsolatedAsyncioTestCase):
         return await self.client.post("/chat", data=self.form(
             base_url="HTTPS://PROVIDER.EXAMPLE:443/v1/", model="fixture-model", enabled="on", **changes))
 
+
+@unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
+class TestChatPanel(_ChatPanelFixture):
     async def test_auth_csrf_no_store_and_get_no_probe(self):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://test") as anon:
             for method in (anon.get, anon.post):
@@ -530,6 +536,237 @@ class TestChatPanel(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(calls), 2)
         finally:
             await bot.close()
+
+
+class _ChatPageParser(HTMLParser):
+    """Collects the structural facts the chat presentation tests assert on."""
+
+    def __init__(self):
+        super().__init__()
+        self.title = ""
+        self.h1 = []
+        self.forms = []
+        self.sections = []
+        self.labels_for = set()
+        self.controls = []
+        self.nav_links = []
+        self.alerts = []
+        self._stack = []
+        self._form = None
+        self._label_depth = 0
+        self._capture = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = (attrs.get("class") or "").split()
+        if tag not in ("input", "meta", "link", "br"):
+            self._stack.append(tag)
+        if tag == "title":
+            self._capture = ["title", ""]
+        elif tag == "h1":
+            self._capture = ["h1", ""]
+        elif tag == "a" and "nav-link" in classes:
+            self._capture = ["nav", "", attrs]
+        elif tag == "div" and "alert" in classes:
+            self._capture = ["alert", "", attrs]
+        elif tag == "form":
+            self._form = {"attrs": attrs, "fields": [], "buttons": [], "nested": self._form is not None}
+            self.forms.append(self._form)
+        elif tag == "label":
+            self._label_depth += 1
+            if attrs.get("for"):
+                self.labels_for.add(attrs["for"])
+        if attrs.get("data-chat-section"):
+            self.sections.append(attrs["data-chat-section"])
+        if tag in ("input", "textarea", "select"):
+            entry = dict(attrs, tag=tag, wrapped=self._label_depth > 0, form=self._form)
+            self.controls.append(entry)
+            if self._form is not None:
+                self._form["fields"].append(entry)
+        if tag == "button" and self._form is not None:
+            self._capture = ["button", "", attrs]
+
+    def handle_endtag(self, tag):
+        if self._stack and self._stack[-1] == tag:
+            self._stack.pop()
+        if tag == "form":
+            self._form = None
+        elif tag == "label":
+            self._label_depth -= 1
+        if self._capture and tag in ("title", "h1", "a", "div", "button"):
+            kind, text, *rest = self._capture
+            text = " ".join(text.split())
+            if kind == "title" and tag == "title":
+                self.title = text
+            elif kind == "h1" and tag == "h1":
+                self.h1.append(text)
+            elif kind == "nav" and tag == "a":
+                self.nav_links.append((text, rest[0]))
+            elif kind == "alert" and tag == "div":
+                self.alerts.append((text, rest[0]))
+            elif kind == "button" and tag == "button":
+                self.forms[-1]["buttons"].append((text, rest[0]))
+            else:
+                return
+            self._capture = None
+
+    def handle_data(self, data):
+        if self._capture:
+            self._capture[1] += data
+
+
+def _parse_chat_page(html):
+    parser = _ChatPageParser()
+    parser.feed(html)
+    return parser
+
+
+@unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
+class TestChatPagePresentation(_ChatPanelFixture):
+    """Presentation-only checks for the chat settings page; no schema or transport changes."""
+
+    MAIN_FIELDS = ["csrf_token", "revision", "enabled", "fallback_reply", "base_url", "model", "api_key", "clear_key"]
+
+    async def page(self):
+        response = await self.client.get("/chat")
+        self.assertEqual(response.status_code, 200)
+        return response, _parse_chat_page(response.text)
+
+    def forms(self, dom):
+        posts = [form for form in dom.forms if form["attrs"].get("action") == "/chat"]
+        self.assertEqual(len(posts), 2)
+        main = next(form for form in posts if "data-chat-form" in form["attrs"])
+        off = next(form for form in posts if "data-chat-off-form" in form["attrs"])
+        return main, off
+
+    async def test_titles_single_heading_and_navigation_label(self):
+        response, dom = await self.page()
+        self.assertEqual(dom.title, "Chat settings | Bot Admin")
+        self.assertEqual(dom.h1, ["Chat settings"])
+        self.assertIn('<span class="mobile-header-title">Chat settings</span>', response.text)
+        chat_links = [(text, attrs) for text, attrs in dom.nav_links if attrs.get("href") == "/chat"]
+        self.assertEqual([text for text, _ in chat_links], ["Chat"])
+        self.assertEqual(chat_links[0][1].get("aria-current"), "page")
+        self.assertNotIn("arky", response.text.lower())
+
+    async def test_section_order_groups_status_provider_and_key(self):
+        response, dom = await self.page()
+        self.assertEqual(dom.sections, ["status", "behavior", "provider", "key", "save"])
+        html = response.text
+        key_start = html.index('data-chat-section="key"')
+        key_end = html.index('data-chat-section="save"')
+        key_html = html[key_start:key_end]
+        for marker in ("data-chat-key-status", 'name="api_key"', 'name="clear_key"', "Encryption file"):
+            self.assertIn(marker, key_html)
+        provider_html = html[html.index('data-chat-section="provider"'):key_start]
+        self.assertIn('name="base_url"', provider_html)
+        self.assertIn('name="model"', provider_html)
+        self.assertNotIn('name="api_key"', provider_html)
+        behavior_html = html[html.index('data-chat-section="behavior"'):html.index('data-chat-section="provider"')]
+        self.assertIn('name="enabled"', behavior_html)
+        self.assertIn('name="fallback_reply"', behavior_html)
+
+    async def test_form_payload_and_separate_disable_post_are_preserved(self):
+        _, dom = await self.page()
+        main, off = self.forms(dom)
+        row = load_chat_settings_row(self.conn)
+        self.assertFalse(main["nested"] or off["nested"])
+        self.assertEqual(main["attrs"].get("method"), "post")
+        self.assertEqual(off["attrs"].get("method"), "post")
+        self.assertEqual([field.get("name") for field in main["fields"]], self.MAIN_FIELDS)
+        fields = {field["name"]: field for field in main["fields"]}
+        self.assertEqual(fields["csrf_token"]["value"], self.csrf)
+        self.assertEqual(fields["revision"]["value"], str(row.revision))
+        self.assertEqual(fields["enabled"]["type"], "checkbox")
+        self.assertEqual(fields["clear_key"]["type"], "checkbox")
+        self.assertEqual(fields["fallback_reply"]["tag"], "textarea")
+        self.assertEqual(fields["fallback_reply"]["maxlength"], "2000")
+        self.assertIn("required", fields["fallback_reply"])
+        self.assertEqual((fields["base_url"]["type"], fields["base_url"]["maxlength"]), ("url", "2048"))
+        self.assertEqual(fields["model"]["maxlength"], "256")
+        self.assertEqual(fields["api_key"]["type"], "password")
+        self.assertEqual(fields["api_key"]["autocomplete"], "new-password")
+        self.assertNotIn("value", fields["api_key"])
+        self.assertEqual(
+            [(field["name"], field.get("value")) for field in off["fields"]],
+            [("csrf_token", self.csrf), ("revision", str(row.revision)), ("action", "disable")],
+        )
+        self.assertNotIn("action", fields)
+
+    async def test_save_is_primary_and_turn_off_is_distinct(self):
+        _, dom = await self.page()
+        main, off = self.forms(dom)
+        self.assertEqual(len(main["buttons"]), 1)
+        save_text, save_attrs = main["buttons"][0]
+        self.assertEqual(save_text, "Save")
+        self.assertEqual(save_attrs.get("type"), "submit")
+        self.assertIn("btn-primary", save_attrs["class"].split())
+        self.assertEqual(len(off["buttons"]), 1)
+        off_text, off_attrs = off["buttons"][0]
+        self.assertEqual(off_text, "Turn chat off")
+        off_classes = off_attrs["class"].split()
+        self.assertIn("chat-off-btn", off_classes)
+        self.assertNotIn("btn-primary", off_classes)
+
+    async def test_verification_explanation_and_status_copy(self):
+        response, _ = await self.page()
+        text = " ".join(response.text.split())
+        self.assertIn("When saving contacts the provider", text)
+        self.assertIn("sends one fixed test prompt to the provider", text)
+        self.assertIn("If verification fails, nothing is saved.", text)
+        self.assertIn("never contact the provider", text)
+        self.assertIn("unless the same save turns model replies off", text)
+        self.assertIn("If a key is stored, changing the origin requires", text)
+        self.assertIn("still finishes, but the bot discards its reply", text)
+        self.assertNotIn("stops replies that are still in progress", text)
+        self.assertIn("data-chat-state>off<", text)
+        self.assertIn(">none<", text)
+        await self.save_provider(api_key="fixture-key")
+        text = " ".join((await self.client.get("/chat")).text.split())
+        self.assertIn("data-chat-state>on<", text)
+        self.assertIn(">configured<", text)
+        self.assertNotIn("fixture-key", text)
+
+    async def test_every_visible_control_has_a_label_and_help_targets_exist(self):
+        response, dom = await self.page()
+        visible = [control for control in dom.controls if control.get("type") != "hidden"]
+        self.assertTrue(visible)
+        for control in visible:
+            with self.subTest(name=control.get("name")):
+                self.assertTrue(control["wrapped"] or control.get("id") in dom.labels_for)
+                for target in (control.get("aria-describedby") or "").split():
+                    self.assertIn(f'id="{target}"', response.text)
+
+    async def test_errors_render_as_readable_alert(self):
+        response = await self.client.post("/chat", data=self.form(revision="invalid"))
+        self.assertEqual(response.status_code, 400)
+        dom = _parse_chat_page(response.text)
+        self.assertEqual(len(dom.alerts), 1)
+        text, attrs = dom.alerts[0]
+        self.assertTrue(text.startswith("Invalid settings."))
+        self.assertEqual(attrs.get("role"), "alert")
+        self.assertIn("alert-error", attrs["class"].split())
+        self.assertEqual(dom.h1, ["Chat settings"])
+
+
+class TestChatScopedStyles(unittest.TestCase):
+    def test_chat_rules_are_scoped_to_chat_settings(self):
+        css = (Path(__file__).resolve().parent.parent / "aibot/panel/static/style.css").read_text()
+        start = css.index("/* Chat settings page (scoped to .chat-settings) */")
+        end = css.index("/* Tablet breakpoint", start)
+        block = re.sub(r"/\*.*?\*/", "", css[start:end], flags=re.S)
+        selectors = []
+        for prelude in re.findall(r"([^{}]+)\{", block):
+            prelude = prelude.strip()
+            if prelude.startswith("@media"):
+                continue
+            selectors.extend(part.strip() for part in prelude.split(","))
+        self.assertTrue(selectors)
+        for selector in selectors:
+            with self.subTest(selector=selector):
+                self.assertTrue(selector.startswith(".chat-settings"), selector)
+        self.assertIn(":focus-visible", block)
+        self.assertIn("@media (max-width: 639px)", block)
 
 
 if __name__ == "__main__":

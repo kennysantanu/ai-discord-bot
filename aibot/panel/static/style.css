@@ -1173,6 +1173,222 @@ button[aria-disabled="true"],
   cursor: not-allowed;
 }
 
+/* Chat settings page (scoped to .chat-settings) */
+.chat-settings {
+  max-width: 760px;
+  min-width: 0;
+}
+
+.chat-settings .card-heading {
+  margin-bottom: var(--space-12);
+}
+
+.chat-settings .help {
+  margin-bottom: 0;
+}
+
+.chat-settings code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+}
+
+.chat-settings input[type="url"],
+.chat-settings input[type="text"],
+.chat-settings input[type="password"],
+.chat-settings textarea {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-control);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: 1.5;
+  background: var(--bg-surface);
+  color: var(--text);
+}
+
+.chat-settings textarea {
+  min-height: 96px;
+  font-family: var(--font-mono);
+  font-size: var(--text-meta);
+  resize: vertical;
+}
+
+.chat-settings input:focus-visible,
+.chat-settings textarea:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-color: var(--focus);
+}
+
+.chat-settings .chat-error {
+  font-size: var(--text-body);
+  font-weight: 600;
+}
+
+.chat-settings .chat-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-16) var(--space-24);
+}
+
+.chat-settings .chat-status-body {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.chat-settings .chat-status-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  margin-bottom: var(--space-8);
+  font-weight: 600;
+}
+
+.chat-settings .chat-status-detail {
+  font-size: var(--text-meta);
+}
+
+.chat-settings .chat-off-form {
+  flex: 0 1 240px;
+  min-width: 0;
+  margin: 0;
+}
+
+.chat-settings .chat-off-btn {
+  width: 100%;
+  background: var(--bg-surface);
+  color: var(--danger);
+  border: 2px solid var(--danger);
+}
+
+.chat-settings .chat-off-btn:hover {
+  background: var(--err-bg);
+  color: var(--danger-hover);
+  border-color: var(--danger-hover);
+}
+
+.chat-settings .chat-off-btn:focus-visible {
+  outline-color: var(--danger);
+}
+
+.chat-settings .chat-off-help {
+  font-size: var(--text-label);
+}
+
+.chat-settings .chat-form {
+  margin: 0;
+}
+
+.chat-settings .chat-section .field:last-child {
+  margin-bottom: 0;
+}
+
+.chat-settings .chat-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  min-height: 44px;
+  margin: 0;
+  font-size: var(--text-body);
+  cursor: pointer;
+}
+
+.chat-settings .chat-check input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.chat-settings .chat-check + .help {
+  margin-top: 0;
+  padding-left: 32px;
+}
+
+.chat-settings .chat-field-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 0 var(--space-16);
+}
+
+.chat-settings .chat-field-grid .field {
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.chat-settings .chat-key-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-12) var(--space-32);
+  margin: 0 0 var(--space-8);
+}
+
+.chat-settings .chat-key-status-item {
+  min-width: 0;
+}
+
+.chat-settings .chat-key-status dt {
+  font-size: var(--text-micro);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-bottom: var(--space-4);
+}
+
+.chat-settings .chat-key-status dd {
+  margin: 0;
+}
+
+.chat-settings .chat-key-status-detail {
+  margin: 0 0 var(--space-16);
+}
+
+.chat-settings .chat-save {
+  background: var(--bg-subtle);
+}
+
+.chat-settings .chat-verify-heading {
+  margin: 0 0 var(--space-8);
+  font-size: var(--text-body);
+  line-height: 1.4;
+}
+
+.chat-settings .chat-verify-note p {
+  font-size: var(--text-meta);
+  margin-bottom: var(--space-8);
+}
+
+.chat-settings .chat-save .form-actions {
+  margin-top: var(--space-16);
+}
+
+@media (max-width: 639px) {
+  .chat-settings .chat-field-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-16);
+  }
+
+  .chat-settings .chat-off-form {
+    flex: 1 1 100%;
+  }
+
+  .chat-settings .chat-save .btn-primary {
+    width: 100%;
+  }
+}
+
 /* Tablet breakpoint: 900px to 1099px */
 @media (max-width: 1099px) {
   :root {

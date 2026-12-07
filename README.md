@@ -9,7 +9,7 @@ A single-guild Discord bot with a SQLite-backed feature registry and a small adm
 - Features are rows in SQLite. Toggling one loads or unloads its module and re-syncs the guild command tree, without a restart.
 - The panel covers a live dashboard, feature switches, persona editing with history and restore, an audit log of every change, and settings for password rotation and session revocation.
 - The persona, tone and behaviour text lives in the database and is edited in the panel, with history and restore. It is never committed.
-- Arky replies to direct bot mentions in allowed channels and threads. Chat starts off and replies locally with `zzz`. The **Arky chat** panel page configures a Chat Completions provider and a write-only API key. See [chat setup and behavior](docs/chat.md).
+- The bot replies to direct mentions in allowed channels and threads. Chat starts off and replies locally with `zzz`. The **Chat** panel page configures a Chat Completions provider and a write-only API key. See [chat setup and behavior](docs/chat.md).
 
 ## Layout
 
