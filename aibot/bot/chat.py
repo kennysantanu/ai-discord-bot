@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Callable, Sequence
 import re
 import sqlite3
 import time
@@ -11,7 +12,13 @@ from typing import Any
 import discord
 
 from aibot.core.channels import channel_allowed
-from aibot.core.chat_prompt import assemble_prompt, resolve_profile
+from aibot.core.chat_prompt import (
+    TranscriptRecord,
+    assemble_prompt,
+    resolve_profile,
+    sanitize_char_name,
+    sanitize_user_name,
+)
 from aibot.core.chat_provider import ChatProviderError
 from aibot.core.chat_settings import (
     capture_mention_snapshot,
@@ -24,6 +31,217 @@ from aibot.core.logging import get_logger
 
 logger = get_logger(__name__)
 FAILURE_REPLY = "Chat is temporarily unavailable."
+HISTORY_FETCH_TIMEOUT_SECONDS = 5.0
+
+_MENTION_TOKEN_RE = re.compile(r"<(@[!&]?|#)([0-9]+)>")
+_ALLOWED_MESSAGE_TYPE_VALUES = frozenset({0, 19, 20, 23})
+_ALLOWED_MESSAGE_TYPE_NAMES = frozenset(
+    {"default", "reply", "chat_input_command", "context_menu_command"}
+)
+_ALLOWED_MESSAGE_TYPES = frozenset(
+    {
+        discord.MessageType.default,
+        discord.MessageType.reply,
+        discord.MessageType.chat_input_command,
+        discord.MessageType.context_menu_command,
+    }
+)
+
+
+def _author_display_name(author: Any) -> str | None:
+    return (
+        getattr(author, "display_name", None)
+        or getattr(author, "global_name", None)
+        or getattr(author, "name", None)
+    )
+
+
+def _check_read_message_history(message: Any) -> bool | None:
+    """Return True/False if Read Message History permission is known, else None."""
+    guild = getattr(message, "guild", None)
+    me = getattr(guild, "me", None) if guild is not None else None
+    channel = getattr(message, "channel", None)
+    perms_fn = getattr(channel, "permissions_for", None) if channel is not None else None
+    if me is None or not callable(perms_fn):
+        return None
+    try:
+        perms = perms_fn(me)
+    except Exception:
+        return None
+    raw = getattr(perms, "read_message_history", None)
+    if raw is None:
+        return None
+    return bool(raw)
+
+
+def _is_allowed_history_message_type(item: Any) -> bool:
+    is_system = getattr(item, "is_system", None)
+    if callable(is_system):
+        try:
+            if is_system():
+                return False
+        except Exception:
+            return False
+
+    msg_type = getattr(item, "type", None)
+    if msg_type is None:
+        return True
+    if msg_type in _ALLOWED_MESSAGE_TYPES:
+        return True
+    if isinstance(msg_type, int) and not isinstance(msg_type, bool):
+        return msg_type in _ALLOWED_MESSAGE_TYPE_VALUES
+    if isinstance(msg_type, str):
+        return msg_type in _ALLOWED_MESSAGE_TYPE_NAMES
+    val = getattr(msg_type, "value", None)
+    name = getattr(msg_type, "name", None)
+    return val in _ALLOWED_MESSAGE_TYPE_VALUES or name in _ALLOWED_MESSAGE_TYPE_NAMES
+
+
+def _resolve_mentions_locally(item: Any, text: str) -> str:
+    """Resolve user, role, and channel mentions from message metadata and guild cache only."""
+    guild = getattr(item, "guild", None)
+    mentions = getattr(item, "mentions", None) or ()
+    role_mentions = getattr(item, "role_mentions", None) or ()
+    channel_mentions = getattr(item, "channel_mentions", None) or ()
+
+    def _find_by_id(collection: Any, target_id: int) -> Any:
+        for obj in collection:
+            if getattr(obj, "id", None) == target_id:
+                return obj
+        return None
+
+    def _resolve_member(uid: int) -> str | None:
+        member = None
+        if guild is not None:
+            get_member = getattr(guild, "get_member", None)
+            if callable(get_member):
+                try:
+                    member = get_member(uid)
+                except Exception:
+                    member = None
+        if member is None:
+            member = _find_by_id(mentions, uid)
+        if member is None:
+            return None
+        name = _author_display_name(member)
+        return f"@{name}" if isinstance(name, str) and name else None
+
+    def _resolve_role(rid: int) -> str | None:
+        role = None
+        if guild is not None:
+            get_role = getattr(guild, "get_role", None)
+            if callable(get_role):
+                try:
+                    role = get_role(rid)
+                except Exception:
+                    role = None
+        if role is None:
+            role = _find_by_id(role_mentions, rid)
+        name = getattr(role, "name", None) if role is not None else None
+        return f"@{name}" if isinstance(name, str) and name else None
+
+    def _resolve_channel(cid: int) -> str | None:
+        ch = None
+        if guild is not None:
+            for attr in ("get_channel_or_thread", "get_channel", "_resolve_channel"):
+                getter = getattr(guild, attr, None)
+                if callable(getter):
+                    try:
+                        ch = getter(cid)
+                    except Exception:
+                        ch = None
+                    if ch is not None:
+                        break
+        if ch is None:
+            ch = _find_by_id(channel_mentions, cid)
+        name = getattr(ch, "name", None) if ch is not None else None
+        return f"#{name}" if isinstance(name, str) and name else None
+
+    def _replace(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        entity_id = int(match.group(2))
+        if prefix in ("@", "@!"):
+            resolved = _resolve_member(entity_id)
+        elif prefix == "@&":
+            resolved = _resolve_role(entity_id)
+        elif prefix == "#":
+            resolved = _resolve_channel(entity_id)
+        else:
+            resolved = None
+        return resolved if resolved is not None else match.group(0)
+
+    return _MENTION_TOKEN_RE.sub(_replace, text)
+
+
+def _clean_ambient_text(item: Any, bot_mention_re: re.Pattern[str]) -> str:
+    raw = getattr(item, "content", None)
+    if not isinstance(raw, str) or not raw:
+        return ""
+    if bot_mention_re.search(raw):
+        without_bot = bot_mention_re.sub("", raw)
+        cleaned = _resolve_mentions_locally(item, without_bot)
+    else:
+        clean_content = getattr(item, "clean_content", None)
+        if isinstance(clean_content, str):
+            cleaned = clean_content
+        else:
+            cleaned = _resolve_mentions_locally(item, raw)
+    return cleaned.strip()
+
+
+def filter_history_messages(
+    raw_messages: Sequence[Any],
+    *,
+    bot_id: int,
+    fallback_reply: str,
+) -> list[TranscriptRecord]:
+    """Filter newest-first Discord history messages into typed transcript records."""
+    bot_mention_re = re.compile(rf"<@!?{bot_id}>")
+    posted_fallback = fallback_reply[:2000]
+    records: list[TranscriptRecord] = []
+
+    for item in raw_messages:
+        if getattr(item, "webhook_id", None) is not None:
+            continue
+        if not _is_allowed_history_message_type(item):
+            continue
+        author = getattr(item, "author", None)
+        author_id = getattr(author, "id", None) if author is not None else None
+        if author is None or author_id is None:
+            continue
+
+        is_this_bot = author_id == bot_id
+        if not is_this_bot and getattr(author, "bot", False):
+            continue
+
+        raw_content = getattr(item, "content", None)
+        if not isinstance(raw_content, str):
+            continue
+        if is_this_bot and (raw_content == posted_fallback or raw_content == FAILURE_REPLY):
+            continue
+
+        cleaned = _clean_ambient_text(item, bot_mention_re)
+        if not cleaned:
+            continue
+
+        raw_name = _author_display_name(author)
+        if is_this_bot:
+            records.append(
+                TranscriptRecord(
+                    source="bot",
+                    speaker=sanitize_char_name(raw_name),
+                    text=cleaned,
+                )
+            )
+        else:
+            records.append(
+                TranscriptRecord(
+                    source="member",
+                    speaker=sanitize_user_name(raw_name),
+                    text=cleaned,
+                )
+            )
+    return records
 
 
 class MentionCooldowns:
@@ -47,18 +265,31 @@ class MentionCooldowns:
 
 
 class MentionChat:
-    def __init__(self, config: Config, conn: sqlite3.Connection, provider: Any,
-                 *, cooldowns: MentionCooldowns | None = None):
+    def __init__(
+        self,
+        config: Config,
+        conn: sqlite3.Connection,
+        provider: Any,
+        *,
+        cooldowns: MentionCooldowns | None = None,
+        message_content_enabled: bool = True,
+        history_timeout: float = HISTORY_FETCH_TIMEOUT_SECONDS,
+    ):
         self.config = config
         self.conn = conn
         self.provider = provider
         self.cooldowns = cooldowns if cooldowns is not None else MentionCooldowns()
+        self.message_content_enabled = bool(message_content_enabled)
+        self.history_timeout = history_timeout
+        self._inflight_keys: set[tuple[int, int]] = set()
 
     def eligible(self, message: Any) -> bool:
         guild_id = getattr(getattr(message, "guild", None), "id", None)
         channel = getattr(message, "channel", None)
         return guild_id == self.config.guild_id and channel_allowed(
-            self.conn, guild_id=guild_id, channel_id=getattr(channel, "id", None),
+            self.conn,
+            guild_id=guild_id,
+            channel_id=getattr(channel, "id", None),
             parent_id=getattr(channel, "parent_id", None),
         )
 
@@ -67,6 +298,97 @@ class MentionChat:
             if not self.eligible(message):
                 return False
             return get_chat_settings_revision(self.conn) == expected_revision
+
+    async def _fetch_history(
+        self,
+        message: Any,
+        *,
+        bot_id: int,
+        limit: int,
+        fallback_reply: str,
+    ) -> tuple[list[TranscriptRecord], bool, bool]:
+        """Fetch and filter recent channel messages once, bounded to ``self.history_timeout``.
+
+        Returns ``(records_newest_first, fetch_succeeded, read_history_denied)``.
+        """
+        if not self.message_content_enabled:
+            logger.warning(
+                "channel_context_unavailable",
+                extra={
+                    "category": "channel_context_unavailable",
+                    "reason": "message_content_denied",
+                },
+            )
+            read_perm = _check_read_message_history(message)
+            return [], False, (read_perm is False)
+
+        read_perm = _check_read_message_history(message)
+        if read_perm is not True:
+            logger.warning(
+                "channel_context_unavailable",
+                extra={
+                    "category": "channel_context_unavailable",
+                    "reason": "history_permission_denied",
+                },
+            )
+            return [], False, (read_perm is False)
+
+        channel = getattr(message, "channel", None)
+        history_fn = getattr(channel, "history", None)
+        if not callable(history_fn):
+            logger.warning(
+                "channel_context_unavailable",
+                extra={
+                    "category": "channel_context_unavailable",
+                    "reason": "history_fetch_failed",
+                },
+            )
+            return [], False, False
+
+        async def _collect() -> list[Any]:
+            collected: list[Any] = []
+            async for item in history_fn(limit=limit, before=message, oldest_first=False):
+                collected.append(item)
+            return collected
+
+        try:
+            raw_messages = await asyncio.wait_for(_collect(), timeout=self.history_timeout)
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            logger.warning(
+                "channel_context_unavailable",
+                extra={
+                    "category": "channel_context_unavailable",
+                    "reason": "history_timeout",
+                },
+            )
+            return [], False, False
+        except discord.Forbidden:
+            logger.warning(
+                "channel_context_unavailable",
+                extra={
+                    "category": "channel_context_unavailable",
+                    "reason": "history_permission_denied",
+                },
+            )
+            return [], False, True
+        except Exception:
+            logger.warning(
+                "channel_context_unavailable",
+                extra={
+                    "category": "channel_context_unavailable",
+                    "reason": "history_fetch_failed",
+                },
+            )
+            return [], False, False
+
+        records = filter_history_messages(
+            raw_messages,
+            bot_id=bot_id,
+            fallback_reply=fallback_reply,
+        )
+        return records, True, False
 
     async def handle(self, message: Any, bot_id: int) -> None:
         author = getattr(message, "author", None)
@@ -98,74 +420,139 @@ class MentionChat:
         text = mention.sub("", content).strip()
         if row.enabled and not text:
             return
+
+        use_inflight_guard = row.enabled and row.context_messages > 0
+        inflight_key = (message.channel.id, author.id)
+        if use_inflight_guard and inflight_key in self._inflight_keys:
+            return
         if not self.cooldowns.accept(author.id, message.channel.id):
             return
-
-        reply = row.fallback_reply
-        if row.enabled:
-            profile = resolve_profile(
-                row,
-                snapshot.override,
-                snapshot.card,
-                is_thread=snapshot.is_thread,
-            )
-            if profile.unavailable:
-                logger.warning(
-                    "chat profile unavailable",
-                    extra={"category": "profile_unavailable", "card_id": profile.card_id},
-                )
-            author_name = (
-                getattr(author, "display_name", None)
-                or getattr(author, "global_name", None)
-                or getattr(author, "name", None)
-            )
-            try:
-                assembled = assemble_prompt(
-                    profile=profile,
-                    user_text=text,
-                    author_name=author_name,
-                    context_tokens=row.context_tokens,
-                )
-                settings = load_runtime_chat_settings(self.conn, key_file=self.config.chat_key_file)
-                if (
-                    not settings.enabled
-                    or settings.revision != row.revision
-                    or not self._current_and_eligible(message, row.revision)
-                ):
-                    return
-                logger.debug(
-                    "chat prompt assembled",
-                    extra={
-                        "is_legacy": assembled.is_legacy,
-                        "system_bytes": assembled.system_bytes,
-                        "user_bytes": assembled.user_bytes,
-                        "total_bytes": assembled.total_bytes,
-                        "estimated_tokens": assembled.estimated_tokens,
-                        "trimmed_fields": list(assembled.trimmed_fields),
-                        "omitted_fields": list(assembled.omitted_fields),
-                        "admitted_examples": assembled.admitted_examples,
-                        "skipped_examples": assembled.skipped_examples,
-                        "user_truncated": assembled.user_truncated,
-                    },
-                )
-                reply = await self.provider.complete(
-                    settings.base_url,
-                    settings.model,
-                    settings.api_key,
-                    list(assembled.messages),
-                )
-            except ChatProviderError as exc:
-                logger.warning("chat request failed", extra={"category": exc.category})
-                reply = FAILURE_REPLY
-            except Exception:
-                logger.warning("chat request failed", extra={"category": "request_failed"})
-                reply = FAILURE_REPLY
+        if use_inflight_guard:
+            self._inflight_keys.add(inflight_key)
 
         try:
-            if not self._current_and_eligible(message, row.revision):
-                return
-            await message.reply(
-                reply[:2000], allowed_mentions=discord.AllowedMentions.none(), mention_author=False,
-            )
-        except Exception:
-            logger.warning("chat reply failed", extra={"category": "reply_failed"})
+            reply = row.fallback_reply
+            read_history_denied = False
+            if row.enabled:
+                profile = resolve_profile(
+                    row,
+                    snapshot.override,
+                    snapshot.card,
+                    is_thread=snapshot.is_thread,
+                )
+                if profile.unavailable:
+                    logger.warning(
+                        "chat profile unavailable",
+                        extra={"category": "profile_unavailable", "card_id": profile.card_id},
+                    )
+                author_name = _author_display_name(author)
+
+                history_records: list[TranscriptRecord] = []
+                history_fetch_ok = False
+                if row.context_messages > 0:
+                    if profile.unavailable:
+                        read_history_denied = _check_read_message_history(message) is False
+                    else:
+                        if not self._current_and_eligible(message, row.revision):
+                            return
+                        history_records, history_fetch_ok, read_history_denied = (
+                            await self._fetch_history(
+                                message,
+                                bot_id=bot_id,
+                                limit=row.context_messages,
+                                fallback_reply=row.fallback_reply,
+                            )
+                        )
+                        if not self._current_and_eligible(message, row.revision):
+                            return
+
+                try:
+                    assembled = assemble_prompt(
+                        profile=profile,
+                        user_text=text,
+                        author_name=author_name,
+                        context_tokens=row.context_tokens,
+                        context_messages=row.context_messages,
+                        history_records=history_records,
+                    )
+                    if row.context_messages > 0 and history_fetch_ok:
+                        if not history_records:
+                            logger.debug(
+                                "channel_context_unavailable",
+                                extra={
+                                    "category": "channel_context_unavailable",
+                                    "reason": "empty_window",
+                                },
+                            )
+                        elif assembled.admitted_history == 0:
+                            logger.debug(
+                                "channel_context_unavailable",
+                                extra={
+                                    "category": "channel_context_unavailable",
+                                    "reason": "history_budget",
+                                },
+                            )
+                    settings = load_runtime_chat_settings(
+                        self.conn, key_file=self.config.chat_key_file
+                    )
+                    if (
+                        not settings.enabled
+                        or settings.revision != row.revision
+                        or not self._current_and_eligible(message, row.revision)
+                    ):
+                        return
+                    logger.debug(
+                        "chat prompt assembled",
+                        extra={
+                            "is_legacy": assembled.is_legacy,
+                            "context_state": assembled.context_state,
+                            "admitted_history": assembled.admitted_history,
+                            "skipped_history": assembled.skipped_history,
+                            "system_bytes": assembled.system_bytes,
+                            "user_bytes": assembled.user_bytes,
+                            "total_bytes": assembled.total_bytes,
+                            "estimated_tokens": assembled.estimated_tokens,
+                            "trimmed_fields": list(assembled.trimmed_fields),
+                            "omitted_fields": list(assembled.omitted_fields),
+                            "admitted_examples": assembled.admitted_examples,
+                            "skipped_examples": assembled.skipped_examples,
+                            "user_truncated": assembled.user_truncated,
+                        },
+                    )
+                    reply = await self.provider.complete(
+                        settings.base_url,
+                        settings.model,
+                        settings.api_key,
+                        list(assembled.messages),
+                    )
+                except ChatProviderError as exc:
+                    logger.warning("chat request failed", extra={"category": exc.category})
+                    reply = FAILURE_REPLY
+                except Exception:
+                    logger.warning("chat request failed", extra={"category": "request_failed"})
+                    reply = FAILURE_REPLY
+
+            try:
+                if not self._current_and_eligible(message, row.revision):
+                    return
+                use_ordinary_send = (
+                    row.enabled
+                    and row.context_messages > 0
+                    and (read_history_denied or _check_read_message_history(message) is False)
+                )
+                if use_ordinary_send:
+                    await message.channel.send(
+                        reply[:2000],
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                else:
+                    await message.reply(
+                        reply[:2000],
+                        allowed_mentions=discord.AllowedMentions.none(),
+                        mention_author=False,
+                    )
+            except Exception:
+                logger.warning("chat reply failed", extra={"category": "reply_failed"})
+        finally:
+            if use_inflight_guard:
+                self._inflight_keys.discard(inflight_key)

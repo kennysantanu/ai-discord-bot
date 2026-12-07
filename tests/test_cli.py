@@ -53,12 +53,12 @@ class TestCli(unittest.TestCase):
             db_path = Path(tmpdir) / "aibot.db"
             first = self._run_cli("migrate", env_overrides={"AIBOT_DB_PATH": str(db_path)})
             self.assertEqual(first.returncode, 0, msg=first.stderr)
-            self.assertEqual(first.stdout.strip(), "migrated=[1, 2, 3, 4, 5, 6, 7, 8] features=1 version=8")
+            self.assertEqual(first.stdout.strip(), "migrated=[1, 2, 3, 4, 5, 6, 7, 8, 9] features=1 version=9")
             self.assertEqual(first.stderr, "")
 
             second = self._run_cli("migrate", env_overrides={"AIBOT_DB_PATH": str(db_path)})
             self.assertEqual(second.returncode, 0, msg=second.stderr)
-            self.assertEqual(second.stdout.strip(), "migrated=[] features=1 version=8")
+            self.assertEqual(second.stdout.strip(), "migrated=[] features=1 version=9")
             self.assertEqual(second.stderr, "")
 
     def test_migrate_error_exits_one_without_traceback(self) -> None:

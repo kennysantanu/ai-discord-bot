@@ -90,30 +90,56 @@ async def clear_global_commands(config: Config) -> int:
     return len(synced) if synced is not None else 0
 
 
-async def run_bot(config: Config, conn: sqlite3.Connection) -> int:
-    """Build and run the Discord bot with reconcile and heartbeat loops."""
-    if config.discord_token is None:
-        raise ConfigError("DISCORD_TOKEN is required to run the bot")
-    if config.guild_id is None:
-        raise ConfigError("AIBOT_GUILD_ID is required to run the bot")
+def _is_privileged_intent_rejection(exc: BaseException) -> bool:
+    """Return True for Gateway close 4014 / PrivilegedIntentsRequired errors."""
+    if discord is not None:
+        privileged_cls = getattr(discord, "PrivilegedIntentsRequired", None)
+        if isinstance(privileged_cls, type) and isinstance(exc, privileged_cls):
+            return True
+        conn_closed_cls = getattr(discord, "ConnectionClosed", None)
+        if conn_closed_cls is None:
+            conn_closed_cls = getattr(getattr(discord, "errors", None), "ConnectionClosed", None)
+        if (
+            isinstance(conn_closed_cls, type)
+            and isinstance(exc, conn_closed_cls)
+            and getattr(exc, "code", None) == 4014
+        ):
+            return True
+    name = type(exc).__name__
+    if name == "PrivilegedIntentsRequired":
+        return True
+    if name == "ConnectionClosed" and getattr(exc, "code", None) == 4014:
+        return True
+    return False
 
-    bot = AIBot(config, conn, MANIFESTS)
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
 
-    installed_signals: list[signal.Signals] = []
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-            installed_signals.append(sig)
-        except (NotImplementedError, RuntimeError, ValueError):
-            pass
+def _message_content_is_only_privileged_intent(bot: Any) -> bool:
+    """Return True when Message Content is the sole requested privileged intent on ``bot``."""
+    intents = getattr(bot, "intents", None)
+    if intents is None:
+        return False
+    return (
+        bool(getattr(intents, "message_content", False))
+        and not bool(getattr(intents, "members", False))
+        and not bool(getattr(intents, "presences", False))
+    )
+
+
+async def _run_bot_attempt(
+    bot: Any,
+    config: Config,
+    conn: sqlite3.Connection,
+    process_stop: asyncio.Event,
+) -> None:
+    """Run one client attempt with attempt-scoped background loops and cleanup."""
+    assert config.discord_token is not None
+    attempt_stop = asyncio.Event()
 
     async def _run_reconcile() -> None:
-        if not await _wait_for_ready_or_stop(bot.setup_complete, stop):
+        if not await _wait_for_ready_or_stop(bot.setup_complete, attempt_stop):
             return
         try:
-            await asyncio.wait_for(stop.wait(), timeout=2.0)
+            await asyncio.wait_for(attempt_stop.wait(), timeout=2.0)
             return
         except asyncio.TimeoutError:
             pass
@@ -123,16 +149,18 @@ async def run_bot(config: Config, conn: sqlite3.Connection) -> int:
             MANIFESTS,
             bot.capabilities,
             interval=2.0,
-            stop=stop,
+            stop=attempt_stop,
         )
 
     async def _run_heartbeat() -> None:
-        if not await _wait_for_ready_or_stop(bot.setup_complete, stop):
+        if not await _wait_for_ready_or_stop(bot.setup_complete, attempt_stop):
             return
-        await heartbeat_loop(conn, bot, interval=30.0, stop=stop)
+        await heartbeat_loop(conn, bot, interval=30.0, stop=attempt_stop)
 
     async def _watch_stop() -> None:
-        await stop.wait()
+        if not await _wait_for_ready_or_stop(process_stop, attempt_stop):
+            return
+        attempt_stop.set()
         if not bot.is_closed():
             await bot.close()
 
@@ -144,13 +172,7 @@ async def run_bot(config: Config, conn: sqlite3.Connection) -> int:
     try:
         await bot.start(config.discord_token.reveal())
     finally:
-        stop.set()
-        for sig in installed_signals:
-            try:
-                loop.remove_signal_handler(sig)
-            except (NotImplementedError, RuntimeError, ValueError):
-                pass
-
+        attempt_stop.set()
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -159,5 +181,62 @@ async def run_bot(config: Config, conn: sqlite3.Connection) -> int:
         await _close_extensions(bot)
         if not bot.is_closed():
             await bot.close()
+
+
+async def run_bot(config: Config, conn: sqlite3.Connection) -> int:
+    """Build and run the Discord bot with reconcile, heartbeat, and 4014 degraded fallback."""
+    if config.discord_token is None:
+        raise ConfigError("DISCORD_TOKEN is required to run the bot")
+    if config.guild_id is None:
+        raise ConfigError("AIBOT_GUILD_ID is required to run the bot")
+
+    process_stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    installed_signals: list[signal.Signals] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, process_stop.set)
+            installed_signals.append(sig)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+
+    try:
+        for enable_message_content in (True, False):
+            if process_stop.is_set():
+                break
+            bot = AIBot(
+                config,
+                conn,
+                MANIFESTS,
+                enable_message_content=enable_message_content,
+            )
+            try:
+                await _run_bot_attempt(bot, config, conn, process_stop)
+                break
+            except Exception as exc:
+                if (
+                    enable_message_content
+                    and _is_privileged_intent_rejection(exc)
+                    and _message_content_is_only_privileged_intent(bot)
+                ):
+                    logger.warning(
+                        "channel_context_unavailable",
+                        extra={
+                            "category": "channel_context_unavailable",
+                            "reason": "message_content_denied",
+                        },
+                    )
+                    if process_stop.is_set():
+                        break
+                    continue
+                raise
+    finally:
+        process_stop.set()
+        for sig in installed_signals:
+            try:
+                loop.remove_signal_handler(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
 
     return 0

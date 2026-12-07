@@ -129,7 +129,7 @@
 
     <section class="card chat-section" aria-labelledby="chat-profiles-heading" data-chat-profiles>
       <h2 id="chat-profiles-heading" class="card-heading">Assistant profiles and context</h2>
-      <p class="card-intro muted">Configure the default assistant, model context size, and per-channel overrides. Saving these controls never contacts the provider.</p>
+      <p class="card-intro muted">Configure the default assistant, model context size, recent channel context, and per-channel overrides. Saving these controls never contacts the provider.</p>
 
       <div class="chat-field-grid">
         <div class="field">
@@ -158,6 +158,22 @@
           >
           <p id="context-tokens-help" class="help">Integer from {{ profiles.min_context_tokens }} to {{ profiles.max_context_tokens }} (default {{ profiles.default_context_tokens }}). Approximate usable request size (estimate): up to {{ "{:,}".format(profiles.usable_bytes_estimate) }} ASCII characters ({{ "{:,}".format(profiles.usable_bytes_estimate) }} UTF-8 bytes; non-ASCII text and emoji use more bytes).</p>
         </div>
+      </div>
+
+      <div class="field">
+        <label for="context_messages">Recent channel context</label>
+        <input
+          id="context_messages"
+          name="context_messages"
+          type="number"
+          min="{{ profiles.min_context_messages }}"
+          max="{{ profiles.max_context_messages }}"
+          step="1"
+          value="{{ chat.context_messages }}"
+          required
+          aria-describedby="context-messages-help"
+        >
+        <p id="context-messages-help" class="help">Integer from {{ profiles.min_context_messages }} to {{ profiles.max_context_messages }} (default {{ profiles.default_context_messages }}; 10 is a typical value). With a count above 0, accepted mentions can send recent messages from the same allowed channel or thread to the configured provider. This can include people who have never mentioned the bot. The bot keeps no transcript. The provider's retention policy applies. The Discord app needs Message Content access and the bot needs Read Message History in that channel. Set the count to 0 to turn off recent channel context.</p>
       </div>
 
       <div class="chat-channel-assignments" data-chat-channel-assignments>

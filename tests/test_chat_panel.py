@@ -613,12 +613,13 @@ class TestChatPanel(_ChatPanelFixture):
                 "revision": "0",
                 "default_character_id": str(card_a),
                 "context_tokens": "8192",
+                "context_messages": "0",
             },
         )
         self.assertEqual(bad_csrf.status_code, 403)
         self.assertEqual(load_chat_settings_row(self.conn).revision, 0)
 
-        # Valid save updates default card, context_tokens, and channel overrides with zero probes.
+        # Valid save updates default card, context_tokens, context_messages, and channel overrides with zero probes.
         saved = await self.client.post(
             "/chat/profiles",
             data={
@@ -627,6 +628,7 @@ class TestChatPanel(_ChatPanelFixture):
                 "guild_id": "7",
                 "default_character_id": str(card_a),
                 "context_tokens": "8192",
+                "context_messages": "0",
                 "channel_override:10": str(card_b),
                 "channel_override:20": "builtin",
             },
@@ -654,6 +656,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertEqual(
             json.loads(audit["change_json"]),
             {
+                "context_messages": 0,
                 "context_tokens": 8192,
                 "default_character_id": card_a,
                 "override_count": 2,
@@ -670,17 +673,26 @@ class TestChatPanel(_ChatPanelFixture):
         saved_usable = estimate_usable_content_bytes(8192, char_name="Archivist")
         self.assertIn(f"up to {saved_usable:,} ASCII characters", reloaded.text)
 
-        # Stale revision -> 409; out-of-range context_tokens / unknown card / unallowed channel -> 400.
+        # Stale revision -> 409; out-of-range context_tokens / context_messages / unknown card / unallowed channel -> 400.
         stale = await self.client.post(
             "/chat/profiles",
-            data={"csrf_token": self.csrf, "revision": "0", "default_character_id": "", "context_tokens": "4096"},
+            data={
+                "csrf_token": self.csrf,
+                "revision": "0",
+                "default_character_id": "",
+                "context_tokens": "4096",
+                "context_messages": "0",
+            },
         )
         self.assertEqual(stale.status_code, 409)
         for bad_form in (
-            {"revision": "1", "default_character_id": "", "context_tokens": "2047"},
-            {"revision": "1", "default_character_id": "", "context_tokens": "32769"},
-            {"revision": "1", "default_character_id": "99999", "context_tokens": "4096"},
-            {"revision": "1", "default_character_id": "", "context_tokens": "4096", "channel_override:999": str(card_a)},
+            {"revision": "1", "default_character_id": "", "context_tokens": "2047", "context_messages": "0"},
+            {"revision": "1", "default_character_id": "", "context_tokens": "32769", "context_messages": "0"},
+            {"revision": "1", "default_character_id": "", "context_tokens": "4096", "context_messages": "-1"},
+            {"revision": "1", "default_character_id": "", "context_tokens": "4096", "context_messages": "26"},
+            {"revision": "1", "default_character_id": "", "context_tokens": "4096"},
+            {"revision": "1", "default_character_id": "99999", "context_tokens": "4096", "context_messages": "0"},
+            {"revision": "1", "default_character_id": "", "context_tokens": "4096", "context_messages": "0", "channel_override:999": str(card_a)},
         ):
             r = await self.client.post("/chat/profiles", data={"csrf_token": self.csrf, **bad_form})
             self.assertEqual(r.status_code, 400, bad_form)
@@ -700,6 +712,7 @@ class TestChatPanel(_ChatPanelFixture):
                 "guild_id": "7",
                 "default_character_id": "",
                 "context_tokens": "4096",
+                "context_messages": "0",
                 "channel_override:10": str(card_a),
             },
         )
@@ -749,6 +762,7 @@ class TestChatPanel(_ChatPanelFixture):
                 "guild_id": "7",
                 "default_character_id": str(card_a),
                 "context_tokens": "4096",
+                "context_messages": "0",
             },
         )
         self.assertEqual(set_a.status_code, 303)
@@ -779,6 +793,7 @@ class TestChatPanel(_ChatPanelFixture):
                     "guild_id": "7",
                     "default_character_id": str(card_b),
                     "context_tokens": "4096",
+                    "context_messages": "0",
                 },
             )
             self.assertEqual(switched.status_code, 303)
@@ -789,6 +804,67 @@ class TestChatPanel(_ChatPanelFixture):
             msg.reply.assert_not_awaited()
         finally:
             bot_conn.close()
+
+    async def test_recent_channel_context_control_copy_opt_in_and_zero_probes(self):
+        page = await self.client.get("/chat")
+        self.assertEqual(page.status_code, 200)
+        text = " ".join(page.text.split())
+        self.assertIn("Recent channel context", text)
+        self.assertIn('name="context_messages"', page.text)
+        self.assertIn('min="0"', page.text)
+        self.assertIn('max="25"', page.text)
+        self.assertIn('value="0"', page.text)
+        self.assertIn("10 is a typical value", text)
+        self.assertIn("recent messages from the same allowed channel or thread to the configured provider", text)
+        self.assertIn("people who have never mentioned the bot", text)
+        self.assertIn("bot keeps no transcript", text)
+        self.assertIn("provider's retention policy applies", text)
+        self.assertIn("Message Content", text)
+        self.assertIn("Read Message History", text)
+
+        # Explicit positive save opts in with revision CAS, audit, and zero probes.
+        saved = await self.client.post(
+            "/chat/profiles",
+            data={
+                "csrf_token": self.csrf,
+                "revision": "0",
+                "default_character_id": "",
+                "context_tokens": "4096",
+                "context_messages": "10",
+            },
+        )
+        self.assertEqual(saved.status_code, 303, saved.text)
+        self.provider.probe.assert_not_awaited()
+
+        row = load_chat_settings_row(self.conn)
+        self.assertEqual(row.revision, 1)
+        self.assertEqual(row.context_messages, 10)
+        audit = self.conn.execute(
+            "SELECT change_json FROM audit_log WHERE action = 'chat.profiles.update' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert audit is not None
+        self.assertEqual(json.loads(audit["change_json"])["context_messages"], 10)
+
+        reloaded = await self.client.get("/chat")
+        self.assertEqual(reloaded.status_code, 200)
+        self.assertIn('value="10"', reloaded.text)
+        self.assertNotIn("arky", reloaded.text.lower())
+
+        # Out-of-range values rejected with 400 and zero probes.
+        for bad in ("-1", "26", "abc", ""):
+            r = await self.client.post(
+                "/chat/profiles",
+                data={
+                    "csrf_token": self.csrf,
+                    "revision": "1",
+                    "default_character_id": "",
+                    "context_tokens": "4096",
+                    "context_messages": bad,
+                },
+            )
+            self.assertEqual(r.status_code, 400, bad)
+        self.assertEqual(load_chat_settings_row(self.conn).context_messages, 10)
+        self.provider.probe.assert_not_awaited()
 
 
 class _ChatPageParser(HTMLParser):

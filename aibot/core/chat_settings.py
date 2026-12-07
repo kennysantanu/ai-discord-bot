@@ -42,6 +42,9 @@ DEFAULT_FALLBACK_REPLY = "zzz"
 DEFAULT_CONTEXT_TOKENS = 4096
 MIN_CONTEXT_TOKENS = 2048
 MAX_CONTEXT_TOKENS = 32768
+DEFAULT_CONTEXT_MESSAGES = 0
+MIN_CONTEXT_MESSAGES = 0
+MAX_CONTEXT_MESSAGES = 25
 MAX_FALLBACK_REPLY_CHARS = 2000
 MAX_BASE_URL_CHARS = 2048
 MAX_MODEL_CHARS = 256
@@ -134,6 +137,7 @@ class ChatSettingsRow:
     updated_at: str = ""
     default_character_id: int | None = None
     context_tokens: int = DEFAULT_CONTEXT_TOKENS
+    context_messages: int = DEFAULT_CONTEXT_MESSAGES
 
     @property
     def has_api_key(self) -> bool:
@@ -165,6 +169,7 @@ class ChatSettingsView:
     updated_at: str
     default_character_id: int | None = None
     context_tokens: int = DEFAULT_CONTEXT_TOKENS
+    context_messages: int = DEFAULT_CONTEXT_MESSAGES
 
     @property
     def has_api_key(self) -> bool:
@@ -185,6 +190,7 @@ class ChatRuntimeConfig:
     updated_at: str = ""
     default_character_id: int | None = None
     context_tokens: int = DEFAULT_CONTEXT_TOKENS
+    context_messages: int = DEFAULT_CONTEXT_MESSAGES
 
 
 @dataclass(frozen=True)
@@ -214,12 +220,13 @@ class ChannelOverrideChange:
 
 @dataclass(frozen=True)
 class ChatProfilesUpdate:
-    """Candidate assistant profile, context size, and channel override update."""
+    """Candidate assistant profile, context size, recent channel context, and channel override update."""
 
     expected_revision: int
     default_character_id: int | None
     context_tokens: int
     channel_overrides: tuple[ChannelOverrideChange, ...] = ()
+    context_messages: int | None = None
 
 
 @dataclass(frozen=True)
@@ -787,6 +794,9 @@ def _row_from_sqlite(row: sqlite3.Row) -> ChatSettingsRow:
     keys = row.keys()
     raw_default = row["default_character_id"] if "default_character_id" in keys else None
     raw_context = row["context_tokens"] if "context_tokens" in keys else DEFAULT_CONTEXT_TOKENS
+    raw_context_messages = (
+        row["context_messages"] if "context_messages" in keys else DEFAULT_CONTEXT_MESSAGES
+    )
     return ChatSettingsRow(
         revision=int(row["revision"]),
         enabled=bool(row["enabled"]),
@@ -801,6 +811,11 @@ def _row_from_sqlite(row: sqlite3.Row) -> ChatSettingsRow:
         updated_at=str(row["updated_at"]),
         default_character_id=int(raw_default) if raw_default is not None else None,
         context_tokens=int(raw_context) if raw_context is not None else DEFAULT_CONTEXT_TOKENS,
+        context_messages=(
+            int(raw_context_messages)
+            if raw_context_messages is not None
+            else DEFAULT_CONTEXT_MESSAGES
+        ),
     )
 
 
@@ -819,7 +834,7 @@ def load_chat_settings_row(conn: sqlite3.Connection) -> ChatSettingsRow:
     """Read the singleton ``chat_settings`` row without touching any key file."""
     row = conn.execute(
         "SELECT revision, enabled, fallback_reply, base_url, model, "
-        "api_key_ciphertext, updated_at, default_character_id, context_tokens "
+        "api_key_ciphertext, updated_at, default_character_id, context_tokens, context_messages "
         "FROM chat_settings WHERE id = ?",
         (CHAT_SETTINGS_ROW_ID,),
     ).fetchone()
@@ -878,6 +893,7 @@ def load_chat_settings_view(
         updated_at=row.updated_at,
         default_character_id=row.default_character_id,
         context_tokens=row.context_tokens,
+        context_messages=row.context_messages,
     )
 
 
@@ -900,6 +916,7 @@ def load_runtime_chat_settings(
             updated_at=row.updated_at,
             default_character_id=row.default_character_id,
             context_tokens=row.context_tokens,
+            context_messages=row.context_messages,
         )
 
     if row.base_url is None or row.model is None:
@@ -932,6 +949,7 @@ def load_runtime_chat_settings(
         updated_at=row.updated_at,
         default_character_id=row.default_character_id,
         context_tokens=row.context_tokens,
+        context_messages=row.context_messages,
     )
 
 
@@ -1226,6 +1244,20 @@ def _normalize_context_tokens(raw: Any) -> int:
     return raw
 
 
+def _normalize_context_messages(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ChatSettingsValidationError(
+            "invalid_context_messages",
+            f"Recent channel context must be an integer between {MIN_CONTEXT_MESSAGES} and {MAX_CONTEXT_MESSAGES}.",
+        )
+    if not (MIN_CONTEXT_MESSAGES <= raw <= MAX_CONTEXT_MESSAGES):
+        raise ChatSettingsValidationError(
+            "invalid_context_messages",
+            f"Recent channel context must be between {MIN_CONTEXT_MESSAGES} and {MAX_CONTEXT_MESSAGES}.",
+        )
+    return raw
+
+
 def _normalize_optional_card_id(raw: Any) -> int | None:
     if raw is None:
         return None
@@ -1324,6 +1356,11 @@ def update_chat_profiles(
         )
     default_character_id = _normalize_optional_card_id(update.default_character_id)
     context_tokens = _normalize_context_tokens(update.context_tokens)
+    explicit_context_messages = (
+        _normalize_context_messages(update.context_messages)
+        if update.context_messages is not None
+        else None
+    )
     clean_actor = _normalize_actor(actor)
     updated_at = _utc_iso(now)
 
@@ -1411,16 +1448,24 @@ def update_chat_profiles(
                         "Channel overrides require a catalogued channel.",
                     )
 
+        context_messages = (
+            explicit_context_messages
+            if explicit_context_messages is not None
+            else current.context_messages
+        )
+
         cursor = conn.execute(
             "UPDATE chat_settings "
             "SET revision = revision + 1, "
             "    default_character_id = ?, "
             "    context_tokens = ?, "
+            "    context_messages = ?, "
             "    updated_at = ? "
             "WHERE id = ? AND revision = ?",
             (
                 default_character_id,
                 context_tokens,
+                context_messages,
                 updated_at,
                 CHAT_SETTINGS_ROW_ID,
                 update.expected_revision,
@@ -1457,6 +1502,7 @@ def update_chat_profiles(
             "SELECT COUNT(*) FROM channel_chat_overrides"
         ).fetchone()[0]
         audit_change = {
+            "context_messages": updated_row.context_messages,
             "context_tokens": updated_row.context_tokens,
             "default_character_id": updated_row.default_character_id,
             "override_count": int(override_total),

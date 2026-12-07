@@ -248,8 +248,10 @@ def _record_reconcile_status(
 def default_capabilities(
     config: Config,
     manifests: Iterable[FeatureManifest],
+    *,
+    intents: Iterable[str] | None = None,
 ) -> Capabilities:
-    """Build runtime capabilities from config and importable manifest extensions."""
+    """Build runtime capabilities from config, active intents, and importable manifest extensions."""
     _ = config
     available: set[str] = set()
     for manifest in manifests:
@@ -262,9 +264,10 @@ def default_capabilities(
         if spec is not None:
             available.add(manifest.extension)
 
+    active_intents = REQUIRED_INTENTS if intents is None else frozenset(intents)
     return Capabilities(
         has_llm=False,
-        intents=REQUIRED_INTENTS,
+        intents=active_intents,
         available_extensions=frozenset(available),
     )
 

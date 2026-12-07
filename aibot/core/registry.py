@@ -15,7 +15,7 @@ from modules.deadlock.manifest import MANIFEST as _DEADLOCK_MANIFEST
 
 MAX_KEY_LENGTH = 64
 MAX_ACTOR_LENGTH = 128
-REQUIRED_INTENTS: frozenset[str] = frozenset({"guilds"})
+REQUIRED_INTENTS: frozenset[str] = frozenset({"guilds", "message_content"})
 _APPLIED_STATUSES = frozenset({"applied", "disabled", "failed"})
 
 
