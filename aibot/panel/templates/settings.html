@@ -1,0 +1,225 @@
+{% extends "base.html" %}
+{% block title %}Settings | Bot Admin{% endblock %}
+{% block page_title %}Settings{% endblock %}
+{% block extra_scripts %}<script src="/static/settings.js" defer></script>{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div class="page-header-text">
+    <h1>Settings</h1>
+    <p class="page-subtitle muted">Manage the panel login password and active sessions.</p>
+  </div>
+</div>
+
+<div
+  id="settings-notice"
+  role="status"
+  aria-live="polite"
+  aria-atomic="true"
+  class="{% if notice %}alert alert-success{% else %}visually-hidden{% endif %}"
+>{% if notice %}{{ notice }}{% endif %}</div>
+
+<section class="card settings-password-card" aria-labelledby="change-password-heading">
+  <h2 id="change-password-heading" class="card-heading">Change password</h2>
+  <p class="help card-intro">
+    Minimum 12 characters, not whitespace only. Updating the password signs out every active session, including this one.
+  </p>
+
+  {% if password_error %}
+  <div class="alert alert-error" role="alert">{{ password_error }}</div>
+  {% endif %}
+
+  <form
+    id="settings-password-form"
+    method="post"
+    action="/settings/password"
+    data-password-form
+  >
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+    <div class="field{% if errors and errors.get('current_password') %} field-invalid{% endif %}">
+      <label for="current_password">Current password</label>
+      <input
+        id="current_password"
+        name="current_password"
+        type="password"
+        autocomplete="current-password"
+        required
+        {% if errors and errors.get('current_password') %}aria-invalid="true" aria-describedby="current_password-error"{% endif %}
+      >
+      {% if errors and errors.get('current_password') %}
+      <p id="current_password-error" class="field-error" role="alert">{{ errors.get('current_password') }}</p>
+      {% endif %}
+    </div>
+
+    <div class="field{% if errors and errors.get('new_password') %} field-invalid{% endif %}">
+      <label for="new_password">New password</label>
+      <input
+        id="new_password"
+        name="new_password"
+        type="password"
+        autocomplete="new-password"
+        minlength="12"
+        maxlength="1024"
+        required
+        {% if errors and errors.get('new_password') %}aria-invalid="true" aria-describedby="new_password-error new_password-help"{% else %}aria-describedby="new_password-help"{% endif %}
+      >
+      <div id="new_password-help" class="help">At least 12 characters.</div>
+      {% if errors and errors.get('new_password') %}
+      <p id="new_password-error" class="field-error" role="alert">{{ errors.get('new_password') }}</p>
+      {% endif %}
+    </div>
+
+    <div class="field{% if errors and errors.get('confirm') %} field-invalid{% endif %}">
+      <label for="confirm">Confirm new password</label>
+      <input
+        id="confirm"
+        name="confirm"
+        type="password"
+        autocomplete="new-password"
+        minlength="12"
+        maxlength="1024"
+        required
+        {% if errors and errors.get('confirm') %}aria-invalid="true" aria-describedby="confirm-error confirm-match"{% else %}aria-describedby="confirm-match"{% endif %}
+      >
+      <div id="confirm-match" class="help" data-password-match hidden aria-live="polite"></div>
+      {% if errors and errors.get('confirm') %}
+      <p id="confirm-error" class="field-error" role="alert">{{ errors.get('confirm') }}</p>
+      {% endif %}
+    </div>
+
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary">Change password</button>
+    </div>
+  </form>
+</section>
+
+<section class="card settings-sessions-card" aria-labelledby="sessions-heading">
+  <div class="sessions-header">
+    <div>
+      <h2 id="sessions-heading" class="card-heading">Sessions</h2>
+      <p class="sessions-summary muted">
+        {{ sessions|length }} active {{ 'session' if sessions|length == 1 else 'sessions' }}
+      </p>
+    </div>
+    <div class="sessions-header-actions">
+      <details class="confirm-disclosure" data-confirm-disclosure>
+        <summary class="btn btn-danger confirm-summary" data-confirm-trigger>
+          Sign out everywhere
+        </summary>
+        <div class="confirm-box">
+          <p class="confirm-text">
+            Revoke all {{ sessions|length }} active {{ 'session' if sessions|length == 1 else 'sessions' }}, including this one? You will need to sign in again.
+          </p>
+          <form
+            method="post"
+            action="/settings/sessions/revoke-all"
+            class="confirm-form"
+            data-confirm-form
+            data-confirm-title="Sign out everywhere?"
+            data-confirm-message="This revokes all {{ sessions|length }} active {{ 'session' if sessions|length == 1 else 'sessions' }}, including this one. You will need to sign in again."
+            data-confirm-button="Sign out everywhere"
+          >
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-danger">Confirm sign out everywhere</button>
+          </form>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  {% if session_error %}
+  <div class="alert alert-error" role="alert">{{ session_error }}</div>
+  {% endif %}
+
+  {% if sessions %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Active sessions">
+    <table>
+      <thead>
+        <tr>
+          <th>Session</th>
+          <th>Created (UTC)</th>
+          <th>Last seen (UTC)</th>
+          <th>Expires (UTC)</th>
+          <th>Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for session in sessions %}
+        <tr{% if session.is_current %} data-current-session="true"{% endif %}>
+          <td data-label="Session">
+            {% if session.is_current %}
+              <span class="badge badge-ok">current session</span>
+            {% else %}
+              <span class="badge badge-disabled">active</span>
+            {% endif %}
+          </td>
+          <td data-label="Created (UTC)"><code>{{ session.created_at }}</code></td>
+          <td data-label="Last seen (UTC)"><code>{{ session.last_seen_at }}</code></td>
+          <td data-label="Expires (UTC)"><code>{{ session.expires_at }}</code></td>
+          <td data-label="Action">
+            <details class="confirm-disclosure" data-confirm-disclosure>
+              <summary
+                class="btn btn-danger confirm-summary"
+                data-confirm-trigger
+                aria-label="{% if session.is_current %}Revoke current session{% else %}Revoke session created {{ session.created_at }}{% endif %}"
+              >Revoke</summary>
+              <div class="confirm-box">
+                <p class="confirm-text">
+                  {% if session.is_current %}
+                    Revoke your current session? You will be signed out immediately.
+                  {% else %}
+                    Revoke the session created at <code>{{ session.created_at }}</code>? That session will be signed out.
+                  {% endif %}
+                </p>
+                <form
+                  method="post"
+                  action="/settings/sessions/revoke"
+                  class="confirm-form"
+                  data-confirm-form
+                  data-confirm-title="{% if session.is_current %}Revoke current session?{% else %}Revoke session?{% endif %}"
+                  data-confirm-message="{% if session.is_current %}Revoking your current session signs you out immediately. You will need to sign in again.{% else %}Revoking the session created at {{ session.created_at }} signs that session out immediately.{% endif %}"
+                  data-confirm-button="Revoke session"
+                >
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="session_id" value="{{ session.id }}">
+                  <button type="submit" class="btn btn-danger">Confirm revoke</button>
+                </form>
+              </div>
+            </details>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if sessions|length == 1 %}
+  <p class="help sessions-empty-note">Only your current session is active.</p>
+  {% endif %}
+  {% else %}
+  <div class="empty-state">
+    <p class="muted">No active sessions.</p>
+  </div>
+  {% endif %}
+</section>
+
+<dialog
+  id="settings-confirm-dialog"
+  class="confirm-dialog"
+  aria-labelledby="settings-dialog-title"
+  aria-describedby="settings-dialog-desc"
+  data-confirm-dialog
+>
+  <div class="dialog-body">
+    <h2 id="settings-dialog-title" class="dialog-title">Confirm action</h2>
+    <p id="settings-dialog-desc" class="dialog-desc"></p>
+    <div class="dialog-actions">
+      <button type="button" class="btn btn-secondary" id="settings-dialog-cancel" data-dialog-cancel>Cancel</button>
+      <form method="post" action="" id="settings-dialog-form" class="dialog-confirm-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="session_id" value="" id="settings-dialog-session-id" disabled>
+        <button type="submit" class="btn btn-danger" id="settings-dialog-confirm">Confirm</button>
+      </form>
+    </div>
+  </div>
+</dialog>
+{% endblock %}

@@ -25,6 +25,8 @@ SCRYPT_MAX_P = 64
 SCRYPT_MAX_PR = 1 << 20
 
 PANEL_ACTOR = "admin"
+SETTINGS_PASSWORD_ACCOUNT = "settings-password"
+SETTINGS_PASSWORD_MAX_FAILURES = 5
 
 MIN_PASSWORD_LENGTH = 12
 MAX_PASSWORD_LENGTH = 1024
@@ -179,6 +181,16 @@ def hash_session_token(secret: str, token: str) -> str:
         token.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
+
+
+def session_ref_id(secret: str, token_hash: str) -> str:
+    """Derive a non-secret, stable form identifier for an admin session row."""
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        f"session-ref:{token_hash}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return digest[:24]
 
 
 def csrf_token(secret: str, session_token: str) -> str:
@@ -576,6 +588,140 @@ def revoke_session(
         return cursor.rowcount > 0
 
 
+def list_sessions(
+    conn: sqlite3.Connection,
+    secret: str,
+    current_token: str | None = None,
+    *,
+    now: datetime | None = None,
+) -> list[dict[str, object]]:
+    """Prune expired sessions and return active sessions newest-first without hashes."""
+    current = _now_utc(now)
+    current_hash = (
+        hash_session_token(secret, current_token)
+        if isinstance(current_token, str) and current_token
+        else None
+    )
+    with transaction(conn):
+        prune_expired_sessions(conn, now=current)
+        rows = conn.execute(
+            "SELECT token_hash, created_at, last_seen_at, expires_at "
+            "FROM admin_sessions ORDER BY created_at DESC, token_hash ASC"
+        ).fetchall()
+
+    sessions: list[dict[str, object]] = []
+    for row in rows:
+        stored_hash = str(row["token_hash"])
+        is_current = current_hash is not None and hmac.compare_digest(
+            stored_hash.encode("utf-8"),
+            current_hash.encode("utf-8"),
+        )
+        sessions.append(
+            {
+                "id": session_ref_id(secret, stored_hash),
+                "created_at": str(row["created_at"]),
+                "last_seen_at": str(row["last_seen_at"]),
+                "expires_at": str(row["expires_at"]),
+                "is_current": is_current,
+            }
+        )
+    return sessions
+
+
+def revoke_session_by_id(
+    conn: sqlite3.Connection,
+    secret: str,
+    session_id: str | None,
+    *,
+    current_token: str | None = None,
+    actor: str = PANEL_ACTOR,
+    now: datetime | None = None,
+) -> tuple[bool, bool]:
+    """Revoke one session by derived ``session_id`` and audit count only.
+
+    Returns ``(revoked, was_current)``.
+    """
+    if not session_id or not isinstance(session_id, str):
+        return False, False
+
+    current = _now_utc(now)
+    now_iso = _utc_iso(current)
+    submitted_bytes = session_id.encode("utf-8")
+    current_hash = (
+        hash_session_token(secret, current_token)
+        if isinstance(current_token, str) and current_token
+        else None
+    )
+
+    with transaction(conn):
+        prune_expired_sessions(conn, now=current)
+        rows = conn.execute("SELECT token_hash FROM admin_sessions").fetchall()
+        matched_hash: str | None = None
+        for row in rows:
+            stored_hash = str(row["token_hash"])
+            ref_id = session_ref_id(secret, stored_hash)
+            if hmac.compare_digest(ref_id.encode("utf-8"), submitted_bytes):
+                matched_hash = stored_hash
+
+        if matched_hash is None:
+            return False, False
+
+        cursor = conn.execute(
+            "DELETE FROM admin_sessions WHERE token_hash = ?",
+            (matched_hash,),
+        )
+        revoked = max(0, cursor.rowcount)
+        if revoked == 0:
+            return False, False
+
+        was_current = current_hash is not None and hmac.compare_digest(
+            matched_hash.encode("utf-8"),
+            current_hash.encode("utf-8"),
+        )
+        conn.execute(
+            "INSERT INTO audit_log (at, actor, action, target, change_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                now_iso,
+                actor,
+                "admin.session.revoke",
+                "admin_sessions",
+                json.dumps(
+                    {"current_session": was_current, "sessions_revoked": revoked},
+                    sort_keys=True,
+                ),
+            ),
+        )
+        return True, was_current
+
+
+def revoke_all_sessions_audited(
+    conn: sqlite3.Connection,
+    *,
+    actor: str = PANEL_ACTOR,
+    now: datetime | None = None,
+) -> int:
+    """Prune expired sessions, revoke every active session, and record one audit row."""
+    current = _now_utc(now)
+    now_iso = _utc_iso(current)
+    with transaction(conn):
+        prune_expired_sessions(conn, now=current)
+        cursor = conn.execute("DELETE FROM admin_sessions")
+        revoked = max(0, cursor.rowcount)
+        conn.execute(
+            "INSERT INTO audit_log (at, actor, action, target, change_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                now_iso,
+                actor,
+                "admin.sessions.revoke_all",
+                "admin_sessions",
+                json.dumps({"sessions_revoked": revoked}, sort_keys=True),
+            ),
+        )
+        return revoked
+
+
 def login_failure_delay(failure_count: int) -> float:
     """Return the progressive login response delay in seconds for ``failure_count``."""
     if failure_count <= 1:
@@ -639,3 +785,16 @@ def record_login_failure(
             "INSERT INTO login_failures (at, client, account) VALUES (?, ?, ?)",
             (_utc_iso(current), client, account),
         )
+
+
+def clear_login_failures(
+    conn: sqlite3.Connection,
+    account: str = PANEL_ACTOR,
+) -> int:
+    """Delete all ``login_failures`` rows for ``account`` and return the count removed."""
+    with transaction(conn):
+        cursor = conn.execute(
+            "DELETE FROM login_failures WHERE account = ?",
+            (account,),
+        )
+        return max(0, cursor.rowcount)

@@ -333,6 +333,11 @@ a:hover {
   flex: 1 1 auto;
 }
 
+.page-subtitle {
+  margin: var(--space-4) 0 0;
+  font-size: var(--text-meta);
+}
+
 .page-header-actions {
   display: flex;
   flex-wrap: wrap;
@@ -409,8 +414,46 @@ pre {
   min-width: 0;
 }
 
-.persona-editor {
+.persona-editor,
+.settings-password-card {
   max-width: 760px;
+}
+
+.card-heading {
+  margin: 0 0 var(--space-8);
+  font-size: var(--text-section);
+  line-height: 1.3;
+}
+
+.card-intro {
+  margin-top: 0;
+  margin-bottom: var(--space-16);
+}
+
+.sessions-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-12) var(--space-16);
+  margin-bottom: var(--space-16);
+}
+
+.sessions-summary {
+  margin: 0;
+  font-size: var(--text-meta);
+}
+
+.sessions-header-actions {
+  flex: 0 0 auto;
+}
+
+.card .table-wrap {
+  margin-bottom: 0;
+}
+
+.sessions-empty-note {
+  margin-top: var(--space-12);
 }
 
 .metric-grid {
@@ -562,6 +605,12 @@ td form {
   background: var(--ok-bg);
   color: var(--ok-fg);
   border-color: var(--ok-border);
+}
+
+.alert-info {
+  background: var(--neutral-bg);
+  color: var(--text);
+  border-color: var(--neutral-border);
 }
 
 /* Feature cards & toggle switches */
@@ -906,11 +955,22 @@ label {
 }
 
 .field-invalid input[type="text"],
+.field-invalid input[type="password"],
 .field-invalid textarea,
 input[aria-invalid="true"],
 textarea[aria-invalid="true"] {
   border-color: var(--err-fg);
   box-shadow: inset 0 0 0 1px var(--err-fg);
+}
+
+.password-match-ok {
+  color: var(--ok-fg);
+  font-weight: 600;
+}
+
+.password-match-error {
+  color: var(--err-fg);
+  font-weight: 600;
 }
 
 .form-actions {
@@ -933,20 +993,24 @@ textarea[aria-invalid="true"] {
   border: 1px solid var(--warn-border);
 }
 
-.restore-disclosure {
+.restore-disclosure,
+.confirm-disclosure {
   min-width: 0;
 }
 
-.restore-summary {
+.restore-summary,
+.confirm-summary {
   position: relative;
   list-style: none;
 }
 
-.restore-summary::-webkit-details-marker {
+.restore-summary::-webkit-details-marker,
+.confirm-summary::-webkit-details-marker {
   display: none;
 }
 
-.restore-confirm-box {
+.restore-confirm-box,
+.confirm-box {
   margin-top: var(--space-8);
   padding: var(--space-12);
   background: var(--bg-subtle);
@@ -955,7 +1019,8 @@ textarea[aria-invalid="true"] {
   max-width: 280px;
 }
 
-.restore-confirm-text {
+.restore-confirm-text,
+.confirm-text {
   margin: 0 0 var(--space-8);
   font-size: var(--text-label);
   color: var(--text);
@@ -1336,6 +1401,10 @@ button[aria-disabled="true"],
     border-radius: var(--radius-card);
     padding: var(--space-12) var(--space-16);
     margin-bottom: var(--space-12);
+  }
+
+  .card .table-wrap tbody tr {
+    background: var(--bg-canvas);
   }
 
   .table-wrap tbody tr:last-child {

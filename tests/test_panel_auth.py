@@ -25,7 +25,10 @@ from aibot.panel.auth import (
     SESSION_SECRET_RETRY_DELAY_SECONDS,
     SESSION_TOUCH_INTERVAL,
     SESSION_TTL,
+    SETTINGS_PASSWORD_ACCOUNT,
+    SETTINGS_PASSWORD_MAX_FAILURES,
     PasswordPolicyError,
+    clear_login_failures,
     count_recent_failures,
     create_credential,
     create_session,
@@ -33,6 +36,7 @@ from aibot.panel.auth import (
     delete_credential,
     hash_password,
     hash_session_token,
+    list_sessions,
     load_or_create_session_secret,
     login_failure_delay,
     needs_setup,
@@ -40,8 +44,11 @@ from aibot.panel.auth import (
     prune_login_failures,
     record_login_failure,
     revoke_all_sessions,
+    revoke_all_sessions_audited,
     revoke_session,
+    revoke_session_by_id,
     session_cookie_name,
+    session_ref_id,
     set_credential,
     setup_csrf_token,
     validate_password_policy,
@@ -327,8 +334,172 @@ class TestSessionsCsrfAndThrottling(unittest.TestCase):
     def test_cookie_name_by_env(self) -> None:
         self.assertEqual(session_cookie_name("prod"), PROD_SESSION_COOKIE_NAME)
         self.assertEqual(session_cookie_name("prod"), "__Host-aibot_session")
+
+    def test_list_sessions_prunes_orders_marks_current_and_hides_hashes(self) -> None:
+        self.assertEqual(SETTINGS_PASSWORD_ACCOUNT, "settings-password")
+        self.assertEqual(SETTINGS_PASSWORD_MAX_FAILURES, 5)
+
+        t_expired = self.t0 - timedelta(hours=1)
+        expired_tok = create_session(self.conn, self.secret, now=t_expired)
+        older_tok = create_session(self.conn, self.secret, now=self.t0)
+        newer_tok = create_session(
+            self.conn, self.secret, now=self.t0 + timedelta(minutes=10)
+        )
+
+        # All 3 rows exist before listing; at t0 + 1h05m, expired_tok is idle-expired (>2h).
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+            3,
+        )
+
+        sessions = list_sessions(
+            self.conn,
+            self.secret,
+            older_tok,
+            now=self.t0 + timedelta(hours=1, minutes=5),
+        )
+        self.assertEqual(len(sessions), 2)
+        # Expired row was pruned from DB.
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+            2,
+        )
+        # Ordered by created_at descending (newer first).
+        self.assertGreater(sessions[0]["created_at"], sessions[1]["created_at"])
+        self.assertFalse(sessions[0]["is_current"])
+        self.assertTrue(sessions[1]["is_current"])
+
+        # Neither raw tokens nor stored hashes appear in the returned dicts.
+        serialized = str(sessions)
+        for tok in (expired_tok, older_tok, newer_tok):
+            tok_hash = hash_session_token(self.secret, tok)
+            self.assertNotIn(tok, serialized)
+            self.assertNotIn(tok_hash, serialized)
+            ref = session_ref_id(self.secret, tok_hash)
+            self.assertNotEqual(ref, tok)
+            self.assertNotEqual(ref, tok_hash)
+
+    def test_revoke_session_by_id_and_revoke_all_audited(self) -> None:
+        import aibot.panel.auth as auth_mod
+
+        tok1 = create_session(self.conn, self.secret, now=self.t0)
+        tok2 = create_session(self.conn, self.secret, now=self.t0 + timedelta(minutes=1))
+        tok3 = create_session(self.conn, self.secret, now=self.t0 + timedelta(minutes=2))
+
+        hash1 = hash_session_token(self.secret, tok1)
+        hash2 = hash_session_token(self.secret, tok2)
+        ref1 = session_ref_id(self.secret, hash1)
+        ref2 = session_ref_id(self.secret, hash2)
+
+        # Unknown session_id returns (False, False) and writes no audit row.
+        self.assertEqual(
+            revoke_session_by_id(
+                self.conn, self.secret, "nonexistent", current_token=tok1, now=self.t0
+            ),
+            (False, False),
+        )
+        # Raw stored token_hash must be rejected (only derived ref id is accepted).
+        self.assertEqual(
+            revoke_session_by_id(
+                self.conn, self.secret, hash1, current_token=tok1, now=self.t0
+            ),
+            (False, False),
+        )
+        self.assertEqual(
+            revoke_session_by_id(
+                self.conn, self.secret, hash2, current_token=tok1, now=self.t0
+            ),
+            (False, False),
+        )
+        self.assertTrue(validate_session(self.conn, self.secret, tok1, now=self.t0))
+        self.assertTrue(validate_session(self.conn, self.secret, tok2, now=self.t0))
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0], 0
+        )
+
+        # Revoke another session by derived ref id; loop scans all 3 rows with no early return.
+        with mock.patch.object(
+            auth_mod, "session_ref_id", wraps=auth_mod.session_ref_id
+        ) as wrapped_ref:
+            revoked, was_current = revoke_session_by_id(
+                self.conn, self.secret, ref2, current_token=tok1, now=self.t0
+            )
+            self.assertEqual(wrapped_ref.call_count, 3)
+        self.assertTrue(revoked)
+        self.assertFalse(was_current)
+        self.assertFalse(validate_session(self.conn, self.secret, tok2, now=self.t0))
+        self.assertTrue(validate_session(self.conn, self.secret, tok1, now=self.t0))
+
+        # Revoking an already-revoked session returns (False, False) and writes no extra audit row.
+        self.assertEqual(
+            revoke_session_by_id(
+                self.conn, self.secret, ref2, current_token=tok1, now=self.t0
+            ),
+            (False, False),
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'admin.session.revoke'"
+            ).fetchone()[0],
+            1,
+        )
+
+        # Revoke current session by derived ref id.
+        revoked_cur, was_cur = revoke_session_by_id(
+            self.conn, self.secret, ref1, current_token=tok1, now=self.t0
+        )
+        self.assertTrue(revoked_cur)
+        self.assertTrue(was_cur)
+        self.assertFalse(validate_session(self.conn, self.secret, tok1, now=self.t0))
+
+        # Insert an already-expired session alongside active tok3; revoke-all must prune first
+        # so sessions_revoked counts only active sessions (1, not 2).
+        expired_iso = (self.t0 - SESSION_IDLE_TTL - timedelta(minutes=5)).isoformat()
+        self.conn.execute(
+            "INSERT INTO admin_sessions (token_hash, created_at, last_seen_at, expires_at) "
+            "VALUES (?, ?, ?, ?)",
+            ("f" * 64, expired_iso, expired_iso, expired_iso),
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0], 2
+        )
+
+        count = revoke_all_sessions_audited(self.conn, actor=PANEL_ACTOR, now=self.t0)
+        self.assertEqual(count, 1)
+        self.assertFalse(validate_session(self.conn, self.secret, tok3, now=self.t0))
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0], 0
+        )
+
+        audit_rows = self.conn.execute(
+            "SELECT action, target, change_json FROM audit_log ORDER BY id ASC"
+        ).fetchall()
+        self.assertEqual(
+            [r["action"] for r in audit_rows],
+            ["admin.session.revoke", "admin.session.revoke", "admin.sessions.revoke_all"],
+        )
+        self.assertIn('"sessions_revoked": 1', audit_rows[2]["change_json"])
+        for row in audit_rows:
+            self.assertEqual(row["target"], "admin_sessions")
+            for tok in (tok1, tok2, tok3):
+                self.assertNotIn(tok, row["change_json"])
+                self.assertNotIn(hash_session_token(self.secret, tok), row["change_json"])
         self.assertEqual(session_cookie_name("dev"), SESSION_COOKIE_NAME)
         self.assertEqual(session_cookie_name("test"), SESSION_COOKIE_NAME)
+
+    def test_clear_login_failures_targets_only_named_account(self) -> None:
+        record_login_failure(self.conn, "127.0.0.1", SETTINGS_PASSWORD_ACCOUNT, now=self.t0)
+        record_login_failure(
+            self.conn, "127.0.0.1", SETTINGS_PASSWORD_ACCOUNT, now=self.t0 + timedelta(seconds=1)
+        )
+        record_login_failure(self.conn, "127.0.0.1", PANEL_ACTOR, now=self.t0)
+
+        removed = clear_login_failures(self.conn, SETTINGS_PASSWORD_ACCOUNT)
+        self.assertEqual(removed, 2)
+        self.assertEqual(
+            count_recent_failures(self.conn, SETTINGS_PASSWORD_ACCOUNT, now=self.t0), 0
+        )
+        self.assertEqual(count_recent_failures(self.conn, PANEL_ACTOR, now=self.t0), 1)
 
     def test_csrf_derivation_and_verify(self) -> None:
         tok = "a" * 64
