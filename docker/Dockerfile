@@ -9,9 +9,9 @@ RUN groupadd --gid 10001 appuser \
 
 WORKDIR /app
 
-COPY requirements-v2.txt ./
+COPY requirements.txt ./
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --no-compile -r requirements-v2.txt
+    pip install --no-compile -r requirements.txt
 
 COPY aibot/ ./aibot/
 COPY modules/ ./modules/

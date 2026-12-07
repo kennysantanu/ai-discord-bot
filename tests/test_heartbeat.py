@@ -25,12 +25,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _extract_healthcheck_script() -> str:
-    compose_text = (REPO_ROOT / "docker-compose.v2.yml").read_text(encoding="utf-8")
+    compose_text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     for line in compose_text.splitlines():
         stripped = line.strip()
         if stripped.startswith('"import datetime, os, sqlite3, sys;'):
             return json.loads(stripped)
-    raise AssertionError("healthcheck command not found in docker-compose.v2.yml")
+    raise AssertionError("healthcheck command not found in docker-compose.yml")
 
 
 def _make_fake_bot(

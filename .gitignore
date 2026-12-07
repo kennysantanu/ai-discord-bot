@@ -166,4 +166,4 @@ database/
 
 # Logs Volume
 logs/
-stack.env.v2
+stack.env
