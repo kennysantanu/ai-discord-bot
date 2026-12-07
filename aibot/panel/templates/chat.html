@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Arky chat · Bot Admin{% endblock %}
+{% block page_title %}Arky chat{% endblock %}
+{% block content %}
+<h1>Arky chat</h1>
+<p>Direct mentions reply in allowed channels and threads. Chat is {{ "on" if chat.enabled else "off" }}.</p>
+{% if error %}<div class="alert alert-error" role="alert">{{ error }}</div>{% endif %}
+<section class="card">
+  <h2>Provider settings</h2>
+  <p>Stored API key: <strong>{{ chat.key_status.value }}</strong>. Encryption file: {{ "ready" if chat.key_file_ready else "unavailable" }}.</p>
+  <form method="post" action="/chat" autocomplete="off">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="revision" value="{{ chat.revision }}">
+    <div class="form-group"><label><input type="checkbox" name="enabled"{% if chat.enabled %} checked{% endif %}> Enable model replies</label></div>
+    <div class="form-group"><label for="fallback_reply">Reply when off</label><textarea id="fallback_reply" name="fallback_reply" maxlength="2000" required>{{ chat.fallback_reply }}</textarea></div>
+    <div class="form-group"><label for="base_url">Chat Completions base URL</label><input id="base_url" name="base_url" type="url" maxlength="2048" value="{{ chat.base_url or '' }}" placeholder="https://provider.example/v1"></div>
+    <div class="form-group"><label for="model">Model</label><input id="model" name="model" maxlength="256" value="{{ chat.model or '' }}"></div>
+    <div class="form-group"><label for="api_key">Replacement API key</label><input id="api_key" name="api_key" type="password" maxlength="4096" autocomplete="new-password"></div>
+    <p>Leave the key blank to retain it for the same origin. Stored keys are never shown. An origin change requires a replacement or explicit clear.</p>
+    <div class="form-group"><label><input type="checkbox" name="clear_key"> Clear stored key and use keyless requests</label></div>
+    <p>Provider changes and enabling send a fixed verification prompt before saving. Every save invalidates replies still in progress.</p>
+    <button type="submit" class="btn btn-primary">Verify and save</button>
+  </form>
+</section>
+<form method="post" action="/chat">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="revision" value="{{ chat.revision }}">
+  <input type="hidden" name="action" value="disable">
+  <button type="submit" class="btn btn-secondary">Turn chat off</button>
+  <p>Turning chat off needs no provider connection or encryption file.</p>
+</form>
+{% endblock %}

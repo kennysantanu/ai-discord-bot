@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import hmac
+import ipaddress
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 VALID_ENVS = frozenset({"dev", "prod", "test"})
 VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
@@ -59,12 +61,111 @@ class Config:
     panel_host: str = "127.0.0.1"
     panel_port: int = 8080
     session_secret: Secret | None = field(default=None, repr=False)
+    chat_key_file: Path | None = None
+    chat_local_origin: str | None = None
+    chat_local_ip: str | None = None
 
 
 def _get_stripped(source: Mapping[str, str], key: str) -> str | None:
     if key not in source:
         return None
     return source[key].strip()
+
+
+def _parse_chat_local_policy(
+    raw_origin: str | None,
+    raw_ip: str | None,
+) -> tuple[str | None, str | None]:
+    origin_text = raw_origin or ""
+    ip_text = raw_ip or ""
+    if not origin_text and not ip_text:
+        return None, None
+    if not origin_text or not ip_text:
+        raise ConfigError(
+            "AIBOT_CHAT_LOCAL_ORIGIN and AIBOT_CHAT_LOCAL_IP must both be set together"
+        )
+
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in origin_text):
+        raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN must not contain whitespace or control characters")
+    if "?" in origin_text or "#" in origin_text:
+        raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN must not contain query or fragment")
+
+    try:
+        parsed = urlsplit(origin_text)
+    except ValueError:
+        raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN has an invalid host") from None
+    if parsed.scheme.lower() != "http":
+        raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN must use the http scheme")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN must not contain userinfo")
+    if parsed.path not in ("", "/"):
+        raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN must not contain a path")
+
+    raw_host = parsed.hostname
+    if (
+        not raw_host
+        or not parsed.netloc.isascii()
+        or "%" in raw_host
+        or raw_host.endswith(".")
+        or parsed.netloc.endswith(":")
+    ):
+        raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN has an invalid host")
+
+    try:
+        port = parsed.port if parsed.port is not None else 80
+    except ValueError as exc:
+        raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN has an invalid port") from exc
+    if not 1 <= port <= 65535:
+        raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN port must be in 1-65535")
+
+    try:
+        expected_ip = ipaddress.ip_address(ip_text)
+    except ValueError as exc:
+        raise ConfigError(f"AIBOT_CHAT_LOCAL_IP must be a valid IP address, got {ip_text!r}") from exc
+    if isinstance(expected_ip, ipaddress.IPv6Address) and expected_ip.ipv4_mapped is not None:
+        raise ConfigError("AIBOT_CHAT_LOCAL_IP must not be an IPv4-mapped IPv6 address")
+
+    try:
+        host_ip = ipaddress.ip_address(raw_host)
+    except ValueError:
+        host_ip = None
+
+    if host_ip is not None:
+        if isinstance(host_ip, ipaddress.IPv6Address) and host_ip.ipv4_mapped is not None:
+            raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN must not use an IPv4-mapped IPv6 address")
+        if host_ip != expected_ip:
+            raise ConfigError(
+                "AIBOT_CHAT_LOCAL_ORIGIN IP literal must match AIBOT_CHAT_LOCAL_IP"
+            )
+        canonical_host = (
+            f"[{host_ip.compressed}]"
+            if isinstance(host_ip, ipaddress.IPv6Address)
+            else host_ip.compressed
+        )
+    else:
+        ascii_host = raw_host.lower()
+        labels = ascii_host.split(".")
+        if not labels or len(ascii_host) > 253:
+            raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN has an invalid hostname")
+        for label in labels:
+            if (
+                not label
+                or len(label) > 63
+                or label.startswith("-")
+                or label.endswith("-")
+                or not all(ch.isalnum() or ch == "-" for ch in label)
+            ):
+                raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN has an invalid hostname")
+        final_label = labels[-1]
+        if final_label.isdigit() or (
+            final_label.startswith("0x")
+            and len(final_label) > 2
+            and all(ch in "0123456789abcdef" for ch in final_label[2:])
+        ):
+            raise ConfigError("AIBOT_CHAT_LOCAL_ORIGIN has an invalid hostname")
+        canonical_host = ascii_host
+
+    return f"http://{canonical_host}:{port}", expected_ip.compressed
 
 
 def load_config(
@@ -140,6 +241,16 @@ def load_config(
     raw_session_secret = _get_stripped(source, "AIBOT_SESSION_SECRET")
     session_secret = Secret(raw_session_secret) if raw_session_secret else None
 
+    raw_chat_key_file = _get_stripped(source, "AIBOT_CHAT_KEY_FILE")
+    chat_key_file = Path(raw_chat_key_file) if raw_chat_key_file else None
+
+    raw_local_origin = _get_stripped(source, "AIBOT_CHAT_LOCAL_ORIGIN")
+    raw_local_ip = _get_stripped(source, "AIBOT_CHAT_LOCAL_IP")
+    chat_local_origin, chat_local_ip = _parse_chat_local_policy(
+        raw_local_origin,
+        raw_local_ip,
+    )
+
     if require_bot:
         missing: list[str] = []
         if discord_token is None:
@@ -158,4 +269,7 @@ def load_config(
         panel_host=panel_host,
         panel_port=panel_port,
         session_secret=session_secret,
+        chat_key_file=chat_key_file,
+        chat_local_origin=chat_local_origin,
+        chat_local_ip=chat_local_ip,
     )

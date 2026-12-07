@@ -9,6 +9,41 @@ from aibot.core.config import Config, ConfigError, Secret, load_config
 
 
 class TestConfig(unittest.TestCase):
+    def test_chat_config_optional_secret_and_exact_local_policy(self):
+        cfg = load_config({"AIBOT_CHAT_KEY_FILE": "/does-not-exist/fixture.key"})
+        self.assertEqual(cfg.chat_key_file, Path("/does-not-exist/fixture.key"))
+        self.assertIsNone(cfg.chat_local_origin)
+        local = load_config({"AIBOT_CHAT_LOCAL_ORIGIN": "HTTP://LMSTUDIO.TEST:80/",
+                             "AIBOT_CHAT_LOCAL_IP": "127.0.0.1"})
+        self.assertEqual(local.chat_local_origin, "http://lmstudio.test:80")
+        self.assertEqual(local.chat_local_ip, "127.0.0.1")
+
+    def test_chat_local_policy_rejects_ambiguous_or_incomplete_configuration(self):
+        for origin, ip in [
+            ("http://lmstudio.test:1234", ""), ("", "127.0.0.1"),
+            ("https://lmstudio.test", "127.0.0.1"), ("http://[broken", "127.0.0.1"),
+            ("http://lmstudio.test:", "127.0.0.1"), ("http://127.1", "127.0.0.1"),
+            ("http://2130706433", "127.0.0.1"), ("http://0x7f000001", "127.0.0.1"),
+            ("http://user:pass@lmstudio.test", "127.0.0.1"),
+            ("http://lmstudio.test/v1", "127.0.0.1"),
+            ("http://lmstudio.test?x=1", "127.0.0.1"),
+            ("http://127.0.0.1:1234", "127.0.0.2"),
+            ("http://[::ffff:127.0.0.1]", "::ffff:127.0.0.1"),
+        ]:
+            with self.subTest(origin=origin):
+                with self.assertRaises(ConfigError):
+                    load_config({"AIBOT_CHAT_LOCAL_ORIGIN": origin, "AIBOT_CHAT_LOCAL_IP": ip})
+
+    def test_chat_local_origin_rejects_non_ascii_hosts_without_remapping(self):
+        for host in ("straße.example", "ς.example", "a\u200db.example", "a\u200cb.example", "café.example", "K.example"):
+            with self.subTest(host=host):
+                with self.assertRaises(ConfigError):
+                    load_config({"AIBOT_CHAT_LOCAL_ORIGIN": f"http://{host}:1234",
+                                 "AIBOT_CHAT_LOCAL_IP": "127.0.0.1"})
+        cfg = load_config({"AIBOT_CHAT_LOCAL_ORIGIN": "HTTP://XN--STRAE-OQA.EXAMPLE:1234/",
+                           "AIBOT_CHAT_LOCAL_IP": "127.0.0.1"})
+        self.assertEqual(cfg.chat_local_origin, "http://xn--strae-oqa.example:1234")
+
     def test_defaults(self) -> None:
         cfg = load_config({})
         self.assertEqual(cfg.env, "dev")

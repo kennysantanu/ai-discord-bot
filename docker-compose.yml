@@ -11,6 +11,9 @@ services:
       AIBOT_ENV: ${AIBOT_ENV:-prod}
       AIBOT_LOG_LEVEL: ${AIBOT_LOG_LEVEL:-INFO}
       DEADLOCK_API_KEY: ${DEADLOCK_API_KEY:-}
+      AIBOT_CHAT_KEY_FILE: ${AIBOT_CHAT_KEY_FILE:-}
+      AIBOT_CHAT_LOCAL_ORIGIN: ${AIBOT_CHAT_LOCAL_ORIGIN:-}
+      AIBOT_CHAT_LOCAL_IP: ${AIBOT_CHAT_LOCAL_IP:-}
     volumes:
       - aibot-data:/app/data
     restart: unless-stopped
@@ -38,6 +41,9 @@ services:
       AIBOT_ENV: ${AIBOT_ENV:-prod}
       AIBOT_LOG_LEVEL: ${AIBOT_LOG_LEVEL:-INFO}
       AIBOT_SESSION_SECRET: ${AIBOT_SESSION_SECRET:-}
+      AIBOT_CHAT_KEY_FILE: ${AIBOT_CHAT_KEY_FILE:-}
+      AIBOT_CHAT_LOCAL_ORIGIN: ${AIBOT_CHAT_LOCAL_ORIGIN:-}
+      AIBOT_CHAT_LOCAL_IP: ${AIBOT_CHAT_LOCAL_IP:-}
       # Listen on all container interfaces so Docker's loopback port map reaches uvicorn.
       AIBOT_PANEL_HOST: "0.0.0.0"
       AIBOT_PANEL_PORT: ${AIBOT_PANEL_PORT:-8080}

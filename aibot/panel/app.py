@@ -26,6 +26,18 @@ from starlette.concurrency import run_in_threadpool
 
 from aibot.core import registry
 from aibot.core.config import Config
+from aibot.core.chat_provider import ChatProvider, ChatProviderError
+from aibot.core.chat_settings import (
+    ChatSettingsConflictError,
+    ChatSettingsError,
+    ChatSettingsUpdate,
+    KeyAction,
+    commit_chat_settings_update,
+    disable_chat_settings,
+    load_chat_settings_row,
+    load_chat_settings_view,
+    prepare_chat_settings_update,
+)
 from aibot.core.db import connect, transaction
 from aibot.core.logging import get_logger
 from aibot.core.migrate import MigrationError, current_version, latest_migration_version
@@ -983,6 +995,7 @@ def create_app(
     style_css_bytes = STYLE_CSS_PATH.read_bytes()
     app_js_bytes = APP_JS_PATH.read_bytes()
     settings_js_bytes = SETTINGS_JS_PATH.read_bytes()
+    chat_provider = ChatProvider(config)
 
     jinja_env = jinja2.Environment(
         loader=jinja2.FileSystemLoader(str(TEMPLATES_DIR)),
@@ -995,6 +1008,7 @@ def create_app(
         try:
             yield
         finally:
+            await app.state.chat_provider.close()
             if owned_conn:
                 with db_lock:
                     active_conn.close()
@@ -1009,6 +1023,7 @@ def create_app(
     app.state.db_conn = active_conn
     app.state.db_lock = db_lock
     app.state.login_lock = login_lock
+    app.state.chat_provider = chat_provider
 
     # Middleware execution order (outermost -> innermost):
     # RequestLogAndHeaders -> BodyLimit -> Auth -> Router
@@ -1981,6 +1996,69 @@ def create_app(
             "audit.html",
             _template_ctx(request, load_error=False, retry_url="/audit", **audit_ctx),
         )
+
+    def _chat_page(request: Request, *, error: str | None = None,
+                   status_code: int = 200) -> Response:
+        try:
+            with db_lock:
+                settings = load_chat_settings_view(active_conn, key_file=config.chat_key_file)
+        except (ChatSettingsError, sqlite3.Error):
+            return PlainTextResponse("Chat settings unavailable.", status_code=503)
+        return templates.TemplateResponse(
+            request, "chat.html", _template_ctx(request, chat=settings, error=error),
+            status_code=status_code,
+        )
+
+    @app.get("/chat")
+    async def chat_get(request: Request) -> Response:
+        return _chat_page(request)
+
+    @app.post("/chat")
+    async def chat_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            revision = int(str(form.get("revision", "")))
+            if form.get("action") == "disable":
+                with db_lock:
+                    disable_chat_settings(active_conn, expected_revision=revision, actor=PANEL_ACTOR)
+            else:
+                raw_key = form.get("api_key", "")
+                if not isinstance(raw_key, str):
+                    raise ValueError()
+                clear = form.get("clear_key") == "on"
+                if clear and raw_key.strip():
+                    raise ValueError()
+                key_action = KeyAction.CLEAR if clear else (
+                    KeyAction.REPLACE if raw_key.strip() else KeyAction.RETAIN
+                )
+                update = ChatSettingsUpdate(
+                    expected_revision=revision, enabled=form.get("enabled") == "on",
+                    fallback_reply=form.get("fallback_reply", ""),
+                    base_url=form.get("base_url"), model=form.get("model"),
+                    key_action=key_action, api_key=raw_key if key_action == KeyAction.REPLACE else None,
+                )
+                with db_lock:
+                    current = load_chat_settings_row(active_conn)
+                prepared = prepare_chat_settings_update(current, update, key_file=config.chat_key_file)
+                if prepared.requires_probe:
+                    await app.state.chat_provider.probe(
+                        prepared.base_url, prepared.model, prepared.probe_api_key,
+                    )
+                with db_lock:
+                    commit_chat_settings_update(active_conn, prepared, actor=PANEL_ACTOR)
+        except ChatSettingsConflictError:
+            return _chat_page(request, error="Settings changed. Reload and try again.", status_code=409)
+        except ChatProviderError as exc:
+            logger.warning("chat verification failed", extra={"category": exc.category})
+            return _chat_page(request, error="Provider verification failed. Settings were not saved.", status_code=400)
+        except (ChatSettingsError, ValueError, TypeError):
+            return _chat_page(request, error="Invalid settings. Check the fields. Replace or clear an unreadable key before enabling or changing provider.", status_code=400)
+        except sqlite3.Error:
+            return PlainTextResponse("Chat settings unavailable.", status_code=503)
+        return RedirectResponse("/chat", status_code=303)
 
     @app.get("/settings")
     async def settings_get(request: Request) -> Response:
