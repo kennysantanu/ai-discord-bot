@@ -8,15 +8,19 @@ import unittest
 
 from aibot.core.character_cards import CharacterCardRecord, normalize_character_card
 from aibot.core.chat_prompt import (
+    AFTER_LORE_SECTION_HEADER,
+    BEFORE_LORE_SECTION_HEADER,
     CARD_APPLICATION_INSTRUCTION,
     CONTENT_TOKEN_OVERHEAD,
     CONTEXT_AVAILABLE_INSTRUCTION,
     CONTEXT_UNAVAILABLE_INSTRUCTION,
     DEFAULT_CHAR_NAME,
     DEFAULT_USER_NAME,
+    MAX_LORE_BUDGET_BYTES,
     MAX_MANDATORY_SYSTEM_BYTES,
     TRANSCRIPT_SECTION_FOOTER,
     TRANSCRIPT_SECTION_HEADER,
+    LoreSelection,
     MacroNames,
     ResolvedProfile,
     TranscriptRecord,
@@ -30,10 +34,12 @@ from aibot.core.chat_prompt import (
     estimate_usable_content_bytes,
     expand_macros,
     fits_two_message_budget,
+    lore_budget_bytes,
     resolve_profile,
     sanitize_char_name,
     sanitize_user_name,
     select_context,
+    select_lore,
 )
 from aibot.core.chat_provider import (
     ChatMessage,
@@ -747,7 +753,7 @@ class TestChannelContextTranscriptAndBudgets(unittest.TestCase):
         self.assertIn('source "bot"', sys_text)
         self.assertIn("another profile", sys_text)
         self.assertIn("display labels", sys_text)
-        self.assertNotIn("lore", sys_text.lower())
+        self.assertIn("any speaker can trigger card lore", sys_text.lower())
 
         # Canonical order: examples -> transcript header -> lines -> closing delimiter -> reply guidance.
         examples_idx = sys_text.index("Example dialogue:\n")
@@ -1005,6 +1011,763 @@ class TestChannelContextTranscriptAndBudgets(unittest.TestCase):
         self.assertEqual([r.text for r in admitted], ["newest fits"])
         self.assertEqual(len(lines), 1)
         self.assertNotIn("tiny older", lines[0])
+
+
+def _lore_entry(
+    *,
+    keys: list[str] | None = None,
+    secondary_keys: list[str] | None = None,
+    content: str = "Lore entry content.",
+    enabled: bool = True,
+    constant: bool = False,
+    selective: bool = False,
+    selective_logic: str = "AND_ANY",
+    case_sensitive: bool = False,
+    match_whole_words: bool = False,
+    scan_depth: int = 2,
+    use_probability: bool = True,
+    probability: int | float = 100,
+    position: str = "after_char",
+    insertion_order: int | float = 10,
+) -> dict[str, object]:
+    return {
+        "keys": ["alpha"] if keys is None else keys,
+        "secondary_keys": [] if secondary_keys is None else secondary_keys,
+        "content": content,
+        "enabled": enabled,
+        "constant": constant,
+        "selective": selective,
+        "selective_logic": selective_logic,
+        "case_sensitive": case_sensitive,
+        "match_whole_words": match_whole_words,
+        "scan_depth": scan_depth,
+        "use_probability": use_probability,
+        "probability": probability,
+        "position": position,
+        "insertion_order": insertion_order,
+    }
+
+
+def _make_lore_card(
+    lore_entries: list[dict[str, object]],
+    *,
+    card_id: int = 1,
+    name: str = "Brass Librarian",
+    description: str = "Keeper of the clockwork archive for {{user}}.",
+    personality: str = "Methodical and dry-witted.",
+    scenario: str = "Quiet reading room beneath the bell tower.",
+    system_prompt: str = "Stay grounded as {{char}}. Keep {{original}} literal.",
+    post_history_instructions: str = "Reply briefly to {{user}} as {{char}}.",
+    mes_example: str = "<START>\n{{user}}: Any maps?\n{{char}}: Shelf four, {{user}}.",
+) -> CharacterCardRecord:
+    base = _make_card_record(
+        card_id=card_id,
+        name=name,
+        description=description,
+        personality=personality,
+        scenario=scenario,
+        system_prompt=system_prompt,
+        post_history_instructions=post_history_instructions,
+        mes_example=mes_example,
+    )
+    defn = dict(base.definition)
+    defn["lore_entries"] = lore_entries
+    return CharacterCardRecord(
+        id=base.id,
+        name=base.name,
+        source_spec=base.source_spec,
+        normalizer_version=base.normalizer_version,
+        definition=defn,
+        definition_json=json.dumps(defn, ensure_ascii=False),
+        import_hash=base.import_hash,
+        created_at=base.created_at,
+        assignment_count=base.assignment_count,
+    )
+
+
+class TestEmbeddedLoreActivation(unittest.TestCase):
+    def test_snapshot_both_positions_canonical_section_order_tied_order_and_single_emission(self) -> None:
+        lore_entries = [
+            # Tied insertion_order=20 in before_char (source 0 before source 1)
+            _lore_entry(
+                keys=["vault", "clock"],
+                content="Before tied first for {{user}}.",
+                position="before_char",
+                insertion_order=20,
+            ),
+            _lore_entry(
+                keys=["vault"],
+                content="Before tied second as {{char}}.",
+                position="before_char",
+                insertion_order=20,
+            ),
+            # Lower insertion_order=5 in before_char emits BEFORE order=20
+            _lore_entry(
+                keys=["vault"],
+                content="Before earliest order.",
+                position="before_char",
+                insertion_order=5,
+            ),
+            # Higher insertion_order=40 in after_char emits AFTER order=15
+            _lore_entry(
+                keys=["clock"],
+                content="After later order.",
+                position="after_char",
+                insertion_order=40,
+            ),
+            # Tied insertion_order=15 in after_char
+            _lore_entry(
+                keys=["lantern"],
+                content="After tied first.",
+                position="after_char",
+                insertion_order=15,
+            ),
+            _lore_entry(
+                keys=["lantern"],
+                content="After tied second.",
+                position="after_char",
+                insertion_order=15,
+            ),
+        ]
+        card = _make_lore_card(lore_entries)
+        profile = ResolvedProfile(is_builtin=False, card=card, card_id=card.id, source="default")
+        # Both "vault" and "clock" appear in current AND ambient; entry 0 matches both keys twice -> emitted ONCE.
+        history = (
+            TranscriptRecord(source="member", speaker="Bob", text="Bring a lantern to the vault clock."),
+        )
+        assembled = assemble_prompt(
+            profile=profile,
+            user_text="Inspect the vault clock.",
+            author_name="Alice",
+            context_tokens=DEFAULT_CONTEXT_TOKENS,
+            context_messages=5,
+            history_records=history,
+        )
+
+        expected_system = (
+            f"{CONTEXT_AVAILABLE_INSTRUCTION}\n\n"
+            "Assistant: Brass Librarian\n\n"
+            "System guidance:\n"
+            "Stay grounded as Brass Librarian. Keep {{original}} literal.\n\n"
+            f"{BEFORE_LORE_SECTION_HEADER}\n"
+            "Before earliest order.\n\n"
+            "Before tied first for Alice.\n\n"
+            "Before tied second as Brass Librarian.\n\n"
+            "Description:\n"
+            "Keeper of the clockwork archive for Alice.\n\n"
+            "Personality:\n"
+            "Methodical and dry-witted.\n\n"
+            "Scenario:\n"
+            "Quiet reading room beneath the bell tower.\n\n"
+            f"{AFTER_LORE_SECTION_HEADER}\n"
+            "After tied first.\n\n"
+            "After tied second.\n\n"
+            "After later order.\n\n"
+            "Example dialogue:\n"
+            "Alice: Any maps?\n"
+            "Brass Librarian: Shelf four, Alice.\n\n"
+            f"{TRANSCRIPT_SECTION_HEADER}\n"
+            '{"source":"member","speaker":"Bob","text":"Bring a lantern to the vault clock."}\n'
+            f"{TRANSCRIPT_SECTION_FOOTER}\n\n"
+            "Reply guidance:\n"
+            "Reply briefly to Alice as Brass Librarian."
+        )
+        self.assertEqual([m.role for m in assembled.messages], ["system", "user"])
+        self.assertEqual(assembled.messages[0].content, expected_system)
+        self.assertEqual(assembled.messages[1].content, "Alice: Inspect the vault clock.")
+        self.assertEqual(assembled.messages[0].content.count("Before tied first for Alice."), 1)
+        self.assertEqual(assembled.admitted_lore, 6)
+        self.assertEqual(assembled.skipped_lore, 0)
+        self.assertGreater(assembled.lore_bytes, 0)
+        self.assertLessEqual(assembled.lore_bytes, lore_budget_bytes(DEFAULT_CONTEXT_TOKENS))
+        self.assertLessEqual(assembled.total_bytes, MAX_MESSAGE_BYTES)
+        self.assertLessEqual(assembled.estimated_tokens, DEFAULT_CONTEXT_TOKENS - 1024)
+
+    def test_disabled_constants_selective_gate_and_all_four_secondary_conditions(self) -> None:
+        mandatory = _build_mandatory_system_text("Archivist")
+        names = MacroNames(char="Archivist", user="Alice")
+
+        def run(entries: list[dict[str, object]], current: str, history: tuple[TranscriptRecord, ...] = ()) -> tuple[str, ...]:
+            sel = select_lore(
+                entries,
+                current_user_text=current,
+                retained_history_newest_first=history,
+                names=names,
+                mandatory_system=mandatory,
+                fields={},
+                user_content=current,
+                context_tokens=DEFAULT_CONTEXT_TOKENS,
+            )
+            return sel.after_char
+
+        # Disabled entries (keyword and constant) are ignored; enabled constant activates without keys even at scan_depth=0.
+        entries = [
+            _lore_entry(keys=["comet"], content="disabled-key", enabled=False, insertion_order=1),
+            _lore_entry(keys=[], content="disabled-const", enabled=False, constant=True, insertion_order=2),
+            _lore_entry(
+                keys=[],
+                secondary_keys=["missing"],
+                content="enabled-const",
+                enabled=True,
+                constant=True,
+                selective=True,
+                selective_logic="AND_ALL",
+                scan_depth=0,
+                insertion_order=3,
+            ),
+            # selective=False with nonempty secondary_keys ignores secondary_keys.
+            _lore_entry(
+                keys=["comet"],
+                secondary_keys=["absent"],
+                content="selective-off",
+                selective=False,
+                selective_logic="AND_ALL",
+                insertion_order=4,
+            ),
+            # selective=True with empty secondary_keys ignores secondary check.
+            _lore_entry(
+                keys=["comet"],
+                secondary_keys=[],
+                content="selective-empty-sec",
+                selective=True,
+                selective_logic="AND_ANY",
+                insertion_order=5,
+            ),
+        ]
+        self.assertEqual(
+            run(entries, "Look at the comet."),
+            ("enabled-const", "selective-off", "selective-empty-sec"),
+        )
+        # Without primary match, only enabled constant activates.
+        self.assertEqual(run(entries, "Quiet sky."), ("enabled-const",))
+
+        # Truth table for all four selective_logic values over 0, 1, and 2 secondary matches.
+        logic_entries = [
+            _lore_entry(
+                keys=["star"],
+                secondary_keys=["north", "south"],
+                content=logic,
+                selective=True,
+                selective_logic=logic,
+                insertion_order=idx,
+            )
+            for idx, logic in enumerate(("AND_ANY", "AND_ALL", "NOT_ANY", "NOT_ALL"), start=1)
+        ]
+        # 0 secondary keys match
+        self.assertEqual(run(logic_entries, "star only"), ("NOT_ANY", "NOT_ALL"))
+        # 1 secondary key matches
+        self.assertEqual(run(logic_entries, "star north"), ("AND_ANY", "NOT_ALL"))
+        # All 2 secondary keys match (across current message + retained ambient message!)
+        self.assertEqual(
+            run(
+                logic_entries,
+                "star north",
+                history=(TranscriptRecord(source="member", speaker="Bob", text="towards south"),),
+            ),
+            ("AND_ANY", "AND_ALL"),
+        )
+        # Without primary match, NOT_ANY and NOT_ALL still do not activate.
+        self.assertEqual(run(logic_entries, "neither keyword"), ())
+
+    def test_case_sensitive_whole_word_unicode_and_literal_phrase_matching(self) -> None:
+        mandatory = _build_mandatory_system_text("Archivist")
+        names = MacroNames(char="Archivist", user="Alice")
+
+        def run(entries: list[dict[str, object]], current: str, history: tuple[TranscriptRecord, ...] = ()) -> tuple[str, ...]:
+            sel = select_lore(
+                entries,
+                current_user_text=current,
+                retained_history_newest_first=history,
+                names=names,
+                mandatory_system=mandatory,
+                fields={},
+                user_content=current,
+                context_tokens=DEFAULT_CONTEXT_TOKENS,
+            )
+            return sel.after_char
+
+        # Unicode case folding vs case_sensitive.
+        case_entries = [
+            _lore_entry(keys=["Straße"], content="fold-eszett", case_sensitive=False, insertion_order=1),
+            _lore_entry(keys=["Straße"], content="exact-eszett", case_sensitive=True, insertion_order=2),
+            _lore_entry(keys=["Café"], content="fold-accent", case_sensitive=False, insertion_order=3),
+            _lore_entry(keys=["Café"], content="exact-accent", case_sensitive=True, insertion_order=4),
+        ]
+        self.assertEqual(run(case_entries, "die strasse zum café"), ("fold-eszett", "fold-accent"))
+        self.assertEqual(
+            run(case_entries, "Die Straße zum Café"),
+            ("fold-eszett", "exact-eszett", "fold-accent", "exact-accent"),
+        )
+
+        # Single-token match_whole_words requires Unicode letter/number/_ boundaries.
+        ww_cat = [_lore_entry(keys=["cat"], content="cat-hit", match_whole_words=True)]
+        for non_match in ("catalog", "scatter", "cat_1", "_cat", "cat2", "caté", "語cat"):
+            with self.subTest(non_match=non_match):
+                self.assertEqual(run(ww_cat, non_match), ())
+        for match_text in ("cat", "the cat!", "(cat)", "scatter cat", "CAT.", "🦊cat🦊"):
+            with self.subTest(match_text=match_text):
+                self.assertEqual(run(ww_cat, match_text), ("cat-hit",))
+
+        # Unicode word + non-word punctuation single token with match_whole_words.
+        ww_special = [
+            _lore_entry(keys=["café"], content="cafe-hit", match_whole_words=True, insertion_order=1),
+            _lore_entry(keys=["C++"], content="cpp-hit", match_whole_words=True, insertion_order=2),
+            _lore_entry(keys=["straße"], content="strasse-hit", match_whole_words=True, insertion_order=3),
+        ]
+        self.assertEqual(run(ww_special, "cafés C++20 myC++ Straßen"), ())
+        self.assertEqual(
+            run(ww_special, "le café! Use C++ daily on Die Straße!"),
+            ("cafe-hit", "cpp-hit", "strasse-hit"),
+        )
+
+        # Whitespace-containing key is a literal phrase even with match_whole_words=True,
+        # and must fit wholly within one message (never across two messages).
+        phrase_entries = [
+            _lore_entry(
+                keys=["Dr. Watson"],
+                content="phrase-hit",
+                match_whole_words=True,
+                insertion_order=1,
+            ),
+            _lore_entry(
+                keys=["colou?r"],
+                content="literal-meta",
+                match_whole_words=False,
+                insertion_order=2,
+            ),
+        ]
+        self.assertEqual(run(phrase_entries, "Ask Dr. Watsonian about color."), ("phrase-hit",))
+        self.assertEqual(run(phrase_entries, "Check colou?r literally."), ("literal-meta",))
+        # Key split across current and ambient message must NOT match.
+        self.assertEqual(
+            run(
+                phrase_entries,
+                "Watson is here",
+                history=(TranscriptRecord(source="member", speaker="Bob", text="Call Dr."),),
+            ),
+            (),
+        )
+
+    def test_scan_depths_clipped_current_dropped_ambient_and_framing_isolation(self) -> None:
+        # 1. Scan depth 0, 1, 2 (default), 3, 4 including other members and bot prior text.
+        depth_entries = [
+            _lore_entry(keys=["m0"], content="d0-key", scan_depth=0, insertion_order=1),
+            _lore_entry(keys=[], content="d0-const", constant=True, scan_depth=0, insertion_order=2),
+            _lore_entry(keys=["m1"], content="d1-needs-ambient", scan_depth=1, insertion_order=3),
+            _lore_entry(keys=["m1"], content="d2-hits-m1", scan_depth=2, insertion_order=4),
+            _lore_entry(keys=["m2"], content="d2-misses-m2", scan_depth=2, insertion_order=5),
+            _lore_entry(keys=["m2"], content="d3-hits-bot", scan_depth=3, insertion_order=6),
+            _lore_entry(keys=["m3"], content="d4-hits-m3", scan_depth=4, insertion_order=7),
+        ]
+        card = _make_lore_card(depth_entries, description="", personality="", scenario="", system_prompt="", post_history_instructions="", mes_example="")
+        profile = ResolvedProfile(is_builtin=False, card=card, card_id=card.id)
+        history_newest_first = (
+            TranscriptRecord(source="member", speaker="Bob", text="ambient m1"),
+            TranscriptRecord(source="bot", speaker="Archivist", text="bot prior m2"),
+            TranscriptRecord(source="member", speaker="Cara", text="older m3"),
+        )
+        assembled = assemble_prompt(
+            profile=profile,
+            user_text="current m0",
+            author_name="Alice",
+            context_tokens=DEFAULT_CONTEXT_TOKENS,
+            context_messages=5,
+            history_records=history_newest_first,
+        )
+        sys_text = assembled.messages[0].content
+        self.assertNotIn("d0-key", sys_text)
+        self.assertIn("d0-const", sys_text)
+        self.assertNotIn("d1-needs-ambient", sys_text)
+        self.assertIn("d2-hits-m1", sys_text)
+        self.assertNotIn("d2-misses-m2", sys_text)
+        self.assertIn("d3-hits-bot", sys_text)
+        self.assertIn("d4-hits-m3", sys_text)
+
+        # 2. Key only in a dropped ambient message (history budget overflow at 2048) CANNOT activate lore.
+        drop_card = _make_lore_card(
+            [
+                _lore_entry(keys=["kept_key"], content="kept-lore", scan_depth=4, insertion_order=1),
+                _lore_entry(keys=["dropped_key"], content="dropped-lore", scan_depth=4, insertion_order=2),
+            ],
+            description="",
+            personality="",
+            scenario="",
+            system_prompt="",
+            post_history_instructions="",
+            mes_example="",
+        )
+        drop_profile = ResolvedProfile(is_builtin=False, card=drop_card, card_id=drop_card.id)
+        drop_history = (
+            TranscriptRecord(source="member", speaker="Bob", text="newest has kept_key"),
+            TranscriptRecord(source="member", speaker="Cara", text="dropped_key " + ("X" * 1800)),
+        )
+        drop_assembled = assemble_prompt(
+            profile=drop_profile,
+            user_text="hello",
+            author_name="Alice",
+            context_tokens=MIN_CONTEXT_TOKENS,
+            context_messages=5,
+            history_records=drop_history,
+        )
+        self.assertEqual(drop_assembled.admitted_history, 1)
+        self.assertEqual(drop_assembled.skipped_history, 1)
+        self.assertIn("kept-lore", drop_assembled.messages[0].content)
+        self.assertNotIn("dropped-lore", drop_assembled.messages[0].content)
+
+        # Also when context_messages=0, ambient records passed in are not retained and cannot activate lore.
+        off_assembled = assemble_prompt(
+            profile=drop_profile,
+            user_text="hello",
+            author_name="Alice",
+            context_tokens=DEFAULT_CONTEXT_TOKENS,
+            context_messages=0,
+            history_records=drop_history,
+        )
+        self.assertNotIn("kept-lore", off_assembled.messages[0].content)
+        self.assertNotIn("dropped-lore", off_assembled.messages[0].content)
+
+        # 3. Key only in clipped current text (4,000-char cap AND Step 1 budget clip) CANNOT activate lore.
+        clip_card = _make_lore_card(
+            [_lore_entry(keys=["secret_tail"], content="tail-lore", scan_depth=2)],
+            description="",
+            personality="",
+            scenario="",
+            system_prompt="",
+            post_history_instructions="",
+            mes_example="",
+        )
+        clip_profile = ResolvedProfile(is_builtin=False, card=clip_card, card_id=clip_card.id)
+        # 4,000-code-point cap clips tail at MAX_CONTEXT_TOKENS
+        clipped_4k = assemble_prompt(
+            profile=clip_profile,
+            user_text=("a" * 4000) + " secret_tail",
+            author_name="Alice",
+            context_tokens=MAX_CONTEXT_TOKENS,
+        )
+        self.assertTrue(clipped_4k.user_truncated)
+        self.assertNotIn("secret_tail", clipped_4k.messages[1].content)
+        self.assertNotIn("tail-lore", clipped_4k.messages[0].content)
+
+        # Budget clip at MIN_CONTEXT_TOKENS (2048) clips tail before 2000 bytes
+        clipped_budget = assemble_prompt(
+            profile=clip_profile,
+            user_text=("b" * 1900) + " secret_tail",
+            author_name="Alice",
+            context_tokens=MIN_CONTEXT_TOKENS,
+        )
+        self.assertTrue(clipped_budget.user_truncated)
+        self.assertNotIn("secret_tail", clipped_budget.messages[1].content)
+        self.assertNotIn("tail-lore", clipped_budget.messages[0].content)
+
+        # 4. Speaker names and JSON transcript framing alone CANNOT activate keys.
+        framing_card = _make_lore_card(
+            [
+                _lore_entry(keys=["source"], content="hit-source", scan_depth=4, insertion_order=1),
+                _lore_entry(keys=["speaker"], content="hit-speaker", scan_depth=4, insertion_order=2),
+                _lore_entry(keys=["member"], content="hit-member", scan_depth=4, insertion_order=3),
+                _lore_entry(keys=["VaultKeeper"], content="hit-author-name", scan_depth=4, insertion_order=4),
+                _lore_entry(keys=["SignalBot"], content="hit-ambient-speaker", scan_depth=4, insertion_order=5),
+            ],
+            description="",
+            personality="",
+            scenario="",
+            system_prompt="",
+            post_history_instructions="",
+            mes_example="",
+        )
+        framing_profile = ResolvedProfile(is_builtin=False, card=framing_card, card_id=framing_card.id)
+        framing_assembled = assemble_prompt(
+            profile=framing_profile,
+            user_text="plain question",
+            author_name="VaultKeeper",
+            context_tokens=DEFAULT_CONTEXT_TOKENS,
+            context_messages=5,
+            history_records=(
+                TranscriptRecord(source="member", speaker="SignalBot", text="plain ambient line"),
+            ),
+        )
+        self.assertEqual(framing_assembled.admitted_lore, 0)
+        self.assertNotIn(BEFORE_LORE_SECTION_HEADER, framing_assembled.messages[0].content)
+        self.assertNotIn(AFTER_LORE_SECTION_HEADER, framing_assembled.messages[0].content)
+
+    def test_certainty_defaults_and_defensive_probability_guard(self) -> None:
+        mandatory = _build_mandatory_system_text("Archivist")
+        names = MacroNames(char="Archivist", user="Alice")
+        entries: list[dict[str, object]] = [
+            _lore_entry(keys=["go"], content="prob-100", use_probability=True, probability=100, insertion_order=1),
+            _lore_entry(keys=["go"], content="prob-off-35", use_probability=False, probability=35, insertion_order=2),
+            # Omitted probability fields default to certain (True, 100).
+            {
+                "keys": ["go"],
+                "secondary_keys": [],
+                "content": "prob-omitted",
+                "enabled": True,
+                "constant": False,
+                "selective": False,
+                "selective_logic": "AND_ANY",
+                "case_sensitive": False,
+                "match_whole_words": False,
+                "scan_depth": 2,
+                "position": "after_char",
+                "insertion_order": 3,
+            },
+            # Defensive guard: probabilistic entry never rolls or activates at runtime.
+            _lore_entry(keys=["go"], content="prob-roll-50", use_probability=True, probability=50, insertion_order=4),
+        ]
+        sel = select_lore(
+            entries,
+            current_user_text="go now",
+            names=names,
+            mandatory_system=mandatory,
+            fields={},
+            user_content="go now",
+            context_tokens=DEFAULT_CONTEXT_TOKENS,
+        )
+        self.assertEqual(sel.after_char, ("prob-100", "prob-off-35", "prob-omitted"))
+
+    def test_larger_candidate_skipped_so_smaller_fits_and_priority_ordering(self) -> None:
+        # 1. Under the 200-byte lore cap at 2048:
+        #    order=100 (220 bytes) overflows -> skipped;
+        #    order=50 (source 1, 90 bytes) fits;
+        #    order=50 (source 2, 95 bytes) overflows remaining cap -> skipped;
+        #    order=10 (60 bytes) fits!
+        #    Emitted in ascending order: order=10 before order=50.
+        entries = [
+            _lore_entry(keys=["go"], content="H" * 220, position="after_char", insertion_order=100),
+            _lore_entry(keys=["go"], content="M1-" + ("a" * 87), position="after_char", insertion_order=50),
+            _lore_entry(keys=["go"], content="M2-" + ("b" * 92), position="after_char", insertion_order=50),
+            _lore_entry(keys=["go"], content="L-" + ("c" * 58), position="after_char", insertion_order=10),
+        ]
+        card = _make_lore_card(
+            entries,
+            description="",
+            personality="",
+            scenario="",
+            system_prompt="",
+            post_history_instructions="",
+            mes_example="",
+        )
+        profile = ResolvedProfile(is_builtin=False, card=card, card_id=card.id)
+        assembled = assemble_prompt(
+            profile=profile,
+            user_text="go",
+            author_name="Alice",
+            context_tokens=MIN_CONTEXT_TOKENS,
+        )
+        sys_text = assembled.messages[0].content
+        self.assertEqual(assembled.admitted_lore, 2)
+        self.assertEqual(assembled.skipped_lore, 2)
+        self.assertLessEqual(assembled.lore_bytes, 200)
+        self.assertNotIn("H" * 220, sys_text)
+        self.assertNotIn("M2-", sys_text)
+        # Ascending emission order: L- before M1-
+        self.assertLess(sys_text.index("L-"), sys_text.index("M1-"))
+
+        # 2. Tight remaining request budget (< lore_cap=609 at 4096):
+        #    Fill static main_guidance so only ~140 bytes remain in the request budget.
+        #    A 300-byte lore entry is within the 609-byte lore cap, yet exceeds remaining
+        #    request limits -> skipped; a 60-byte entry fits and stays within both limits!
+        mandatory = _build_mandatory_system_text("Brass Librarian")
+        user_msg = "go"
+        # At 4096, even ceiling = 6096. U=2 (1 token) -> S <= 6094.
+        # Reserve ~140 bytes of S for lore: main_guidance target total S = 5954.
+        main_prefix = utf8_byte_length(mandatory + "\n\nSystem guidance:\n")
+        main_len = 5954 - main_prefix
+        tight_card = _make_lore_card(
+            [
+                _lore_entry(keys=["go"], content="B" * 300, position="before_char", insertion_order=100),
+                _lore_entry(keys=["go"], content="S" * 60, position="before_char", insertion_order=10),
+            ],
+            system_prompt="G" * main_len,
+            description="",
+            personality="",
+            scenario="",
+            post_history_instructions="",
+            mes_example="",
+        )
+        tight_profile = ResolvedProfile(is_builtin=False, card=tight_card, card_id=tight_card.id)
+        tight_assembled = assemble_prompt(
+            profile=tight_profile,
+            user_text=user_msg,
+            author_name="Alice",
+            context_tokens=DEFAULT_CONTEXT_TOKENS,
+        )
+        self.assertEqual(tight_assembled.admitted_lore, 1)
+        self.assertEqual(tight_assembled.skipped_lore, 1)
+        self.assertNotIn("B" * 300, tight_assembled.messages[0].content)
+        self.assertIn("S" * 60, tight_assembled.messages[0].content)
+        self.assertLessEqual(tight_assembled.total_bytes, MAX_MESSAGE_BYTES)
+        self.assertLessEqual(tight_assembled.estimated_tokens, DEFAULT_CONTEXT_TOKENS - 1024)
+        self.assertTrue(
+            fits_two_message_budget(
+                tight_assembled.messages[0].content,
+                tight_assembled.messages[1].content,
+                DEFAULT_CONTEXT_TOKENS,
+            )
+        )
+
+    def test_macro_expansion_changes_rendered_size_and_cap_behavior(self) -> None:
+        # Unexpanded template is 18 bytes, well within the 200-byte cap at 2048.
+        # With a 64-emoji user name (256 UTF-8 bytes), expanded content exceeds 200 bytes -> skipped!
+        entries = [
+            _lore_entry(
+                keys=["vault"],
+                content="Hello {{user}} {{original}}",
+                position="after_char",
+                insertion_order=100,
+            ),
+            _lore_entry(
+                keys=["vault"],
+                content="Fallback for {{char}}.",
+                position="after_char",
+                insertion_order=10,
+            ),
+        ]
+        card = _make_lore_card(
+            entries,
+            name="Archivist",
+            description="",
+            personality="",
+            scenario="",
+            system_prompt="",
+            post_history_instructions="",
+            mes_example="",
+        )
+        profile = ResolvedProfile(is_builtin=False, card=card, card_id=card.id)
+
+        # Short author name -> both entries fit; {{original}} stays literal; single-pass expansion.
+        short_res = assemble_prompt(
+            profile=profile,
+            user_text="vault {{char}}",
+            author_name="{{char}}",
+            context_tokens=MIN_CONTEXT_TOKENS,
+        )
+        self.assertEqual(short_res.admitted_lore, 2)
+        self.assertIn("Hello {{char}} {{original}}", short_res.messages[0].content)
+        self.assertIn("Fallback for Archivist.", short_res.messages[0].content)
+        # User text stays literal.
+        self.assertEqual(short_res.messages[1].content, "vault {{char}}")
+
+        # 64-emoji author name -> entry 0 expands to > 256 bytes (> 200 cap) and is skipped; entry 1 fits!
+        long_emoji_user = "🌟" * 64
+        long_res = assemble_prompt(
+            profile=profile,
+            user_text="vault",
+            author_name=long_emoji_user,
+            context_tokens=MIN_CONTEXT_TOKENS,
+        )
+        self.assertEqual(long_res.admitted_lore, 1)
+        self.assertEqual(long_res.skipped_lore, 1)
+        self.assertLessEqual(long_res.lore_bytes, 200)
+        self.assertNotIn(long_emoji_user, long_res.messages[0].content)
+        self.assertIn("Fallback for Archivist.", long_res.messages[0].content)
+        self.assertTrue(
+            fits_two_message_budget(
+                long_res.messages[0].content,
+                long_res.messages[1].content,
+                MIN_CONTEXT_TOKENS,
+            )
+        )
+
+    def test_lore_caps_exact_200_609_and_960_bytes_at_three_context_settings(self) -> None:
+        self.assertEqual(lore_budget_bytes(MIN_CONTEXT_TOKENS), 200)
+        self.assertEqual(lore_budget_bytes(DEFAULT_CONTEXT_TOKENS), 609)
+        self.assertEqual(lore_budget_bytes(MAX_CONTEXT_TOKENS), 960)
+        self.assertEqual(MAX_LORE_BUDGET_BYTES, 960)
+
+        before_framing = utf8_byte_length(f"\n\n{BEFORE_LORE_SECTION_HEADER}\n")
+        after_framing = utf8_byte_length(f"\n\n{AFTER_LORE_SECTION_HEADER}\n")
+
+        for ctx, expected_cap in (
+            (MIN_CONTEXT_TOKENS, 200),
+            (DEFAULT_CONTEXT_TOKENS, 609),
+            (MAX_CONTEXT_TOKENS, 960),
+        ):
+            with self.subTest(context_tokens=ctx, expected_cap=expected_cap):
+                exact_body = "x" * (expected_cap - before_framing)
+                overflow_body = "y" * (expected_cap - before_framing + 1)
+
+                # Exact fit at cap succeeds.
+                exact_card = _make_lore_card(
+                    [_lore_entry(keys=["go"], content=exact_body, position="before_char", insertion_order=10)],
+                    description="",
+                    personality="",
+                    scenario="",
+                    system_prompt="",
+                    post_history_instructions="",
+                    mes_example="",
+                )
+                exact_res = assemble_prompt(
+                    profile=ResolvedProfile(is_builtin=False, card=exact_card, card_id=1),
+                    user_text="go",
+                    author_name="Alice",
+                    context_tokens=ctx,
+                )
+                self.assertEqual(exact_res.admitted_lore, 1)
+                self.assertEqual(exact_res.skipped_lore, 0)
+                self.assertEqual(exact_res.lore_bytes, expected_cap)
+                self.assertEqual([m.role for m in exact_res.messages], ["system", "user"])
+                self.assertLessEqual(exact_res.total_bytes, MAX_MESSAGE_BYTES)
+                self.assertLessEqual(exact_res.estimated_tokens, ctx - 1024)
+
+                # Cap + 1 byte is skipped, and a smaller entry still fits.
+                over_card = _make_lore_card(
+                    [
+                        _lore_entry(keys=["go"], content=overflow_body, position="before_char", insertion_order=20),
+                        _lore_entry(keys=["go"], content="small", position="after_char", insertion_order=10),
+                    ],
+                    description="",
+                    personality="",
+                    scenario="",
+                    system_prompt="",
+                    post_history_instructions="",
+                    mes_example="",
+                )
+                over_res = assemble_prompt(
+                    profile=ResolvedProfile(is_builtin=False, card=over_card, card_id=1),
+                    user_text="go",
+                    author_name="Alice",
+                    context_tokens=ctx,
+                )
+                self.assertEqual(over_res.admitted_lore, 1)
+                self.assertEqual(over_res.skipped_lore, 1)
+                self.assertEqual(over_res.lore_bytes, after_framing + utf8_byte_length("small"))
+                self.assertNotIn(overflow_body, over_res.messages[0].content)
+                self.assertIn("small", over_res.messages[0].content)
+
+                # Split across before_char + after_char charges both labels and separators against exact cap.
+                half_before = "b" * 50
+                rem_after_len = expected_cap - (before_framing + 50) - after_framing
+                split_card = _make_lore_card(
+                    [
+                        _lore_entry(keys=["go"], content=half_before, position="before_char", insertion_order=30),
+                        _lore_entry(
+                            keys=["go"],
+                            content="a" * rem_after_len,
+                            position="after_char",
+                            insertion_order=20,
+                        ),
+                        _lore_entry(keys=["go"], content="z", position="after_char", insertion_order=10),
+                    ],
+                    description="",
+                    personality="",
+                    scenario="",
+                    system_prompt="",
+                    post_history_instructions="",
+                    mes_example="",
+                )
+                split_res = assemble_prompt(
+                    profile=ResolvedProfile(is_builtin=False, card=split_card, card_id=1),
+                    user_text="go",
+                    author_name="Alice",
+                    context_tokens=ctx,
+                )
+                self.assertEqual(split_res.admitted_lore, 2)
+                self.assertEqual(split_res.skipped_lore, 1)
+                self.assertEqual(split_res.lore_bytes, expected_cap)
+                self.assertIn(f"{BEFORE_LORE_SECTION_HEADER}\n{half_before}", split_res.messages[0].content)
+                self.assertIn(f"{AFTER_LORE_SECTION_HEADER}\n{'a' * rem_after_len}", split_res.messages[0].content)
+                self.assertNotIn("\n\nz", split_res.messages[0].content)
 
 
 if __name__ == "__main__":

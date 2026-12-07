@@ -866,6 +866,196 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertEqual(load_chat_settings_row(self.conn).context_messages, 10)
         self.provider.probe.assert_not_awaited()
 
+    async def test_panel_driven_import_assignment_and_mention_activates_lore_with_fake_upstream(self):
+        from aibot.bot.client import AIBot
+        from aibot.core.character_cards import list_character_cards
+        from aibot.core.chat_prompt import (
+            AFTER_LORE_SECTION_HEADER,
+            BEFORE_LORE_SECTION_HEADER,
+            TRANSCRIPT_SECTION_HEADER,
+            aggregate_content_bytes,
+            estimate_tokens,
+        )
+        from aibot.core.chat_provider import ChatMessage, MAX_MESSAGE_BYTES
+        from tests.test_chat_listener import message
+
+        self._seed_guild_catalog_and_allow("10", "general")
+
+        # 1. Import a card with embedded before/after lore through POST /characters/import.
+        card_json = json.dumps(
+            {
+                "spec": "chara_card_v3",
+                "spec_version": "3.0",
+                "data": {
+                    "name": "Clockwork Archivist",
+                    "description": "Maintains the star charts for {{user}}.",
+                    "personality": "Dry wit and precision.",
+                    "scenario": "Observatory dome.",
+                    "first_mes": "Welcome.",
+                    "mes_example": "<START>\n{{user}}: Check shelf two.\n{{char}}: Found the logbook.",
+                    "system_prompt": "Stay concise as {{char}}.",
+                    "post_history_instructions": "Finish cleanly for {{user}}.",
+                    "character_book": {
+                        "entries": [
+                            {
+                                "keys": ["comet"],
+                                "content": "Before lore: track comet bearings for {{user}}.",
+                                "enabled": True,
+                                "position": "before_char",
+                                "insertion_order": 30,
+                                "extensions": {"scan_depth": 2},
+                            },
+                            {
+                                "keys": ["beacon"],
+                                "secondary_keys": ["harbor"],
+                                "content": "After lore: harbor beacon shines for {{char}}.",
+                                "enabled": True,
+                                "selective": True,
+                                "position": "after_char",
+                                "insertion_order": 20,
+                                "extensions": {
+                                    "selectiveLogic": 3,
+                                    "scan_depth": 2,
+                                    "useProbability": False,
+                                    "probability": 40,
+                                },
+                            },
+                            {
+                                "keys": ["comet"],
+                                "content": "Disabled lore must not appear.",
+                                "enabled": False,
+                                "position": "after_char",
+                                "insertion_order": 50,
+                            },
+                        ]
+                    },
+                },
+            }
+        ).encode("utf-8")
+
+        imp = await self.client.post(
+            "/characters/import",
+            data={"csrf_token": self.csrf},
+            files={"file": ("archivist.json", card_json, "application/json")},
+            follow_redirects=False,
+        )
+        self.assertEqual(imp.status_code, 303)
+        detail = await self.client.get(imp.headers["location"])
+        self.assertEqual(detail.status_code, 200)
+        self.assertIn("Clockwork Archivist", detail.text)
+        self.assertIn("probability: off (40%)", detail.text)
+        self.assertIn("selective: AND_ALL", detail.text)
+        card_id = list_character_cards(self.conn)[0].id
+
+        # 2. Wire real ChatProvider with fake upstream HTTP transport.
+        calls: list[tuple[str, dict]] = []
+
+        class _FakeResponse:
+            status = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            @property
+            def content(self):
+                return self
+
+            async def iter_chunked(self, _):
+                yield json.dumps({"choices": [{"message": {"content": "archivist reply"}}]}).encode()
+
+        def fake_upstream(_session, url, **kwargs):
+            calls.append((url, kwargs))
+            return _FakeResponse()
+
+        self.app.state.chat_provider = ChatProvider(self.config)
+        bot = AIBot(self.config, self.conn, manifests=())
+        bot._connection.user = SimpleNamespace(id=99)
+        try:
+            with patch("aibot.core.chat_provider.aiohttp.ClientSession.post", fake_upstream):
+                # 3. Enable provider via /chat (1 probe call).
+                saved = await self.save_provider(api_key="fixture-only-key")
+                self.assertEqual(saved.status_code, 303)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][1]["json"]["messages"][1]["content"], PROBE_PROMPT)
+
+                # 4. Assign imported card and enable context_messages=5 via /chat/profiles (0 probes).
+                rev = load_chat_settings_row(self.conn).revision
+                assigned = await self.client.post(
+                    "/chat/profiles",
+                    data={
+                        "csrf_token": self.csrf,
+                        "revision": str(rev),
+                        "guild_id": "7",
+                        "default_character_id": str(card_id),
+                        "context_tokens": "4096",
+                        "context_messages": "5",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(assigned.status_code, 303, assigned.text)
+                self.assertEqual(len(calls), 1)
+
+                # 5. Send a Discord mention with an ambient message from another author.
+                ambient_msg = SimpleNamespace(
+                    content="The harbor beacon lit up.",
+                    clean_content="The harbor beacon lit up.",
+                    author=SimpleNamespace(id=2, bot=False, display_name="Bob"),
+                    webhook_id=None,
+                    type=None,
+                )
+
+                def _history(**_kwargs):
+                    async def _gen():
+                        yield ambient_msg
+
+                    return _gen()
+
+                mention_msg = message("<@99> Track the comet tonight.", user=1, channel=10, display_name="Alice")
+                mention_msg.guild.me = SimpleNamespace(id=99)
+                mention_msg.channel.permissions_for = lambda _me: SimpleNamespace(read_message_history=True)
+                mention_msg.channel.history = _history
+
+                await bot.on_message(mention_msg)
+                self.assertEqual(len(calls), 2)
+                mention_msg.reply.assert_awaited_once()
+                self.assertEqual(mention_msg.reply.call_args.args, ("archivist reply",))
+                self.assertFalse(mention_msg.reply.call_args.kwargs["mention_author"])
+                self.assertEqual(mention_msg.reply.call_args.kwargs["allowed_mentions"].to_dict(), {"parse": []})
+
+                sent_payload = calls[1][1]["json"]["messages"]
+                self.assertEqual([m["role"] for m in sent_payload], ["system", "user"])
+                self.assertEqual([set(m.keys()) for m in sent_payload], [{"role", "content"}, {"role", "content"}])
+                self.assertEqual(sent_payload[1]["content"], "Alice: Track the comet tonight.")
+
+                sys_text = sent_payload[0]["content"]
+                self.assertIn("Before lore: track comet bearings for Alice.", sys_text)
+                self.assertIn("After lore: harbor beacon shines for Clockwork Archivist.", sys_text)
+                self.assertNotIn("Disabled lore must not appear.", sys_text)
+
+                order_markers = [
+                    "System guidance:\n",
+                    f"{BEFORE_LORE_SECTION_HEADER}\n",
+                    "Description:\n",
+                    "Personality:\n",
+                    "Scenario:\n",
+                    f"{AFTER_LORE_SECTION_HEADER}\n",
+                    "Example dialogue:\n",
+                    f"{TRANSCRIPT_SECTION_HEADER}\n",
+                    "Reply guidance:\n",
+                ]
+                positions = [sys_text.index(marker) for marker in order_markers]
+                self.assertEqual(positions, sorted(positions))
+
+                typed_msgs = [ChatMessage(m["role"], m["content"]) for m in sent_payload]
+                self.assertLessEqual(aggregate_content_bytes(typed_msgs), MAX_MESSAGE_BYTES)
+                self.assertLessEqual(estimate_tokens(typed_msgs), 4096 - 1024)
+        finally:
+            await bot.close()
+
 
 class _ChatPageParser(HTMLParser):
     """Collects the structural facts the chat presentation tests assert on."""

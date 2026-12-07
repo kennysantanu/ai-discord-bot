@@ -1070,6 +1070,70 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(get_character_card(self.conn, card.id))
         self.provider.probe.assert_not_awaited()
 
+    async def test_character_detail_shows_read_only_lore_activation_metadata_without_new_controls(
+        self,
+    ) -> None:
+        card = _v3_card(
+            {
+                "name": "Lore Metadata Viewer",
+                "character_book": {
+                    "entries": [
+                        {
+                            "keys": ["vault"],
+                            "secondary_keys": ["lantern"],
+                            "content": "Selective off with disabled probability roll.",
+                            "enabled": True,
+                            "constant": True,
+                            "selective": False,
+                            "insertion_order": 50,
+                            "position": "before_char",
+                            "extensions": {
+                                "scan_depth": 0,
+                                "useProbability": False,
+                                "probability": 35,
+                                "case_sensitive": True,
+                                "match_whole_words": True,
+                            },
+                        },
+                        {
+                            "keys": ["comet"],
+                            "secondary_keys": ["tail"],
+                            "content": "Selective AND_ALL with certain probability.",
+                            "enabled": True,
+                            "selective": True,
+                            "insertion_order": 12.5,
+                            "position": "after_char",
+                            "extensions": {
+                                "selectiveLogic": 3,
+                                "scan_depth": 3,
+                                "useProbability": True,
+                                "probability": 100,
+                            },
+                        },
+                    ]
+                },
+            }
+        )
+        imp = await self._import_upload(_json_bytes(card), filename="lore-meta.json")
+        self.assertEqual(imp.status_code, 303)
+        detail = await self.client.get(imp.headers["location"])
+        self.assertEqual(detail.status_code, 200)
+        self.assertIn("selective: off", detail.text)
+        self.assertIn("probability: off (35%)", detail.text)
+        self.assertIn("selective: AND_ALL", detail.text)
+        self.assertIn("probability: 100%", detail.text)
+        self.assertIn("case sensitive", detail.text)
+        self.assertIn("whole words", detail.text)
+        # Detail page contains only the layout logout form and card delete form (no new controls).
+        card_id = list_character_cards(self.conn)[0].id
+        dom = _inspect(detail.text)
+        self.assertFalse(dom.has_inline_script)
+        self.assertEqual(
+            [f["attrs"].get("action") for f in dom.forms],
+            ["/logout", f"/characters/{card_id}/delete"],
+        )
+        self.assertTrue(dom.forms[1]["inside_confirm_disclosure"])
+
 
 if __name__ == "__main__":
     unittest.main()
