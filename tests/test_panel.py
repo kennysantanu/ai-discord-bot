@@ -1875,9 +1875,21 @@ class TestPanelApp(unittest.TestCase):
         )
         self.assertEqual(save.status_code, 303)
 
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO bot_status (id, started_at, last_beat_at, guild_id, version, gateway_connected) "
+                "VALUES (1, '2026-12-06T00:00:00+00:00', '2026-12-06T12:00:00+00:00', '123456', '2.0.0', 1)"
+            )
+            self.conn.execute(
+                "INSERT INTO guild_channels "
+                "(guild_id, channel_id, name, kind, category_id, category_name, updated_at) "
+                "VALUES ('123456', '1001', 'general', 'text', '10', 'Main', '2026-12-06T12:00:00+00:00')"
+            )
+
         expected_pages = [
             ("/", "/"),
             ("/features", "/features"),
+            ("/channels", "/channels"),
             ("/persona", "/persona"),
             ("/audit", "/audit"),
             ("/settings", "/settings"),
@@ -1896,7 +1908,8 @@ class TestPanelApp(unittest.TestCase):
                 self.assertTrue(dom.app_js_deferred)
                 self.assertFalse(dom.has_inline_script)
                 self.assertEqual(
-                    dom.nav_hrefs, ["/", "/features", "/persona", "/audit", "/settings"]
+                    dom.nav_hrefs,
+                    ["/", "/features", "/channels", "/persona", "/audit", "/settings"],
                 )
                 self.assertEqual(dom.active_nav_hrefs, [expected_active])
                 self.assertEqual(dom.tables_outside_wrap, 0)
@@ -3198,6 +3211,177 @@ class TestPanelApp(unittest.TestCase):
             )
             self.assertEqual(resp.status_code, 503)
             self.assertNotIn("Traceback", resp.text)
+
+    def _seed_guild_and_channels(
+        self,
+        guild_id: str = "555111",
+        channels: list[tuple[str, str, str, str | None, str | None]] | None = None,
+    ) -> None:
+        rows = (
+            [
+                ("1001", "general", "text", "10", "Community"),
+                ("1002", "announcements", "announcement", "10", "Community"),
+                ("1003", "voice-lounge", "voice", None, None),
+            ]
+            if channels is None
+            else channels
+        )
+        now_iso = self.clock().astimezone(timezone.utc).isoformat()
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO bot_status "
+                "(id, started_at, last_beat_at, guild_id, version, gateway_connected) "
+                "VALUES (1, ?, ?, ?, '2.0.0', 1) "
+                "ON CONFLICT(id) DO UPDATE SET guild_id = excluded.guild_id",
+                (now_iso, now_iso, guild_id),
+            )
+            for cid, name, kind, cat_id, cat_name in rows:
+                self.conn.execute(
+                    "INSERT INTO guild_channels "
+                    "(guild_id, channel_id, name, kind, category_id, category_name, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (guild_id, cid, name, kind, cat_id, cat_name, now_iso),
+                )
+
+    def test_channels_page_requires_login(self) -> None:
+        resp = self.client.get("/channels", follow_redirects=False)
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(resp.headers["location"], "/login")
+
+    def test_channels_allow_persists_and_audits(self) -> None:
+        self._seed_guild_and_channels()
+        csrf = self._login()
+
+        empty_page = self.client.get("/channels")
+        self.assertEqual(empty_page.status_code, 200)
+        self.assertIn("No channels are selected", empty_page.text)
+        self.assertIn("will not respond anywhere", empty_page.text)
+        self.assertIn("Community", empty_page.text)
+        self.assertIn("Uncategorized", empty_page.text)
+        self.assertIn("general", empty_page.text)
+
+        resp = self.client.post(
+            "/channels/allow",
+            data={"csrf_token": csrf, "channel_id": "1001"},
+            follow_redirects=False,
+        )
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(resp.headers["location"], "/channels")
+
+        selections = self.conn.execute(
+            "SELECT guild_id, channel_id, added_by FROM channel_allowlist"
+        ).fetchall()
+        self.assertEqual(len(selections), 1)
+        self.assertEqual(selections[0]["guild_id"], "555111")
+        self.assertEqual(selections[0]["channel_id"], "1001")
+        self.assertEqual(selections[0]["added_by"], PANEL_ACTOR)
+
+        audits = self.conn.execute(
+            "SELECT actor, action, target, change_json FROM audit_log "
+            "WHERE action = 'channel.allow'"
+        ).fetchall()
+        self.assertEqual(len(audits), 1)
+        self.assertEqual(audits[0]["actor"], PANEL_ACTOR)
+        self.assertEqual(audits[0]["target"], "555111:1001")
+        change = json.loads(audits[0]["change_json"])
+        self.assertEqual(change["channel_name"], "general")
+        self.assertEqual(change["before"], "denied")
+        self.assertEqual(change["after"], "allowed")
+
+    def test_channels_allow_rejects_unknown_channel(self) -> None:
+        self._seed_guild_and_channels()
+        csrf = self._login()
+
+        resp = self.client.post(
+            "/channels/allow",
+            data={"csrf_token": csrf, "channel_id": "999999"},
+            follow_redirects=False,
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM channel_allowlist").fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE action LIKE 'channel.%'"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_channels_remove_catalog_unavailable_and_csrf_audit(self) -> None:
+        self._seed_guild_and_channels()
+        csrf = self._login()
+
+        # Allow a catalog channel, then remove it.
+        allow_resp = self.client.post(
+            "/channels/allow",
+            data={"csrf_token": csrf, "channel_id": "1001"},
+            follow_redirects=False,
+        )
+        self.assertEqual(allow_resp.status_code, 303)
+
+        # Bad CSRF on /channels/remove returns 403 and writes csrf.rejected without deleting.
+        bad_csrf = self.client.post(
+            "/channels/remove",
+            data={"csrf_token": "wrong-token", "channel_id": "1001"},
+            follow_redirects=False,
+        )
+        self.assertEqual(bad_csrf.status_code, 403)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM channel_allowlist").fetchone()[0],
+            1,
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'csrf.rejected'"
+            ).fetchone()[0],
+            1,
+        )
+
+        # Valid remove deletes the selection and writes one channel.remove audit row.
+        rem_resp = self.client.post(
+            "/channels/remove",
+            data={"csrf_token": csrf, "channel_id": "1001"},
+            follow_redirects=False,
+        )
+        self.assertEqual(rem_resp.status_code, 303)
+        self.assertEqual(rem_resp.headers["location"], "/channels")
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM channel_allowlist").fetchone()[0],
+            0,
+        )
+        rem_audit = self.conn.execute(
+            "SELECT action, target, change_json FROM audit_log WHERE action = 'channel.remove'"
+        ).fetchall()
+        self.assertEqual(len(rem_audit), 1)
+        self.assertEqual(rem_audit[0]["target"], "555111:1001")
+        rem_change = json.loads(rem_audit[0]["change_json"])
+        self.assertEqual(rem_change["channel_name"], "general")
+        self.assertEqual(rem_change["before"], "allowed")
+        self.assertEqual(rem_change["after"], "denied")
+
+        # Deleted channel still in allowlist renders under Unavailable channels and can be removed.
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('555111', '888888', '2026-12-06T12:00:00+00:00', 'panel')"
+            )
+        page = self.client.get("/channels")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Unavailable channels", page.text)
+        self.assertIn("888888", page.text)
+
+        rem_unavail = self.client.post(
+            "/channels/remove",
+            data={"csrf_token": csrf, "channel_id": "888888"},
+            follow_redirects=False,
+        )
+        self.assertEqual(rem_unavail.status_code, 303)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM channel_allowlist").fetchone()[0],
+            0,
+        )
 
 
 class TestPanelSetupFlow(unittest.TestCase):

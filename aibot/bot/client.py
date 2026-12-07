@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import sqlite3
 from typing import Any
 
+from aibot.core.channels import channel_allowed
 from aibot.core.config import Config, ConfigError
 from aibot.core.logging import get_logger
 from aibot.core.migrate import migrate
@@ -260,10 +261,49 @@ class AIBot(_BotBase):
         return list(synced)
 
     async def interaction_check(self, interaction: Any) -> bool:
-        """Allow interactions only from ``self.config.guild_id``."""
+        """Allow interactions only from ``self.config.guild_id`` and an allowed channel."""
         if self.config.guild_id is None:
             raise ConfigError("AIBOT_GUILD_ID is required for interaction_check")
-        return await check_guild_interaction(interaction, self.config.guild_id)
+        if not await check_guild_interaction(interaction, self.config.guild_id):
+            return False
+
+        channel = getattr(interaction, "channel", None)
+        channel_id = getattr(interaction, "channel_id", None)
+        if channel_id is None and channel is not None:
+            channel_id = getattr(channel, "id", None)
+        parent_id = getattr(channel, "parent_id", None) if channel is not None else None
+
+        if not channel_allowed(
+            self.conn,
+            guild_id=getattr(interaction, "guild_id", None),
+            channel_id=channel_id,
+            parent_id=parent_id,
+        ):
+            logger.warning(
+                "interaction rejected",
+                extra={
+                    "reason": "channel_not_allowed",
+                    "guild_id": getattr(interaction, "guild_id", None),
+                    "channel_id": channel_id,
+                    "parent_id": parent_id,
+                },
+            )
+            await _send_ephemeral_rejection(
+                interaction,
+                "This command is not available in this channel.",
+            )
+            return False
+
+        return True
+
+    async def on_ready(self) -> None:
+        """Publish the configured guild's channel catalog once the gateway cache is ready."""
+        from aibot.bot.channels import publish_guild_channels
+
+        try:
+            publish_guild_channels(self.conn, self)
+        except Exception:
+            logger.exception("channel catalog publish failed in on_ready")
 
     async def setup_hook(self) -> None:
         """Run migrations, seed features, purge global commands, and reconcile once."""

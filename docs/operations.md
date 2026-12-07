@@ -42,6 +42,20 @@ docker compose -f docker-compose.yml --env-file stack.env run --rm bot \
 Without `--yes` the command only reports what it would remove and exits 1. Wait
 for `remaining_commands=0` in the log.
 
+## Channels
+
+Slash commands are gated by a per-channel allowlist managed at `/channels` in
+the admin panel. An empty allowlist denies every channel, so after upgrading to
+this release the bot will not respond anywhere in the server until you allow at
+least one channel (and removing the last channel silences it again). Threads
+and forum posts inherit access from their parent channel, and blocked slash
+commands reply ephemerally to the invoker with no channel-visible output.
+
+The bot publishes visible channels from its gateway cache on ready and on each
+heartbeat tick so the panel stays token-free. During an upgrade, the panel
+returns `503` on `/healthz` until the bot has started and applied pending
+migrations (including `005_channels.sql`).
+
 ## Panel password
 
 On a fresh database the panel redirects to `/setup`, where you set the initial

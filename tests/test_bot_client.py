@@ -6,12 +6,15 @@ import io
 import json
 import logging
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 import unittest
 
 from aibot.bot.client import AIBot, check_guild_interaction
 from aibot.core.config import Config
+from aibot.core.db import transaction
 from aibot.core.logging import configure_logging
+from aibot.core.migrate import migrate
 
 
 class _FakeResponse:
@@ -148,25 +151,40 @@ class TestGuildGuard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(interaction.response.calls), 1)
 
     async def test_aibot_interaction_check_enforces_config_guild(self) -> None:
-        bot = object.__new__(AIBot)
-        bot.config = Config(
-            env="test",
-            db_path=Path(":memory:"),
-            guild_id=424242,
-            discord_token=None,
-            log_level="INFO",
-        )
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            migrate(conn)
+            with transaction(conn):
+                conn.execute(
+                    "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                    "VALUES ('424242', '555000', '2026-12-06T00:00:00+00:00', 'panel')"
+                )
 
-        dm_interaction = _make_interaction(None)
-        foreign_interaction = _make_interaction(111111)
-        ok_interaction = _make_interaction(424242)
+            bot = object.__new__(AIBot)
+            bot.config = Config(
+                env="test",
+                db_path=Path(":memory:"),
+                guild_id=424242,
+                discord_token=None,
+                log_level="INFO",
+            )
+            bot.conn = conn
 
-        self.assertFalse(await bot.interaction_check(dm_interaction))
-        self.assertFalse(await bot.interaction_check(foreign_interaction))
-        self.assertTrue(await bot.interaction_check(ok_interaction))
-        self.assertEqual(len(dm_interaction.response.calls), 1)
-        self.assertEqual(len(foreign_interaction.response.calls), 1)
-        self.assertEqual(ok_interaction.response.calls, [])
+            dm_interaction = _make_interaction(None)
+            foreign_interaction = _make_interaction(111111)
+            ok_interaction = _make_interaction(424242)
+            ok_interaction.channel_id = 555000
+            ok_interaction.channel = SimpleNamespace(id=555000)
+
+            self.assertFalse(await bot.interaction_check(dm_interaction))
+            self.assertFalse(await bot.interaction_check(foreign_interaction))
+            self.assertTrue(await bot.interaction_check(ok_interaction))
+            self.assertEqual(len(dm_interaction.response.calls), 1)
+            self.assertEqual(len(foreign_interaction.response.calls), 1)
+            self.assertEqual(ok_interaction.response.calls, [])
+        finally:
+            conn.close()
 
     async def test_uncached_guild_with_matching_guild_id_allowed(self) -> None:
         interaction = _make_interaction(123456, guild=None)

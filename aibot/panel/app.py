@@ -501,6 +501,99 @@ def _load_features_view(
     return items
 
 
+def _current_guild_id(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute("SELECT guild_id FROM bot_status WHERE id = 1").fetchone()
+    if row is None or row["guild_id"] is None:
+        return None
+    guild_id = str(row["guild_id"]).strip()
+    return guild_id or None
+
+
+def _load_channels_view(conn: sqlite3.Connection) -> dict[str, Any]:
+    guild_id = _current_guild_id(conn)
+    allow_rows = conn.execute(
+        "SELECT guild_id, channel_id, added_at, added_by "
+        "FROM channel_allowlist ORDER BY guild_id, channel_id"
+    ).fetchall()
+    allowed_current_ids = {
+        str(row["channel_id"])
+        for row in allow_rows
+        if guild_id is not None and str(row["guild_id"]) == guild_id
+    }
+
+    categories: list[dict[str, Any]] = []
+    catalog_ids: set[str] = set()
+    if guild_id is not None:
+        catalog_rows = conn.execute(
+            "SELECT channel_id, name, kind, category_id, category_name, updated_at "
+            "FROM guild_channels "
+            "WHERE guild_id = ? "
+            "ORDER BY "
+            "CASE WHEN category_name IS NULL THEN 1 ELSE 0 END, "
+            "LOWER(COALESCE(category_name, '')), "
+            "COALESCE(category_id, ''), "
+            "LOWER(name), "
+            "channel_id",
+            (guild_id,),
+        ).fetchall()
+
+        grouped: dict[tuple[str | None, str], list[dict[str, Any]]] = {}
+        for row in catalog_rows:
+            cid = str(row["channel_id"])
+            catalog_ids.add(cid)
+            cat_id = str(row["category_id"]) if row["category_id"] is not None else None
+            cat_name = (
+                str(row["category_name"])
+                if row["category_name"] is not None and str(row["category_name"]).strip()
+                else "Uncategorized"
+            )
+            key = (cat_id if row["category_name"] is not None else None, cat_name)
+            grouped.setdefault(key, []).append(
+                {
+                    "channel_id": cid,
+                    "name": str(row["name"]),
+                    "kind": str(row["kind"]),
+                    "category_id": cat_id,
+                    "category_name": cat_name,
+                    "allowed": cid in allowed_current_ids,
+                    "updated_at": str(row["updated_at"]),
+                }
+            )
+
+        for (cat_id, cat_name), ch_list in grouped.items():
+            categories.append(
+                {
+                    "category_id": cat_id,
+                    "category_name": cat_name,
+                    "channels": ch_list,
+                }
+            )
+
+    unavailable: list[dict[str, Any]] = []
+    for row in allow_rows:
+        row_gid = str(row["guild_id"])
+        row_cid = str(row["channel_id"])
+        if guild_id is not None and row_gid == guild_id and row_cid in catalog_ids:
+            continue
+        unavailable.append(
+            {
+                "guild_id": row_gid,
+                "channel_id": row_cid,
+                "added_at": _format_utc_timestamp(str(row["added_at"])),
+                "added_by": str(row["added_by"]),
+                "other_guild": guild_id is not None and row_gid != guild_id,
+            }
+        )
+
+    return {
+        "guild_id": guild_id,
+        "categories": categories,
+        "total_channels": len(catalog_ids),
+        "allowed_count": len(allowed_current_ids),
+        "unavailable": unavailable,
+    }
+
+
 def _load_feature_json_payload(
     conn: sqlite3.Connection,
     key: str,
@@ -1438,6 +1531,187 @@ def create_app(
             assert payload is not None
             return JSONResponse(payload, status_code=200)
         return RedirectResponse("/features", status_code=303)
+
+    @app.get("/channels")
+    async def channels_get(request: Request) -> Response:
+        try:
+            with db_lock:
+                channels_ctx = _load_channels_view(active_conn)
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+        return templates.TemplateResponse(
+            request,
+            "channels.html",
+            _template_ctx(request, error=None, **channels_ctx),
+        )
+
+    @app.post("/channels/allow")
+    async def channels_allow_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+
+        raw_cid = form.get("channel_id")
+        raw_gid = form.get("guild_id")
+        channel_id = raw_cid.strip() if isinstance(raw_cid, str) else ""
+        submitted_guild_id = raw_gid.strip() if isinstance(raw_gid, str) else ""
+
+        error_msg: str | None = None
+        channels_ctx: dict[str, Any] | None = None
+        now_iso = clock().astimezone(timezone.utc).isoformat()
+        try:
+            with db_lock:
+                with transaction(active_conn):
+                    current_guild = _current_guild_id(active_conn)
+                    if current_guild is None:
+                        error_msg = "No active server is connected yet."
+                    elif submitted_guild_id and submitted_guild_id != current_guild:
+                        error_msg = "Server changed; reload the page and try again."
+                    elif not channel_id:
+                        error_msg = "Channel ID is required."
+                    else:
+                        catalog_row = active_conn.execute(
+                            "SELECT name FROM guild_channels "
+                            "WHERE guild_id = ? AND channel_id = ?",
+                            (current_guild, channel_id),
+                        ).fetchone()
+                        if catalog_row is None:
+                            error_msg = "Channel is not in the current server catalog."
+                        else:
+                            existing = active_conn.execute(
+                                "SELECT 1 FROM channel_allowlist "
+                                "WHERE guild_id = ? AND channel_id = ?",
+                                (current_guild, channel_id),
+                            ).fetchone()
+                            if existing is None:
+                                active_conn.execute(
+                                    "INSERT INTO channel_allowlist "
+                                    "(guild_id, channel_id, added_at, added_by) "
+                                    "VALUES (?, ?, ?, ?)",
+                                    (current_guild, channel_id, now_iso, PANEL_ACTOR),
+                                )
+                                change = json.dumps(
+                                    {
+                                        "after": "allowed",
+                                        "before": "denied",
+                                        "channel_id": channel_id,
+                                        "channel_name": str(catalog_row["name"]),
+                                        "guild_id": current_guild,
+                                    },
+                                    sort_keys=True,
+                                )
+                                active_conn.execute(
+                                    "INSERT INTO audit_log "
+                                    "(at, actor, action, target, change_json) "
+                                    "VALUES (?, ?, ?, ?, ?)",
+                                    (
+                                        now_iso,
+                                        PANEL_ACTOR,
+                                        "channel.allow",
+                                        f"{current_guild}:{channel_id}",
+                                        change,
+                                    ),
+                                )
+                if error_msg is not None:
+                    channels_ctx = _load_channels_view(active_conn)
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+
+        if error_msg is not None:
+            assert channels_ctx is not None
+            return templates.TemplateResponse(
+                request,
+                "channels.html",
+                _template_ctx(request, error=error_msg, **channels_ctx),
+                status_code=400,
+            )
+        return RedirectResponse("/channels", status_code=303)
+
+    @app.post("/channels/remove")
+    async def channels_remove_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+
+        raw_cid = form.get("channel_id")
+        raw_gid = form.get("guild_id")
+        channel_id = raw_cid.strip() if isinstance(raw_cid, str) else ""
+        submitted_guild_id = raw_gid.strip() if isinstance(raw_gid, str) else ""
+
+        error_msg: str | None = None
+        channels_ctx: dict[str, Any] | None = None
+        now_iso = clock().astimezone(timezone.utc).isoformat()
+        try:
+            with db_lock:
+                with transaction(active_conn):
+                    current_guild = _current_guild_id(active_conn)
+                    target_guild = submitted_guild_id or current_guild
+                    if not target_guild:
+                        error_msg = "No active server is connected yet."
+                    elif not channel_id:
+                        error_msg = "Channel ID is required."
+                    else:
+                        existing = active_conn.execute(
+                            "SELECT 1 FROM channel_allowlist "
+                            "WHERE guild_id = ? AND channel_id = ?",
+                            (target_guild, channel_id),
+                        ).fetchone()
+                        catalog_row = active_conn.execute(
+                            "SELECT name FROM guild_channels "
+                            "WHERE guild_id = ? AND channel_id = ?",
+                            (target_guild, channel_id),
+                        ).fetchone()
+                        if existing is None and (
+                            catalog_row is None or target_guild != current_guild
+                        ):
+                            error_msg = "Channel is not in the current server catalog."
+                        elif existing is not None:
+                            active_conn.execute(
+                                "DELETE FROM channel_allowlist "
+                                "WHERE guild_id = ? AND channel_id = ?",
+                                (target_guild, channel_id),
+                            )
+                            channel_name = (
+                                str(catalog_row["name"]) if catalog_row is not None else None
+                            )
+                            change = json.dumps(
+                                {
+                                    "after": "denied",
+                                    "before": "allowed",
+                                    "channel_id": channel_id,
+                                    "channel_name": channel_name,
+                                    "guild_id": target_guild,
+                                },
+                                sort_keys=True,
+                            )
+                            active_conn.execute(
+                                "INSERT INTO audit_log "
+                                "(at, actor, action, target, change_json) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (
+                                    now_iso,
+                                    PANEL_ACTOR,
+                                    "channel.remove",
+                                    f"{target_guild}:{channel_id}",
+                                    change,
+                                ),
+                            )
+                if error_msg is not None:
+                    channels_ctx = _load_channels_view(active_conn)
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+
+        if error_msg is not None:
+            assert channels_ctx is not None
+            return templates.TemplateResponse(
+                request,
+                "channels.html",
+                _template_ctx(request, error=error_msg, **channels_ctx),
+                status_code=400,
+            )
+        return RedirectResponse("/channels", status_code=303)
 
     @app.get("/persona")
     async def persona_get(request: Request) -> Response:
