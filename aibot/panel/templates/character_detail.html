@@ -1,0 +1,296 @@
+{% extends "base.html" %}
+{% block title %}{{ card.name }} | Characters | Bot Admin{% endblock %}
+{% block page_title %}Characters{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div class="page-header-text">
+    <h1>{{ card.name }}</h1>
+    <p class="page-subtitle muted">Normalized character card details.</p>
+  </div>
+  <div class="page-header-actions">
+    <a href="/characters" class="btn btn-secondary">Back to characters</a>
+  </div>
+</div>
+
+{% if notice %}
+<div class="alert {{ notice_class or 'alert-success' }}" role="status" aria-live="polite">{{ notice }}</div>
+{% endif %}
+
+{% if error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+{% if card.warnings %}
+<section class="card" aria-labelledby="character-warnings-heading" data-character-warnings>
+  <h2 id="character-warnings-heading" class="card-heading">Compatibility &amp; import warnings</h2>
+  <div class="alert alert-warn" role="status">
+    <strong>Compatibility warning:</strong> Some fields, version features, placeholders, or lorebook entries in this card were adapted or skipped during import.
+  </div>
+  <ul class="character-warning-list">
+    {% for warning in card.warnings %}
+    <li>{{ warning }}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="card" aria-labelledby="character-overview-heading" data-character-overview>
+  <h2 id="character-overview-heading" class="card-heading">Overview</h2>
+  <dl class="character-meta-grid">
+    <div class="character-meta-item">
+      <dt>Source spec</dt>
+      <dd><code>{{ card.source_spec }}</code></dd>
+    </div>
+    <div class="character-meta-item">
+      <dt>Normalizer</dt>
+      <dd><code>v{{ card.normalizer_version }}</code></dd>
+    </div>
+    <div class="character-meta-item">
+      <dt>Imported (UTC)</dt>
+      <dd><code>{{ card.created_at_display }}</code></dd>
+    </div>
+    <div class="character-meta-item">
+      <dt>Assignments</dt>
+      <dd>{{ card.assignment_count }}</dd>
+    </div>
+    <div class="character-meta-item">
+      <dt>Import hash</dt>
+      <dd><code>{{ card.import_hash }}</code></dd>
+    </div>
+  </dl>
+</section>
+
+<section class="card" aria-labelledby="character-prompts-heading" data-character-prompts>
+  <h2 id="character-prompts-heading" class="card-heading">Prompt fields</h2>
+
+  <div class="character-field-block">
+    <h3>Description</h3>
+    {% if card.description %}
+    <pre class="character-pre">{{ card.description }}</pre>
+    {% else %}
+    <p class="muted">None</p>
+    {% endif %}
+  </div>
+
+  <div class="character-field-block">
+    <h3>Personality</h3>
+    {% if card.personality %}
+    <pre class="character-pre">{{ card.personality }}</pre>
+    {% else %}
+    <p class="muted">None</p>
+    {% endif %}
+  </div>
+
+  <div class="character-field-block">
+    <h3>Scenario</h3>
+    {% if card.scenario %}
+    <pre class="character-pre">{{ card.scenario }}</pre>
+    {% else %}
+    <p class="muted">None</p>
+    {% endif %}
+  </div>
+
+  <div class="character-field-block">
+    <h3>System prompt</h3>
+    {% if card.system_prompt %}
+    <pre class="character-pre">{{ card.system_prompt }}</pre>
+    {% else %}
+    <p class="muted">None</p>
+    {% endif %}
+  </div>
+
+  <div class="character-field-block">
+    <h3>Post-history instructions</h3>
+    {% if card.post_history_instructions %}
+    <pre class="character-pre">{{ card.post_history_instructions }}</pre>
+    {% else %}
+    <p class="muted">None</p>
+    {% endif %}
+  </div>
+
+  <div class="character-field-block">
+    <h3>First message</h3>
+    {% if card.greetings.first_mes %}
+    <pre class="character-pre">{{ card.greetings.first_mes }}</pre>
+    {% else %}
+    <p class="muted">None</p>
+    {% endif %}
+  </div>
+
+  {% if card.greetings.alternate_greetings %}
+  <div class="character-field-block">
+    <h3>Alternate greetings ({{ card.greetings.alternate_greetings | length }})</h3>
+    {% for greeting in card.greetings.alternate_greetings %}
+    <div class="character-example-block">
+      <pre>{{ greeting }}</pre>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>
+
+{% if card.has_creator_metadata %}
+<section class="card" aria-labelledby="character-creator-heading" data-character-creator>
+  <h2 id="character-creator-heading" class="card-heading">Creator metadata</h2>
+  <dl class="character-meta-grid">
+    {% if card.creator_metadata.creator %}
+    <div class="character-meta-item">
+      <dt>Creator</dt>
+      <dd>{{ card.creator_metadata.creator }}</dd>
+    </div>
+    {% endif %}
+    {% if card.creator_metadata.character_version %}
+    <div class="character-meta-item">
+      <dt>Card version</dt>
+      <dd>{{ card.creator_metadata.character_version }}</dd>
+    </div>
+    {% endif %}
+    {% if card.creator_metadata.nickname %}
+    <div class="character-meta-item">
+      <dt>Nickname</dt>
+      <dd>{{ card.creator_metadata.nickname }}</dd>
+    </div>
+    {% endif %}
+  </dl>
+  {% if card.creator_metadata.tags %}
+  <div class="character-field-block character-subsection">
+    <h3>Tags</h3>
+    <div class="character-tag-list">
+      {% for tag in card.creator_metadata.tags %}
+      <span class="badge badge-disabled">{{ tag }}</span>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+  {% if card.creator_metadata.creator_notes %}
+  <div class="character-field-block character-subsection">
+    <h3>Creator notes</h3>
+    <pre class="character-pre">{{ card.creator_metadata.creator_notes }}</pre>
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="card" aria-labelledby="character-examples-heading" data-character-examples>
+  <h2 id="character-examples-heading" class="card-heading">Examples ({{ card.examples | length }})</h2>
+  {% if card.examples %}
+    {% for block in card.examples %}
+    <div class="character-example-block">
+      <div class="character-badge-row">
+        <span class="badge badge-disabled">block {{ loop.index }}</span>
+      </div>
+      {% for turn in block %}
+      <div class="character-example-turn">
+        <div class="character-badge-row">
+          <span class="badge {{ 'badge-ok' if turn.speaker == 'char' else 'badge-disabled' }}">{{ turn.speaker }}</span>
+        </div>
+        <pre>{{ turn.content }}</pre>
+      </div>
+      {% endfor %}
+    </div>
+    {% endfor %}
+  {% else %}
+  <p class="muted">No recognized example dialogue blocks.</p>
+  {% endif %}
+
+  {% if card.unrecognized_examples %}
+  <div class="character-field-block character-subsection">
+    <h3>Unrecognized example blocks ({{ card.unrecognized_examples | length }})</h3>
+    <p class="help">These blocks did not match the supported turn format and are stored for inspection only.</p>
+    {% for raw_block in card.unrecognized_examples %}
+    <div class="character-example-block">
+      <pre>{{ raw_block }}</pre>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>
+
+<section class="card" aria-labelledby="character-lore-heading" data-character-lore>
+  <h2 id="character-lore-heading" class="card-heading">Normalized lore ({{ card.lore_entries | length }})</h2>
+
+  {% if card.lore_skip_warnings %}
+  <div class="alert alert-warn" role="status" data-lore-skip-warnings>
+    <strong>Skipped lore entries ({{ card.lore_skip_warnings | length }}):</strong>
+    <ul class="character-warning-list">
+      {% for warning in card.lore_skip_warnings %}
+      <li>{{ warning }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  {% if card.lore_entries %}
+    {% for entry in card.lore_entries %}
+    <div class="character-lore-entry">
+      <div class="character-badge-row">
+        <span class="badge {{ 'badge-ok' if entry.enabled else 'badge-disabled' }}">{{ 'enabled' if entry.enabled else 'disabled' }}</span>
+        {% if entry.constant %}<span class="badge badge-warn">constant</span>{% endif %}
+        {% if entry.selective %}<span class="badge badge-disabled">selective: {{ entry.selective_logic }}</span>{% endif %}
+        <span class="badge badge-disabled">position: {{ entry.position }}</span>
+        <span class="badge badge-disabled">order: {{ entry.insertion_order }}</span>
+        <span class="badge badge-disabled">scan depth: {{ entry.scan_depth }}</span>
+        {% if entry.case_sensitive %}<span class="badge badge-disabled">case sensitive</span>{% endif %}
+        {% if entry.match_whole_words %}<span class="badge badge-disabled">whole words</span>{% endif %}
+      </div>
+      <div class="character-field-block">
+        <h3>Primary keys</h3>
+        {% if entry["keys"] %}
+        <div class="character-tag-list">
+          {% for key in entry["keys"] %}
+          <code>{{ key }}</code>
+          {% endfor %}
+        </div>
+        {% else %}
+        <p class="muted">None</p>
+        {% endif %}
+      </div>
+      {% if entry["secondary_keys"] %}
+      <div class="character-field-block">
+        <h3>Secondary keys</h3>
+        <div class="character-tag-list">
+          {% for key in entry["secondary_keys"] %}
+          <code>{{ key }}</code>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+      <div class="character-field-block">
+        <h3>Content</h3>
+        <pre>{{ entry.content }}</pre>
+      </div>
+    </div>
+    {% endfor %}
+  {% else %}
+  <p class="muted">No normalized lore entries.</p>
+  {% endif %}
+</section>
+
+<section class="card" aria-labelledby="character-delete-heading" data-character-delete>
+  <h2 id="character-delete-heading" class="card-heading">Delete character card</h2>
+  {% if card.assignment_count > 0 %}
+  <p class="muted">This card is currently referenced by {{ card.assignment_count }} assignment(s) and cannot be deleted until unassigned.</p>
+  {% else %}
+  <p class="muted">Permanently remove this unassigned character card from the catalog.</p>
+  {% endif %}
+  <details class="confirm-disclosure" data-confirm-disclosure>
+    <summary class="btn btn-danger confirm-summary" data-confirm-trigger>
+      Delete card
+    </summary>
+    <div class="confirm-box">
+      <p class="confirm-text">
+        Permanently delete {{ card.name }}? This action cannot be undone.
+      </p>
+      <form
+        method="post"
+        action="/characters/{{ card.id }}/delete"
+        class="confirm-form"
+        data-confirm-form
+      >
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-danger">Confirm delete</button>
+      </form>
+    </div>
+  </details>
+</section>
+{% endblock %}

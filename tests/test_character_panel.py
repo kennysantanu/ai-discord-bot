@@ -1,0 +1,1002 @@
+"""Authenticated character card panel tests."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import replace
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+import json
+from pathlib import Path
+import struct
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock
+import zlib
+
+try:
+    import httpx
+    from aibot.panel.app import MAX_BODY_BYTES, connect_panel, create_app
+
+    HAS_PANEL_DEPS = True
+except ModuleNotFoundError:
+    HAS_PANEL_DEPS = False
+
+from aibot.core.character_cards import (
+    MAX_UPLOAD_BYTES,
+    PNG_SIGNATURE,
+    get_character_card,
+    list_character_cards,
+)
+from aibot.core.chat_settings import load_chat_settings_row
+from aibot.core.config import Config, Secret
+from aibot.core.db import transaction
+from aibot.core.migrate import migrate
+from aibot.panel.auth import (
+    PANEL_ACTOR,
+    create_credential,
+    create_session,
+    csrf_token,
+    session_cookie_name,
+)
+
+
+def _png_chunk(chunk_type: bytes, data: bytes, *, crc_override: int | None = None) -> bytes:
+    crc = (zlib.crc32(chunk_type + data) & 0xFFFFFFFF) if crc_override is None else crc_override
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _text_chunk(keyword: str, payload: bytes, *, crc_override: int | None = None) -> bytes:
+    return _png_chunk(
+        b"tEXt",
+        keyword.encode("latin-1") + b"\x00" + payload,
+        crc_override=crc_override,
+    )
+
+
+def _card_png(keyword: str, card_obj: dict[str, object]) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    encoded = base64.b64encode(json.dumps(card_obj, ensure_ascii=False).encode("utf-8"))
+    return b"".join(
+        [
+            PNG_SIGNATURE,
+            _png_chunk(b"IHDR", ihdr),
+            _text_chunk(keyword, encoded),
+            _png_chunk(b"IEND", b""),
+        ]
+    )
+
+
+def _json_bytes(obj: object) -> bytes:
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def _v1_card(**overrides: object) -> dict[str, object]:
+    card: dict[str, object] = {
+        "name": "Starlight Navigator",
+        "description": "An orbital cartographer tracking deep-space currents.",
+        "personality": "Calm, analytical, concise.",
+        "scenario": "Aboard a quiet relay station.",
+        "first_mes": "Charts are ready, {{user}}.",
+        "mes_example": "<START>\n{{user}}: Plot a route.\n{{char}}: Heading 042 mark 7.",
+    }
+    card.update(overrides)
+    return card
+
+
+def _v2_card(data_overrides: dict[str, object] | None = None) -> dict[str, object]:
+    data: dict[str, object] = {
+        "name": "Brass Librarian",
+        "description": "Keeper of an underground clockwork archive.",
+        "personality": "Dry wit, methodical.",
+        "scenario": "Dusty reading room beneath the bell tower.",
+        "first_mes": "Mind the gears, {{user}}.",
+        "mes_example": "<START>\n{{user}}: Any maps?\n{{char}}: Shelf four, drawer two.",
+        "system_prompt": "Stay concise and grounded.",
+        "post_history_instructions": "Remain in character as {{char}}.",
+        "alternate_greetings": ["The brass lamps flicker on."],
+        "creator": "Archive Guild",
+        "character_version": "2.0",
+        "creator_notes": "Synthetic fixture card.",
+        "tags": ["archive", "clockwork"],
+        "character_book": {
+            "entries": [
+                {
+                    "keys": ["vault", "archive"],
+                    "secondary_keys": ["key"],
+                    "content": "The inner vault opens only at midnight.",
+                    "enabled": True,
+                    "constant": False,
+                    "selective": True,
+                    "insertion_order": 10,
+                    "position": "after_char",
+                    "extensions": {
+                        "selectiveLogic": 0,
+                        "scan_depth": 3,
+                    },
+                }
+            ]
+        },
+        "extensions": {},
+    }
+    if data_overrides:
+        data.update(data_overrides)
+    return {
+        "spec": "chara_card_v2",
+        "spec_version": "2.0",
+        "data": data,
+    }
+
+
+def _v3_card(
+    data_overrides: dict[str, object] | None = None,
+    *,
+    spec_version: str = "3.0",
+) -> dict[str, object]:
+    card = _v2_card(data_overrides)
+    card["spec"] = "chara_card_v3"
+    card["spec_version"] = spec_version
+    return card
+
+
+class _DomInspector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.nav_links: list[tuple[str, dict[str, str]]] = []
+        self.table_wraps: list[dict[str, str]] = []
+        self.td_labels: list[str | None] = []
+        self.tables_outside_wrap = 0
+        self.has_inline_script = False
+        self.forms: list[dict[str, object]] = []
+        self.confirm_disclosures: list[dict[str, object]] = []
+        self.error_alerts: list[str] = []
+        self._div_stack: list[set[str]] = []
+        self._wrap_depth = 0
+        self._capture_nav: list[object] | None = None
+        self._details_stack: list[dict[str, object] | None] = []
+        self._active_summary: dict[str, object] | None = None
+        self._active_form: dict[str, object] | None = None
+        self._active_button: dict[str, object] | None = None
+        self._active_error_alert: list[str] | None = None
+
+    def _active_confirm_disclosure(self) -> dict[str, object] | None:
+        for item in reversed(self._details_stack):
+            if item is not None:
+                return item
+        return None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k: (v or "") for k, v in attrs}
+        classes = set(attr_map.get("class", "").split())
+        if tag == "div":
+            markers: set[str] = set()
+            if "table-wrap" in classes:
+                self._wrap_depth += 1
+                self.table_wraps.append(attr_map)
+                markers.add("table-wrap")
+            if "alert" in classes and "alert-error" in classes:
+                self._active_error_alert = []
+                markers.add("alert-error")
+            self._div_stack.append(markers)
+        elif tag == "table" and self._wrap_depth == 0:
+            self.tables_outside_wrap += 1
+        elif tag == "td":
+            self.td_labels.append(dict(attrs).get("data-label"))
+        elif tag == "script" and "src" not in dict(attrs):
+            self.has_inline_script = True
+        elif tag == "a" and "nav-link" in classes:
+            self._capture_nav = ["", attr_map]
+        elif tag == "details":
+            if "confirm-disclosure" in classes:
+                disclosure: dict[str, object] = {
+                    "attrs": attr_map,
+                    "summaries": [],
+                    "form_actions": [],
+                }
+                self.confirm_disclosures.append(disclosure)
+                self._details_stack.append(disclosure)
+            else:
+                self._details_stack.append(None)
+        elif tag == "summary":
+            disclosure = self._active_confirm_disclosure()
+            if disclosure is not None:
+                summary_entry: dict[str, object] = {"attrs": attr_map, "text": ""}
+                summaries = disclosure["summaries"]
+                assert isinstance(summaries, list)
+                summaries.append(summary_entry)
+                self._active_summary = summary_entry
+        elif tag == "form":
+            disclosure = self._active_confirm_disclosure()
+            form_entry: dict[str, object] = {
+                "attrs": attr_map,
+                "inputs": [],
+                "buttons": [],
+                "inside_confirm_disclosure": disclosure is not None,
+            }
+            self.forms.append(form_entry)
+            self._active_form = form_entry
+            if disclosure is not None:
+                form_actions = disclosure["form_actions"]
+                assert isinstance(form_actions, list)
+                form_actions.append(attr_map.get("action", ""))
+        elif tag == "input" and self._active_form is not None:
+            inputs = self._active_form["inputs"]
+            assert isinstance(inputs, list)
+            inputs.append(attr_map)
+        elif tag == "button" and self._active_form is not None:
+            btn_entry: dict[str, object] = {"attrs": attr_map, "text": ""}
+            buttons = self._active_form["buttons"]
+            assert isinstance(buttons, list)
+            buttons.append(btn_entry)
+            self._active_button = btn_entry
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "div" and self._div_stack:
+            markers = self._div_stack.pop()
+            if "table-wrap" in markers and self._wrap_depth > 0:
+                self._wrap_depth -= 1
+            if "alert-error" in markers and self._active_error_alert is not None:
+                self.error_alerts.append("".join(self._active_error_alert).strip())
+                self._active_error_alert = None
+        elif tag == "a" and self._capture_nav is not None:
+            text = " ".join(str(self._capture_nav[0]).split())
+            self.nav_links.append((text, self._capture_nav[1]))  # type: ignore[arg-type]
+            self._capture_nav = None
+        elif tag == "details" and self._details_stack:
+            self._details_stack.pop()
+        elif tag == "summary" and self._active_summary is not None:
+            self._active_summary["text"] = " ".join(str(self._active_summary["text"]).split())
+            self._active_summary = None
+        elif tag == "button" and self._active_button is not None:
+            self._active_button["text"] = " ".join(str(self._active_button["text"]).split())
+            self._active_button = None
+        elif tag == "form":
+            self._active_form = None
+
+    def handle_data(self, data: str) -> None:
+        if self._capture_nav is not None:
+            self._capture_nav[0] = str(self._capture_nav[0]) + data
+        if self._active_summary is not None:
+            self._active_summary["text"] = str(self._active_summary["text"]) + data
+        if self._active_button is not None:
+            self._active_button["text"] = str(self._active_button["text"]) + data
+        if self._active_error_alert is not None:
+            self._active_error_alert.append(data)
+
+
+def _inspect(html: str) -> _DomInspector:
+    parser = _DomInspector()
+    parser.feed(html)
+    return parser
+
+
+@unittest.skipUnless(HAS_PANEL_DEPS, "panel dependencies are not installed")
+class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name)
+        self.config = Config(
+            env="test",
+            db_path=self.path / "panel.db",
+            guild_id=7,
+            discord_token=None,
+            log_level="WARNING",
+            session_secret=Secret("fixture-session-secret"),
+        )
+        self.conn = connect_panel(self.config.db_path)
+        migrate(self.conn)
+        create_credential(self.conn, "fixture-password-123", actor="test", n=1024, r=8, p=1)
+        self.now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        self.app = create_app(self.config, self.conn, now_fn=lambda: self.now)
+        self.provider = SimpleNamespace(probe=AsyncMock(), close=AsyncMock())
+        self.app.state.chat_provider = self.provider
+        token = create_session(self.conn, "fixture-session-secret", now=self.now)
+        self.csrf = csrf_token("fixture-session-secret", token)
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app),
+            base_url="http://test",
+        )
+        self.client.cookies.set(session_cookie_name("test"), token)
+
+    async def asyncTearDown(self) -> None:
+        await self.client.aclose()
+        await self.app.state.chat_provider.close()
+        self.conn.close()
+        self.tmp.cleanup()
+
+    async def _import_upload(
+        self,
+        content: bytes,
+        *,
+        filename: str = "card.json",
+        content_type: str = "application/json",
+        csrf: str | None = None,
+        follow_redirects: bool = False,
+    ) -> httpx.Response:
+        data = {}
+        token_value = self.csrf if csrf is None else csrf
+        if token_value != "__OMIT__":
+            data["csrf_token"] = token_value
+        return await self.client.post(
+            "/characters/import",
+            data=data,
+            files={"file": (filename, content, content_type)},
+            follow_redirects=follow_redirects,
+        )
+
+    async def test_unauthenticated_and_setup_gate_redirect_or_reject(self) -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app),
+            base_url="http://test",
+        ) as anon:
+            for method, path, kwargs in (
+                (anon.get, "/characters", {}),
+                (anon.get, "/characters/1", {}),
+                (
+                    anon.post,
+                    "/characters/import",
+                    {"files": {"file": ("card.json", _json_bytes(_v1_card()), "application/json")}},
+                ),
+                (anon.post, "/characters/1/delete", {"data": {}}),
+            ):
+                with self.subTest(path=path, method=method.__name__):
+                    resp = await method(path, follow_redirects=False, **kwargs)
+                    self.assertEqual(resp.status_code, 303)
+                    self.assertEqual(resp.headers["location"], "/login")
+                    self.assertEqual(resp.headers["cache-control"], "no-store")
+
+        # First-run setup mode blocks unauthenticated GET (303 /setup) and POST (403).
+        fresh_cfg = replace(self.config, db_path=self.path / "fresh.db")
+        fresh_conn = connect_panel(fresh_cfg.db_path)
+        try:
+            migrate(fresh_conn)
+            fresh_app = create_app(fresh_cfg, fresh_conn, now_fn=lambda: self.now)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=fresh_app),
+                base_url="http://test",
+            ) as fresh_client:
+                for path in ("/characters", "/characters/1"):
+                    r = await fresh_client.get(path, follow_redirects=False)
+                    self.assertEqual(r.status_code, 303)
+                    self.assertEqual(r.headers["location"], "/setup")
+                r_imp = await fresh_client.post(
+                    "/characters/import",
+                    files={"file": ("card.json", _json_bytes(_v1_card()), "application/json")},
+                    follow_redirects=False,
+                )
+                self.assertEqual(r_imp.status_code, 403)
+                r_del = await fresh_client.post(
+                    "/characters/1/delete",
+                    data={},
+                    follow_redirects=False,
+                )
+                self.assertEqual(r_del.status_code, 403)
+        finally:
+            fresh_conn.close()
+
+        self.assertEqual(list_character_cards(self.conn), [])
+        self.provider.probe.assert_not_awaited()
+
+    async def test_csrf_rejection_on_import_and_delete(self) -> None:
+        # Import one card so delete targets an existing row.
+        created = await self._import_upload(_json_bytes(_v1_card()))
+        self.assertEqual(created.status_code, 303)
+        card_id = list_character_cards(self.conn)[0].id
+
+        # Missing and wrong CSRF on multipart import.
+        for label, bad_csrf in (("missing", "__OMIT__"), ("wrong", "0" * 32)):
+            with self.subTest(endpoint="import", case=label):
+                resp = await self._import_upload(
+                    _json_bytes(_v2_card()),
+                    csrf=bad_csrf,
+                )
+                self.assertEqual(resp.status_code, 403)
+
+        # Missing and wrong CSRF on non-multipart import.
+        resp_non_mp = await self.client.post("/characters/import", data={})
+        self.assertEqual(resp_non_mp.status_code, 403)
+
+        # Missing and wrong CSRF on delete.
+        for label, payload in (
+            ("missing", {}),
+            ("wrong", {"csrf_token": "0" * 32}),
+        ):
+            with self.subTest(endpoint="delete", case=label):
+                resp = await self.client.post(f"/characters/{card_id}/delete", data=payload)
+                self.assertEqual(resp.status_code, 403)
+
+        # Catalog unchanged and csrf.rejected audit rows written.
+        self.assertEqual(len(list_character_cards(self.conn)), 1)
+        self.assertIsNotNone(get_character_card(self.conn, card_id))
+        csrf_audits = self.conn.execute(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'csrf.rejected'"
+        ).fetchone()[0]
+        self.assertEqual(csrf_audits, 5)
+        self.provider.probe.assert_not_awaited()
+
+    async def test_valid_v1_json_v2_png_and_v3_json_imports_and_navigation(self) -> None:
+        # 1. Valid V1 JSON import.
+        v1_resp = await self._import_upload(
+            _json_bytes(_v1_card()),
+            filename="starlight.json",
+            content_type="application/json",
+        )
+        self.assertEqual(v1_resp.status_code, 303)
+        self.assertRegex(v1_resp.headers["location"], r"^/characters/\d+\?notice=imported$")
+        v1_detail = await self.client.get(v1_resp.headers["location"])
+        self.assertEqual(v1_detail.status_code, 200)
+        self.assertIn("Starlight Navigator", v1_detail.text)
+        self.assertIn("chara_card_v1", v1_detail.text)
+        self.assertIn("Character card imported.", v1_detail.text)
+        self.assertIn("Heading 042 mark 7.", v1_detail.text)
+        self.assertNotIn("data-character-warnings", v1_detail.text)
+
+        # 2. Valid V2 PNG import.
+        self.now = datetime(2026, 12, 7, 12, 5, 0, tzinfo=timezone.utc)
+        v2_png = _card_png("chara", _v2_card())
+        v2_resp = await self._import_upload(
+            v2_png,
+            filename="brass.png",
+            content_type="image/png",
+        )
+        self.assertEqual(v2_resp.status_code, 303)
+        v2_detail = await self.client.get(v2_resp.headers["location"])
+        self.assertEqual(v2_detail.status_code, 200)
+        self.assertIn("Brass Librarian", v2_detail.text)
+        self.assertIn("chara_card_v2", v2_detail.text)
+        self.assertIn("The inner vault opens only at midnight.", v2_detail.text)
+        self.assertIn("Archive Guild", v2_detail.text)
+
+        # 3. Valid V3 JSON import (spec_version 3.1 + skipped lore entry -> compatibility warnings).
+        self.now = datetime(2026, 12, 7, 12, 10, 0, tzinfo=timezone.utc)
+        v3_card = _v3_card(
+            {
+                "name": "Orbital Cartographer",
+                "nickname": "Orbi",
+                "character_book": {
+                    "entries": [
+                        {
+                            "keys": ["beacon"],
+                            "content": "The north beacon pulses every hour.",
+                            "enabled": True,
+                            "insertion_order": 5,
+                            "position": "before_char",
+                        },
+                        {
+                            "keys": ["/regex.*/i"],
+                            "content": "Regex keys are unsupported.",
+                            "enabled": True,
+                            "insertion_order": 6,
+                            "position": "after_char",
+                        },
+                    ]
+                },
+            },
+            spec_version="3.1",
+        )
+        v3_resp = await self._import_upload(
+            _json_bytes(v3_card),
+            filename="orbital.json",
+            content_type="application/json",
+        )
+        self.assertEqual(v3_resp.status_code, 303)
+        self.assertRegex(
+            v3_resp.headers["location"],
+            r"^/characters/\d+\?notice=imported-warnings$",
+        )
+        v3_detail = await self.client.get(v3_resp.headers["location"])
+        self.assertEqual(v3_detail.status_code, 200)
+        self.assertIn("Orbital Cartographer", v3_detail.text)
+        self.assertIn("chara_card_v3", v3_detail.text)
+        self.assertIn("Compatibility warning", v3_detail.text)
+        self.assertIn("spec_version 3.1", v3_detail.text)
+        self.assertIn("Lore entry 1 skipped:", v3_detail.text)
+        self.assertIn("data-lore-skip-warnings", v3_detail.text)
+        self.assertIn("The north beacon pulses every hour.", v3_detail.text)
+        self.assertNotIn("Regex keys are unsupported.", v3_detail.text)
+
+        # Verify GET /characters list view, nav label, accessibility, and generic copy.
+        list_resp = await self.client.get("/characters")
+        self.assertEqual(list_resp.status_code, 200)
+        self.assertEqual(list_resp.headers["cache-control"], "no-store")
+        for expected in (
+            "Starlight Navigator",
+            "Brass Librarian",
+            "Orbital Cartographer",
+            "chara_card_v1",
+            "chara_card_v2",
+            "chara_card_v3",
+            "2026-12-07 12:00:00 UTC",
+            "2026-12-07 12:05:00 UTC",
+            "2026-12-07 12:10:00 UTC",
+        ):
+            self.assertIn(expected, list_resp.text)
+        self.assertNotIn("arky", list_resp.text.lower())
+        for detail_resp in (v1_detail, v2_detail, v3_detail):
+            self.assertNotIn("arky", detail_resp.text.lower())
+
+        dom = _inspect(list_resp.text)
+        self.assertFalse(dom.has_inline_script)
+        self.assertEqual(dom.tables_outside_wrap, 0)
+        self.assertEqual(len(dom.table_wraps), 1)
+        self.assertEqual(dom.table_wraps[0].get("tabindex"), "0")
+        self.assertEqual(dom.table_wraps[0].get("role"), "region")
+        self.assertTrue(all(label and label.strip() for label in dom.td_labels))
+
+        # Import form has multipart enctype, file input name="file", and CSRF field.
+        import_forms = [
+            f for f in dom.forms if f["attrs"].get("action") == "/characters/import"  # type: ignore[union-attr]
+        ]
+        self.assertEqual(len(import_forms), 1)
+        import_form = import_forms[0]
+        import_attrs = import_form["attrs"]
+        assert isinstance(import_attrs, dict)
+        self.assertEqual(import_attrs.get("method", "").lower(), "post")
+        self.assertEqual(import_attrs.get("enctype"), "multipart/form-data")
+        import_inputs = import_form["inputs"]
+        assert isinstance(import_inputs, list)
+        file_inputs = [
+            inp for inp in import_inputs if inp.get("type") == "file" and inp.get("name") == "file"
+        ]
+        csrf_inputs = [
+            inp for inp in import_inputs if inp.get("name") == "csrf_token" and inp.get("value") == self.csrf
+        ]
+        self.assertEqual(len(file_inputs), 1)
+        self.assertEqual(len(csrf_inputs), 1)
+
+        char_nav = [
+            (text, attrs) for text, attrs in dom.nav_links if attrs.get("href") == "/characters"
+        ]
+        self.assertEqual([text for text, _ in char_nav], ["Characters"])
+        self.assertEqual(char_nav[0][1].get("aria-current"), "page")
+
+        # Detail page highlights Characters nav item and wraps delete form in a confirmation disclosure.
+        detail_dom = _inspect(v3_detail.text)
+        self.assertFalse(detail_dom.has_inline_script)
+        detail_char_nav = [
+            attrs for _, attrs in detail_dom.nav_links if attrs.get("href") == "/characters"
+        ]
+        self.assertEqual(detail_char_nav[0].get("aria-current"), "page")
+
+        v3_id = next(c.id for c in list_character_cards(self.conn) if c.name == "Orbital Cartographer")
+        delete_action = f"/characters/{v3_id}/delete"
+        delete_forms = [
+            f for f in detail_dom.forms if f["attrs"].get("action") == delete_action  # type: ignore[union-attr]
+        ]
+        self.assertEqual(len(delete_forms), 1)
+        delete_form = delete_forms[0]
+        delete_attrs = delete_form["attrs"]
+        assert isinstance(delete_attrs, dict)
+        self.assertEqual(delete_attrs.get("method", "").lower(), "post")
+        self.assertTrue(delete_form["inside_confirm_disclosure"])
+        delete_inputs = delete_form["inputs"]
+        assert isinstance(delete_inputs, list)
+        delete_csrf_inputs = [
+            inp for inp in delete_inputs if inp.get("name") == "csrf_token" and inp.get("value") == self.csrf
+        ]
+        self.assertEqual(len(delete_csrf_inputs), 1)
+        matching_disclosures = [
+            d for d in detail_dom.confirm_disclosures if delete_action in d["form_actions"]  # type: ignore[operator]
+        ]
+        self.assertEqual(len(matching_disclosures), 1)
+        summaries = matching_disclosures[0]["summaries"]
+        assert isinstance(summaries, list)
+        self.assertEqual(len(summaries), 1)
+        self.assertIn("Delete", str(summaries[0]["text"]))
+
+        # Audit rows recorded for all three imports.
+        import_audits = self.conn.execute(
+            "SELECT actor, action, target, change_json FROM audit_log "
+            "WHERE action = 'character.card.import' ORDER BY id ASC"
+        ).fetchall()
+        self.assertEqual(len(import_audits), 3)
+        self.assertEqual(
+            [row["actor"] for row in import_audits],
+            [PANEL_ACTOR, PANEL_ACTOR, PANEL_ACTOR],
+        )
+        self.assertEqual(
+            [json.loads(row["change_json"])["source_spec"] for row in import_audits],
+            ["chara_card_v1", "chara_card_v2", "chara_card_v3"],
+        )
+
+    async def test_duplicate_import_returns_existing_card_without_error(self) -> None:
+        card = _v2_card({"name": "Duplicate Fixture"})
+        first = await self._import_upload(_json_bytes(card), filename="first.json")
+        self.assertEqual(first.status_code, 303)
+        cards_after_first = list_character_cards(self.conn)
+        self.assertEqual(len(cards_after_first), 1)
+        card_id = cards_after_first[0].id
+
+        # Re-upload the same canonical card wrapped as a PNG.
+        second = await self._import_upload(
+            _card_png("chara", card),
+            filename="second.png",
+            content_type="image/png",
+        )
+        self.assertEqual(second.status_code, 303)
+        self.assertEqual(second.headers["location"], f"/characters/{card_id}?notice=duplicate")
+
+        page = await self.client.get(second.headers["location"])
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Duplicate Fixture", page.text)
+        self.assertIn("already in the catalog", page.text)
+        self.assertNotIn("alert-error", page.text)
+        self.assertEqual(len(list_character_cards(self.conn)), 1)
+
+    async def test_invalid_uploads_rejected_without_500(self) -> None:
+        # 1. Unsupported spec family.
+        unsupported = _json_bytes(
+            {"spec": "unknown_family_v9", "spec_version": "9.0", "data": {"name": "Nope"}}
+        )
+        r_family = await self._import_upload(unsupported, filename="bad.json")
+        self.assertEqual(r_family.status_code, 400)
+        self.assertIn("Unsupported character card spec family", r_family.text)
+
+        # 2. Malformed PNG (corrupted CRC and missing metadata).
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        bad_crc_png = b"".join(
+            [
+                PNG_SIGNATURE,
+                _png_chunk(b"IHDR", ihdr),
+                _text_chunk(
+                    "chara",
+                    base64.b64encode(_json_bytes(_v1_card())),
+                    crc_override=0xDEADBEEF,
+                ),
+                _png_chunk(b"IEND", b""),
+            ]
+        )
+        r_png_crc = await self._import_upload(bad_crc_png, filename="bad.png", content_type="image/png")
+        self.assertEqual(r_png_crc.status_code, 400)
+        self.assertIn("CRC", r_png_crc.text)
+
+        truncated_png = PNG_SIGNATURE + b"\x00\x00\x00"
+        r_png_trunc = await self._import_upload(
+            truncated_png,
+            filename="trunc.png",
+            content_type="image/png",
+        )
+        self.assertEqual(r_png_trunc.status_code, 400)
+        self.assertIn("PNG file ended mid-chunk header.", r_png_trunc.text)
+
+        # 3. Oversize file (> 480 KiB cap, still under 512 KiB panel body limit).
+        over_480k = b"{" + (b" " * (MAX_UPLOAD_BYTES + 1024)) + b"}"
+        self.assertLess(len(over_480k), MAX_BODY_BYTES - 1024)
+        r_over_file = await self._import_upload(over_480k, filename="large.json")
+        self.assertEqual(r_over_file.status_code, 413)
+        self.assertIn("480 KiB", r_over_file.text)
+
+        # 4. Oversize total HTTP body (> 512 KiB panel body limit).
+        over_512k = b"x" * (MAX_BODY_BYTES + 4096)
+        r_over_body = await self._import_upload(over_512k, filename="huge.png", content_type="image/png")
+        self.assertEqual(r_over_body.status_code, 413)
+
+        # 5. Malformed multipart payloads.
+        malformed_cases = [
+            ("missing_boundary", {"content-type": "multipart/form-data"}, b"--abc\r\n"),
+            (
+                "bad_boundary_body",
+                {"content-type": "multipart/form-data; boundary=xyz"},
+                b"not a valid multipart payload",
+            ),
+            (
+                "bad_part_header",
+                {"content-type": "multipart/form-data; boundary=xyz"},
+                b"--xyz\r\nBrokenHeaderWithoutColon\r\n\r\nhello\r\n--xyz--\r\n",
+            ),
+        ]
+        for label, headers, body in malformed_cases:
+            with self.subTest(malformed_multipart=label):
+                r_bad_mp = await self.client.post(
+                    "/characters/import",
+                    headers=headers,
+                    content=body,
+                )
+                self.assertEqual(r_bad_mp.status_code, 400)
+                self.assertIn("Malformed", r_bad_mp.text)
+
+        # 6. Empty file, non-multipart request, and missing-file multipart branch (with valid CSRF).
+        r_empty = await self._import_upload(b"", filename="empty.json")
+        self.assertEqual(r_empty.status_code, 400)
+        self.assertIn("Uploaded file is empty.", r_empty.text)
+
+        r_no_file_non_mp = await self.client.post(
+            "/characters/import",
+            data={"csrf_token": self.csrf},
+        )
+        self.assertEqual(r_no_file_non_mp.status_code, 400)
+        self.assertIn(
+            "Upload must be submitted as multipart/form-data with a PNG or JSON file.",
+            r_no_file_non_mp.text,
+        )
+
+        r_no_file_mp = await self.client.post(
+            "/characters/import",
+            files={"csrf_token": (None, self.csrf)},
+        )
+        self.assertEqual(r_no_file_mp.status_code, 400)
+        self.assertIn(
+            "Please choose a PNG or JSON character card file to import.",
+            r_no_file_mp.text,
+        )
+
+        self.assertEqual(list_character_cards(self.conn), [])
+        self.provider.probe.assert_not_awaited()
+
+    async def test_error_alerts_truncate_long_user_input_and_escape_html(self) -> None:
+        long_spec_payload = _json_bytes(
+            {
+                "spec": "<script>spec()</script>" + ("s" * 2000),
+                "spec_version": "9.0",
+                "data": {"name": "Nope"},
+            }
+        )
+        long_v2_version_str = _json_bytes(
+            {
+                "spec": "chara_card_v2",
+                "spec_version": "<img src=x onerror=1>" + ("v" * 2000),
+                "data": {"name": "Nope"},
+            }
+        )
+        long_v2_version_list = _json_bytes(
+            {
+                "spec": "chara_card_v2",
+                "spec_version": ["<b>bad</b>", "x" * 2000],
+                "data": {"name": "Nope"},
+            }
+        )
+        dup_key = "<svg onload=1>" + ("k" * 2000)
+        dup_key_json = (
+            "{" + json.dumps(dup_key) + ": 1, " + json.dumps(dup_key) + ": 2}"
+        ).encode("utf-8")
+
+        cases = (
+            (
+                "unsupported_spec_family",
+                long_spec_payload,
+                "Unsupported character card spec family:",
+                "<script>spec()</script>",
+            ),
+            (
+                "v2_spec_version_string",
+                long_v2_version_str,
+                "Unsupported chara_card_v2 spec_version:",
+                "<img src=x onerror=1>",
+            ),
+            (
+                "v2_spec_version_non_string",
+                long_v2_version_list,
+                "Unsupported chara_card_v2 spec_version:",
+                "<b>bad</b>",
+            ),
+            (
+                "duplicate_json_key",
+                dup_key_json,
+                "Duplicate JSON object key:",
+                "<svg onload=1>",
+            ),
+        )
+
+        for label, payload, expected_prefix, raw_html_snippet in cases:
+            with self.subTest(case=label):
+                resp = await self._import_upload(payload, filename=f"{label}.json")
+                self.assertEqual(resp.status_code, 400)
+                self.assertNotIn(raw_html_snippet, resp.text)
+                self.assertNotIn("&amp;lt;", resp.text)
+
+                dom = _inspect(resp.text)
+                self.assertEqual(len(dom.error_alerts), 1)
+                alert_text = dom.error_alerts[0]
+                self.assertLessEqual(len(alert_text), 500)
+                self.assertEqual(len(alert_text), 500)
+                self.assertTrue(alert_text.endswith("..."))
+                self.assertTrue(alert_text.startswith(expected_prefix))
+
+        self.assertEqual(list_character_cards(self.conn), [])
+
+    async def test_list_and_details_render_escaped_content_warnings_and_no_raw_html(self) -> None:
+        xss_card = _v3_card(
+            {
+                "name": '<script>alert("name")</script>',
+                "description": '<img src=x onerror=alert("desc")> & {{<script>macro</script>}}',
+                "personality": "<b>sharp</b> & witty",
+                "scenario": '<svg onload="alert(1)">hallway</svg>',
+                "system_prompt": "<iframe src=javascript:alert(1)></iframe>",
+                "post_history_instructions": "<style>body{display:none}</style>",
+                "first_mes": '<a href="javascript:alert(1)">hello</a>',
+                "alternate_greetings": ["<script>alt()</script>"],
+                "mes_example": (
+                    "<START>\n"
+                    "{{user}}: <script>u()</script>\n"
+                    "{{char}}: <img src=x onerror=c()>\n"
+                    "<START>\n"
+                    "unrecognized <script>raw()</script> block"
+                ),
+                "creator": "<em>Creator</em>",
+                "character_version": "<script>v</script>",
+                "creator_notes": "<script>notes()</script>",
+                "tags": ["<script>tag</script>"],
+                "nickname": "<script>nick</script>",
+                "character_book": {
+                    "entries": [
+                        {
+                            "keys": ["<script>key</script>"],
+                            "secondary_keys": ["<img src=x>"],
+                            "content": "<script>lore()</script> details",
+                            "enabled": True,
+                            "insertion_order": 1,
+                            "position": "after_char",
+                        },
+                        {
+                            "keys": ["skipped-key"],
+                            "content": "@@depth 1\nunsupported decorator",
+                            "enabled": True,
+                            "insertion_order": 2,
+                            "position": "after_char",
+                        },
+                    ]
+                },
+            },
+            spec_version="3.2",
+        )
+        imp = await self._import_upload(_json_bytes(xss_card))
+        self.assertEqual(imp.status_code, 303)
+        card_id = list_character_cards(self.conn)[0].id
+
+        # Check list page escaping and unknown notice rejection.
+        list_page = await self.client.get("/characters?notice=<script>notice_xss()</script>")
+        self.assertEqual(list_page.status_code, 200)
+        self.assertNotIn('<script>alert("name")</script>', list_page.text)
+        self.assertNotIn("<script>notice_xss()</script>", list_page.text)
+        self.assertIn("&lt;script&gt;alert(&#34;name&#34;)&lt;/script&gt;", list_page.text)
+        self.assertNotIn("&amp;lt;script&amp;gt;", list_page.text)
+
+        # Check detail page escaping, compatibility warnings, lore skip warnings, and no double-escape.
+        detail_page = await self.client.get(
+            f"/characters/{card_id}?notice=<script>detail_notice()</script>"
+        )
+        self.assertEqual(detail_page.status_code, 200)
+        for raw_injection in (
+            '<script>alert("name")</script>',
+            '<img src=x onerror=alert("desc")>',
+            "<script>macro</script>",
+            "<b>sharp</b>",
+            '<svg onload="alert(1)">',
+            "<iframe src=javascript:alert(1)>",
+            "<style>body{display:none}</style>",
+            '<a href="javascript:alert(1)">',
+            "<script>alt()</script>",
+            "<script>u()</script>",
+            "<img src=x onerror=c()>",
+            "<script>raw()</script>",
+            "<em>Creator</em>",
+            "<script>notes()</script>",
+            "<script>tag</script>",
+            "<script>nick</script>",
+            "<script>key</script>",
+            "<script>lore()</script>",
+            "<script>detail_notice()</script>",
+        ):
+            self.assertNotIn(raw_injection, detail_page.text)
+
+        # Verify single-escaped content and warnings are present.
+        self.assertIn("&lt;script&gt;alert(&#34;name&#34;)&lt;/script&gt;", detail_page.text)
+        self.assertIn("&lt;script&gt;lore()&lt;/script&gt; details", detail_page.text)
+        self.assertIn("{{&lt;script&gt;macro&lt;/script&gt;}}", detail_page.text)
+        self.assertIn("spec_version 3.2", detail_page.text)
+        self.assertIn("Lore entry 1 skipped:", detail_page.text)
+        self.assertIn("Example block 1 was not recognized", detail_page.text)
+        self.assertNotIn("&amp;lt;script&amp;gt;", detail_page.text)
+
+    async def test_delete_unassigned_missing_and_conflict_paths(self) -> None:
+        # Import two cards.
+        r1 = await self._import_upload(_json_bytes(_v1_card(name="Delete Me")))
+        self.assertEqual(r1.status_code, 303)
+        r2 = await self._import_upload(_json_bytes(_v1_card(name="Keep FK Referenced")))
+        self.assertEqual(r2.status_code, 303)
+
+        by_name = {c.name: c.id for c in list_character_cards(self.conn)}
+        delete_id = by_name["Delete Me"]
+        fk_id = by_name["Keep FK Referenced"]
+
+        # Unassigned delete succeeds -> 303 /characters?notice=deleted and writes audit row.
+        deleted = await self.client.post(
+            f"/characters/{delete_id}/delete",
+            data={"csrf_token": self.csrf},
+            follow_redirects=False,
+        )
+        self.assertEqual(deleted.status_code, 303)
+        self.assertEqual(deleted.headers["location"], "/characters?notice=deleted")
+        self.assertIsNone(get_character_card(self.conn, delete_id))
+        after_list = await self.client.get(deleted.headers["location"])
+        self.assertEqual(after_list.status_code, 200)
+        self.assertIn("Character card deleted.", after_list.text)
+
+        delete_audits = self.conn.execute(
+            "SELECT actor, action, target, change_json FROM audit_log "
+            "WHERE action = 'character.card.delete' ORDER BY id ASC"
+        ).fetchall()
+        self.assertEqual(len(delete_audits), 1)
+        self.assertEqual(delete_audits[0]["actor"], PANEL_ACTOR)
+        self.assertEqual(delete_audits[0]["target"], f"character_card:{delete_id}")
+        self.assertEqual(json.loads(delete_audits[0]["change_json"])["card_id"], delete_id)
+
+        # Missing card / huge int ID -> 404 without 500.
+        for missing_id in (delete_id, 999999, 10**25):
+            r_get = await self.client.get(f"/characters/{missing_id}")
+            self.assertEqual(r_get.status_code, 404)
+            r_del = await self.client.post(
+                f"/characters/{missing_id}/delete",
+                data={"csrf_token": self.csrf},
+            )
+            self.assertEqual(r_del.status_code, 404)
+
+        # Conflict path: foreign-key RESTRICT constraint blocks delete with 409.
+        with transaction(self.conn):
+            self.conn.execute(
+                "CREATE TABLE test_card_fk_guard ("
+                "  id INTEGER PRIMARY KEY,"
+                "  card_id INTEGER NOT NULL REFERENCES character_cards(id) ON DELETE RESTRICT"
+                ")"
+            )
+            self.conn.execute(
+                "INSERT INTO test_card_fk_guard (card_id) VALUES (?)",
+                (fk_id,),
+            )
+
+        fk_conflict = await self.client.post(
+            f"/characters/{fk_id}/delete",
+            data={"csrf_token": self.csrf},
+            follow_redirects=False,
+        )
+        self.assertEqual(fk_conflict.status_code, 409)
+        self.assertIn("Cannot delete this character card", fk_conflict.text)
+        self.assertIn("currently referenced by channel assignments", fk_conflict.text)
+        self.assertNotIn("1 assignment(s)", fk_conflict.text)
+        self.assertIsNotNone(get_character_card(self.conn, fk_id))
+        delete_audits_after_conflict = self.conn.execute(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'character.card.delete'"
+        ).fetchone()[0]
+        self.assertEqual(delete_audits_after_conflict, 1)
+
+    async def test_no_provider_probe_or_chat_settings_write_during_import_or_delete(self) -> None:
+        before_settings = load_chat_settings_row(self.conn)
+        before_chat_audits = self.conn.execute(
+            "SELECT COUNT(*) FROM audit_log WHERE action LIKE 'chat.%'"
+        ).fetchone()[0]
+
+        # Import V1 JSON, V2 PNG, duplicate, and invalid payload.
+        r1 = await self._import_upload(_json_bytes(_v1_card(name="Quiet Card 1")))
+        self.assertEqual(r1.status_code, 303)
+        r2 = await self._import_upload(
+            _card_png("chara", _v2_card({"name": "Quiet Card 2"})),
+            filename="q2.png",
+            content_type="image/png",
+        )
+        self.assertEqual(r2.status_code, 303)
+        r_dup = await self._import_upload(_json_bytes(_v1_card(name="Quiet Card 1")))
+        self.assertEqual(r_dup.status_code, 303)
+        r_bad = await self._import_upload(b"{bad json", filename="bad.json")
+        self.assertEqual(r_bad.status_code, 400)
+
+        # Inspect and delete both cards.
+        for card in list_character_cards(self.conn):
+            detail = await self.client.get(f"/characters/{card.id}")
+            self.assertEqual(detail.status_code, 200)
+            deleted = await self.client.post(
+                f"/characters/{card.id}/delete",
+                data={"csrf_token": self.csrf},
+            )
+            self.assertEqual(deleted.status_code, 303)
+
+        self.provider.probe.assert_not_awaited()
+        self.assertEqual(load_chat_settings_row(self.conn), before_settings)
+        after_chat_audits = self.conn.execute(
+            "SELECT COUNT(*) FROM audit_log WHERE action LIKE 'chat.%'"
+        ).fetchone()[0]
+        self.assertEqual(after_chat_audits, before_chat_audits)
+
+
+if __name__ == "__main__":
+    unittest.main()

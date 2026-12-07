@@ -23,8 +23,26 @@ from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse,
 from fastapi.templating import Jinja2Templates
 import jinja2
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException
+from starlette.formparsers import MultiPartException
 
 from aibot.core import registry
+from aibot.core.character_cards import (
+    DEFAULT_LORE_SCAN_DEPTH,
+    MAX_UPLOAD_BYTES,
+    CharacterCardConflictError,
+    CharacterCardError,
+    CharacterCardImportResult,
+    CharacterCardNotFoundError,
+    CharacterCardParseError,
+    CharacterCardRecord,
+    CharacterCardValidationError,
+    delete_character_card,
+    get_character_card,
+    import_character_card,
+    list_character_cards,
+)
 from aibot.core.config import Config
 from aibot.core.chat_provider import ChatProvider, ChatProviderError
 from aibot.core.chat_settings import (
@@ -124,6 +142,22 @@ _LOGIN_NOTICES: dict[str, str] = {
 _SETTINGS_NOTICES: dict[str, str] = {
     "session-revoked": "Session revoked.",
 }
+_SQLITE_INT64_MAX = (1 << 63) - 1
+_MAX_PANEL_ERROR_CHARS = 500
+_CHARACTER_LIST_NOTICES: dict[str, tuple[str, str]] = {
+    "deleted": ("Character card deleted.", "alert-success"),
+}
+_CHARACTER_DETAIL_NOTICES: dict[str, tuple[str, str]] = {
+    "imported": ("Character card imported.", "alert-success"),
+    "imported-warnings": (
+        "Character card imported with compatibility warnings. Review the warnings below.",
+        "alert-warn",
+    ),
+    "duplicate": (
+        "This character card is already in the catalog. Showing the existing card.",
+        "alert-info",
+    ),
+}
 
 
 def connect_panel(db_path: Path) -> sqlite3.Connection:
@@ -149,6 +183,15 @@ def panel_capabilities(manifests: Iterable[FeatureManifest] = MANIFESTS) -> Capa
 
 def _utf8_len(value: str) -> int:
     return len(value.encode("utf-8"))
+
+
+def _truncate_panel_error(message: str, *, max_chars: int = _MAX_PANEL_ERROR_CHARS) -> str:
+    """Bound panel alert error text by Unicode code points before Jinja escaping."""
+    if len(message) <= max_chars:
+        return message
+    if max_chars <= 3:
+        return message[:max_chars]
+    return f"{message[: max_chars - 3]}..."
 
 
 def _default_now() -> datetime:
@@ -488,6 +531,113 @@ def _load_persona_view(conn: sqlite3.Connection) -> tuple[dict[str, str], list[d
             }
         )
     return persona_data, history
+
+
+def _load_characters_list_view(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": item.id,
+            "name": item.name,
+            "source_spec": item.source_spec,
+            "normalizer_version": item.normalizer_version,
+            "import_hash": item.import_hash,
+            "created_at": item.created_at,
+            "created_at_display": _format_utc_timestamp(item.created_at),
+            "assignment_count": item.assignment_count,
+        }
+        for item in list_character_cards(conn)
+    ]
+
+
+def _build_character_detail_view(card: CharacterCardRecord) -> dict[str, Any]:
+    defn = card.definition if isinstance(card.definition, dict) else {}
+    raw_greetings = defn.get("greetings")
+    greetings = raw_greetings if isinstance(raw_greetings, dict) else {}
+    raw_creator = defn.get("creator_metadata")
+    creator_meta = raw_creator if isinstance(raw_creator, dict) else {}
+
+    warnings = [str(w) for w in defn.get("warnings", [])]
+    lore_skip_warnings = [
+        w for w in warnings if w.startswith("Lore entry ") and " skipped: " in w
+    ]
+
+    creator_view = {
+        "creator": str(creator_meta.get("creator", "")),
+        "character_version": str(creator_meta.get("character_version", "")),
+        "creator_notes": str(creator_meta.get("creator_notes", "")),
+        "tags": [str(tag) for tag in creator_meta.get("tags", [])],
+        "nickname": str(creator_meta.get("nickname", "")),
+    }
+    has_creator_metadata = bool(
+        creator_view["creator"]
+        or creator_view["character_version"]
+        or creator_view["creator_notes"]
+        or creator_view["tags"]
+        or creator_view["nickname"]
+    )
+
+    examples_view = [
+        [
+            {
+                "speaker": str(turn.get("speaker", "")),
+                "content": str(turn.get("content", "")),
+            }
+            for turn in block
+            if isinstance(turn, dict)
+        ]
+        for block in defn.get("examples", [])
+        if isinstance(block, list)
+    ]
+
+    lore_entries_view = [
+        {
+            "keys": [str(k) for k in entry.get("keys", [])],
+            "secondary_keys": [str(k) for k in entry.get("secondary_keys", [])],
+            "content": str(entry.get("content", "")),
+            "enabled": bool(entry.get("enabled", False)),
+            "constant": bool(entry.get("constant", False)),
+            "selective": bool(entry.get("selective", False)),
+            "selective_logic": str(entry.get("selective_logic", "")),
+            "case_sensitive": bool(entry.get("case_sensitive", False)),
+            "match_whole_words": bool(entry.get("match_whole_words", False)),
+            "scan_depth": int(entry.get("scan_depth", DEFAULT_LORE_SCAN_DEPTH)),
+            "use_probability": bool(entry.get("use_probability", True)),
+            "probability": entry.get("probability", 100),
+            "position": str(entry.get("position", "")),
+            "insertion_order": entry.get("insertion_order", 0),
+        }
+        for entry in defn.get("lore_entries", [])
+        if isinstance(entry, dict)
+    ]
+
+    return {
+        "id": card.id,
+        "name": card.name,
+        "source_spec": card.source_spec,
+        "normalizer_version": card.normalizer_version,
+        "import_hash": card.import_hash,
+        "created_at": card.created_at,
+        "created_at_display": _format_utc_timestamp(card.created_at),
+        "assignment_count": card.assignment_count,
+        "description": str(defn.get("description", "")),
+        "personality": str(defn.get("personality", "")),
+        "scenario": str(defn.get("scenario", "")),
+        "system_prompt": str(defn.get("system_prompt", "")),
+        "post_history_instructions": str(defn.get("post_history_instructions", "")),
+        "examples": examples_view,
+        "unrecognized_examples": [str(b) for b in defn.get("unrecognized_examples", [])],
+        "greetings": {
+            "first_mes": str(greetings.get("first_mes", "")),
+            "alternate_greetings": [
+                str(item) for item in greetings.get("alternate_greetings", [])
+            ],
+        },
+        "creator_metadata": creator_view,
+        "has_creator_metadata": has_creator_metadata,
+        "lore_entries": lore_entries_view,
+        "warnings": warnings,
+        "lore_skip_warnings": lore_skip_warnings,
+    }
 
 
 def _load_features_view(
@@ -1948,6 +2098,274 @@ def create_app(
             )
 
         return RedirectResponse("/persona?notice=restored", status_code=303)
+
+    def _characters_list_page(
+        request: Request,
+        *,
+        error: str | None = None,
+        notice: str | None = None,
+        notice_class: str | None = None,
+        status_code: int = 200,
+    ) -> Response:
+        try:
+            with db_lock:
+                cards = _load_characters_list_view(active_conn)
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+        except sqlite3.Error:
+            return PlainTextResponse("Character catalog unavailable.", status_code=503)
+        return templates.TemplateResponse(
+            request,
+            "characters.html",
+            _template_ctx(
+                request,
+                cards=cards,
+                error=_truncate_panel_error(error) if error is not None else None,
+                notice=notice,
+                notice_class=notice_class,
+            ),
+            status_code=status_code,
+        )
+
+    def _character_detail_page(
+        request: Request,
+        card_id: int,
+        *,
+        error: str | None = None,
+        notice: str | None = None,
+        notice_class: str | None = None,
+        status_code: int = 200,
+    ) -> Response:
+        if card_id < 1 or card_id > _SQLITE_INT64_MAX:
+            return _characters_list_page(
+                request,
+                error="Character card not found.",
+                status_code=404,
+            )
+        try:
+            with db_lock:
+                card = get_character_card(active_conn, card_id)
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+        except sqlite3.Error:
+            return PlainTextResponse("Character catalog unavailable.", status_code=503)
+        if card is None:
+            return _characters_list_page(
+                request,
+                error="Character card not found.",
+                status_code=404,
+            )
+        return templates.TemplateResponse(
+            request,
+            "character_detail.html",
+            _template_ctx(
+                request,
+                card=_build_character_detail_view(card),
+                error=_truncate_panel_error(error) if error is not None else None,
+                notice=notice,
+                notice_class=notice_class,
+            ),
+            status_code=status_code,
+        )
+
+    @app.get("/characters")
+    async def characters_get(request: Request) -> Response:
+        notice_key = request.query_params.get("notice", "").strip()
+        notice_pair = _CHARACTER_LIST_NOTICES.get(notice_key)
+        notice, notice_class = notice_pair if notice_pair is not None else (None, None)
+        return await run_in_threadpool(
+            _characters_list_page,
+            request,
+            notice=notice,
+            notice_class=notice_class,
+        )
+
+    @app.post("/characters/import")
+    async def characters_import_post(request: Request) -> Response:
+        content_type = request.headers.get("content-type", "")
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        if media_type != "multipart/form-data":
+            try:
+                form = await request.form()
+            except (HTTPException, MultiPartException, ValueError):
+                return await run_in_threadpool(
+                    _characters_list_page,
+                    request,
+                    error="Malformed upload request. Please upload a PNG or JSON character card.",
+                    status_code=400,
+                )
+            try:
+                csrf_error = _check_csrf(request, form.get("csrf_token"))
+                if csrf_error is not None:
+                    return csrf_error
+            finally:
+                await form.close()
+            return await run_in_threadpool(
+                _characters_list_page,
+                request,
+                error="Upload must be submitted as multipart/form-data with a PNG or JSON file.",
+                status_code=400,
+            )
+
+        try:
+            form = await request.form(
+                max_files=4,
+                max_fields=16,
+                max_part_size=MAX_BODY_BYTES,
+            )
+        except (HTTPException, MultiPartException, ValueError):
+            return await run_in_threadpool(
+                _characters_list_page,
+                request,
+                error="Malformed multipart upload. Please upload a valid PNG or JSON character card.",
+                status_code=400,
+            )
+
+        try:
+            csrf_error = _check_csrf(request, form.get("csrf_token"))
+            if csrf_error is not None:
+                return csrf_error
+
+            upload = form.get("file")
+            if not isinstance(upload, UploadFile):
+                return await run_in_threadpool(
+                    _characters_list_page,
+                    request,
+                    error="Please choose a PNG or JSON character card file to import.",
+                    status_code=400,
+                )
+
+            raw_bytes = await upload.read(MAX_UPLOAD_BYTES + 1)
+        finally:
+            await form.close()
+
+        if not raw_bytes:
+            return await run_in_threadpool(
+                _characters_list_page,
+                request,
+                error="Uploaded file is empty. Please choose a PNG or JSON character card.",
+                status_code=400,
+            )
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
+            return await run_in_threadpool(
+                _characters_list_page,
+                request,
+                error=f"Uploaded file exceeds the {MAX_UPLOAD_BYTES // 1024} KiB limit.",
+                status_code=413,
+            )
+
+        def _do_import() -> CharacterCardImportResult:
+            with db_lock:
+                return import_character_card(
+                    active_conn,
+                    raw_bytes,
+                    actor=PANEL_ACTOR,
+                    now=clock(),
+                )
+
+        try:
+            result = await run_in_threadpool(_do_import)
+        except CharacterCardValidationError as exc:
+            status = 413 if exc.category == "upload_too_large" else 400
+            return await run_in_threadpool(
+                _characters_list_page,
+                request,
+                error=_truncate_panel_error(str(exc)),
+                status_code=status,
+            )
+        except (CharacterCardParseError, CharacterCardError) as exc:
+            return await run_in_threadpool(
+                _characters_list_page,
+                request,
+                error=_truncate_panel_error(str(exc)),
+                status_code=400,
+            )
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+        except sqlite3.Error:
+            return PlainTextResponse("Character catalog unavailable.", status_code=503)
+
+        if result.duplicate:
+            notice_key = "duplicate"
+        elif result.warnings:
+            notice_key = "imported-warnings"
+        else:
+            notice_key = "imported"
+        return RedirectResponse(
+            f"/characters/{result.card_id}?notice={notice_key}",
+            status_code=303,
+        )
+
+    @app.get("/characters/{card_id}")
+    async def character_detail_get(request: Request, card_id: int) -> Response:
+        notice_key = request.query_params.get("notice", "").strip()
+        notice_pair = _CHARACTER_DETAIL_NOTICES.get(notice_key)
+        notice, notice_class = notice_pair if notice_pair is not None else (None, None)
+        return await run_in_threadpool(
+            _character_detail_page,
+            request,
+            card_id,
+            notice=notice,
+            notice_class=notice_class,
+        )
+
+    @app.post("/characters/{card_id}/delete")
+    async def character_delete_post(request: Request, card_id: int) -> Response:
+        try:
+            form = await request.form()
+        except (HTTPException, MultiPartException, ValueError):
+            return PlainTextResponse("Malformed form data", status_code=400)
+        try:
+            csrf_error = _check_csrf(request, form.get("csrf_token"))
+            if csrf_error is not None:
+                return csrf_error
+        finally:
+            await form.close()
+
+        if card_id < 1 or card_id > _SQLITE_INT64_MAX:
+            return await run_in_threadpool(
+                _characters_list_page,
+                request,
+                error="Character card not found.",
+                status_code=404,
+            )
+
+        def _do_delete() -> None:
+            with db_lock:
+                delete_character_card(
+                    active_conn,
+                    card_id,
+                    actor=PANEL_ACTOR,
+                    now=clock(),
+                )
+
+        try:
+            await run_in_threadpool(_do_delete)
+        except CharacterCardNotFoundError:
+            return await run_in_threadpool(
+                _characters_list_page,
+                request,
+                error="Character card not found.",
+                status_code=404,
+            )
+        except CharacterCardConflictError:
+            conflict_msg = (
+                "Cannot delete this character card because it is currently referenced by "
+                "channel assignments."
+            )
+            return await run_in_threadpool(
+                _character_detail_page,
+                request,
+                card_id,
+                error=conflict_msg,
+                status_code=409,
+            )
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+        except sqlite3.Error:
+            return PlainTextResponse("Character catalog unavailable.", status_code=503)
+
+        return RedirectResponse("/characters?notice=deleted", status_code=303)
 
     @app.get("/audit")
     async def audit_get(request: Request) -> Response:

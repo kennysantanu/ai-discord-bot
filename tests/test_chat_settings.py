@@ -105,8 +105,8 @@ class TestChatSettingsStorage(unittest.TestCase):
                 uconn.execute(
                     "INSERT INTO config (key, value_json) VALUES ('keep_me', '\"yes\"')"
                 )
-            self.assertEqual(migrate(uconn), [6])
-            self.assertEqual(current_version(uconn), 6)
+            self.assertEqual(migrate(uconn), [6, 7])
+            self.assertEqual(current_version(uconn), 7)
 
             kept = uconn.execute(
                 "SELECT value_json FROM config WHERE key = 'keep_me'"
