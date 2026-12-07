@@ -282,6 +282,28 @@ class TestBotChannelEnforcementAndCatalog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(foreign.response.calls), 1)
         self.assertTrue(foreign.response.calls[0][1])
 
+    async def test_thread_interaction_allows_when_parent_allowed(self) -> None:
+        bot = self._make_bot(guild_id=123456)
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('123456', '500', '2026-12-06T00:00:00+00:00', 'panel')"
+            )
+
+        allowed_thread = _make_interaction(guild_id=123456, channel_id=501, parent_id=500)
+        self.assertTrue(await bot.interaction_check(allowed_thread))
+        self.assertEqual(allowed_thread.response.calls, [])
+        self.assertEqual(allowed_thread.followup.calls, [])
+
+        denied_thread = _make_interaction(guild_id=123456, channel_id=601, parent_id=600)
+        with self.assertLogs("aibot.bot.client", level="WARNING"):
+            self.assertFalse(await bot.interaction_check(denied_thread))
+        self.assertEqual(len(denied_thread.response.calls), 1)
+        message, ephemeral = denied_thread.response.calls[0]
+        self.assertTrue(ephemeral)
+        self.assertTrue(message)
+        self.assertEqual(denied_thread.followup.calls, [])
+
     async def test_catalog_publish_writes_only_changes(self) -> None:
         cat_general = _FakeCategory(10, "General", viewable=True)
         cat_hidden = _FakeCategory(20, "Staff", viewable=False)
@@ -303,8 +325,15 @@ class TestBotChannelEnforcementAndCatalog(unittest.IsolatedAsyncioTestCase):
         )
 
         # First publish inserts all 5 visible publishable channels (omits category and hidden channel).
-        first = publish_guild_channels(self.conn, bot, now="2026-12-06T01:00:00+00:00")
+        with self.assertLogs("aibot.bot.channels", level="DEBUG") as cm:
+            first = publish_guild_channels(self.conn, bot, now="2026-12-06T01:00:00+00:00")
         self.assertEqual(first, (5, 0))
+        self.assertEqual(len(cm.records), 1)
+        self.assertEqual(cm.records[0].levelno, logging.DEBUG)
+        self.assertEqual(getattr(cm.records[0], "channel_id", None), "10")
+        self.assertEqual(getattr(cm.records[0], "raw_type", None), "category")
+        self.assertIn("10", cm.records[0].getMessage())
+        self.assertIn("category", cm.records[0].getMessage())
         rows = {
             r["channel_id"]: dict(r)
             for r in self.conn.execute(
@@ -327,7 +356,8 @@ class TestBotChannelEnforcementAndCatalog(unittest.IsolatedAsyncioTestCase):
         traced_sql: list[str] = []
         self.conn.set_trace_callback(traced_sql.append)
         try:
-            second = publish_guild_channels(self.conn, bot, now="2026-12-06T02:00:00+00:00")
+            with self.assertNoLogs("aibot.bot.channels", level="INFO"):
+                second = publish_guild_channels(self.conn, bot, now="2026-12-06T02:00:00+00:00")
         finally:
             self.conn.set_trace_callback(None)
         self.assertEqual(second, (0, 0))
@@ -429,7 +459,28 @@ class TestBotChannelEnforcementAndCatalog(unittest.IsolatedAsyncioTestCase):
         bot = self._make_bot(guild_id=123456)
         guild = _FakeGuild(123456, [_FakeGuildChannel(501, "general", "text")])
         with mock.patch.object(bot, "get_guild", return_value=guild, create=True):
+            changes_before_first = self.conn.total_changes
             await bot.on_ready()
+            first_writes = self.conn.total_changes - changes_before_first
+
+            changes_before_second = self.conn.total_changes
+            traced_sql: list[str] = []
+            self.conn.set_trace_callback(traced_sql.append)
+            try:
+                await bot.on_ready()
+            finally:
+                self.conn.set_trace_callback(None)
+            second_writes = self.conn.total_changes - changes_before_second
+
+        self.assertEqual(first_writes, 1)
+        self.assertEqual(second_writes, 0)
+        self.assertFalse(
+            any(
+                stmt.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "BEGIN"))
+                for stmt in traced_sql
+            ),
+            msg=f"unexpected write SQL on second on_ready: {traced_sql}",
+        )
 
         row = self.conn.execute(
             "SELECT channel_id, name, kind FROM guild_channels WHERE guild_id = '123456'"

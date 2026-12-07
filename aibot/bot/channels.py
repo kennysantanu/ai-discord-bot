@@ -7,6 +7,9 @@ from typing import Any
 
 from aibot.bot.reconcile import _get_bot_guild_id
 from aibot.core.channels import ChannelRecord, sync_guild_channels
+from aibot.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 _PUBLISHABLE_KINDS: dict[str, str] = {
     "text": "text",
@@ -20,17 +23,22 @@ _PUBLISHABLE_KINDS: dict[str, str] = {
 }
 
 
-def _channel_kind(channel: Any) -> str | None:
+def _raw_channel_type_name(channel: Any) -> str | None:
     raw_type = getattr(channel, "type", None)
     if raw_type is None:
         return None
     if isinstance(raw_type, str):
-        key = raw_type.lower()
-    elif hasattr(raw_type, "name"):
-        key = str(raw_type.name).lower()
-    else:
-        key = str(raw_type).lower()
-    return _PUBLISHABLE_KINDS.get(key)
+        return raw_type
+    if hasattr(raw_type, "name"):
+        return str(raw_type.name)
+    return str(raw_type)
+
+
+def _channel_kind(channel: Any) -> str | None:
+    raw_name = _raw_channel_type_name(channel)
+    if raw_name is None:
+        return None
+    return _PUBLISHABLE_KINDS.get(raw_name.lower())
 
 
 def _can_view(channel: Any, member: Any) -> bool:
@@ -54,9 +62,25 @@ def collect_visible_guild_channels(guild: Any) -> list[ChannelRecord] | None:
         return None
 
     records: list[ChannelRecord] = []
+    logged_unmapped: set[tuple[str | None, str | None]] = set()
     for channel in getattr(guild, "channels", ()):
         kind = _channel_kind(channel)
         if kind is None:
+            raw_channel_id = getattr(channel, "id", None)
+            channel_id_str = str(raw_channel_id) if raw_channel_id is not None else None
+            raw_type_name = _raw_channel_type_name(channel)
+            unmapped_key = (channel_id_str, raw_type_name)
+            if unmapped_key not in logged_unmapped:
+                logged_unmapped.add(unmapped_key)
+                logger.debug(
+                    "skipping unmapped channel type channel_id=%s raw_type=%s",
+                    channel_id_str,
+                    raw_type_name,
+                    extra={
+                        "channel_id": channel_id_str,
+                        "raw_type": raw_type_name,
+                    },
+                )
             continue
         if not _can_view(channel, me):
             continue
