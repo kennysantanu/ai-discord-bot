@@ -23,10 +23,10 @@ import unittest
 from unittest import mock
 
 try:
+    import httpx
     import fastapi  # noqa: F401
     from fastapi.routing import APIRoute
     from fastapi.testclient import TestClient
-    import httpx
 
     HAS_FASTAPI = True
 except ModuleNotFoundError:
@@ -1909,7 +1909,7 @@ class TestPanelApp(unittest.TestCase):
                 self.assertFalse(dom.has_inline_script)
                 self.assertEqual(
                     dom.nav_hrefs,
-                    ["/", "/features", "/channels", "/persona", "/audit", "/settings"],
+                    ["/", "/features", "/channels", "/persona", "/chat", "/audit", "/settings"],
                 )
                 self.assertEqual(dom.active_nav_hrefs, [expected_active])
                 self.assertEqual(dom.tables_outside_wrap, 0)

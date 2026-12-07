@@ -9,7 +9,7 @@ A single-guild Discord bot with a SQLite-backed feature registry and a small adm
 - Features are rows in SQLite. Toggling one loads or unloads its module and re-syncs the guild command tree, without a restart.
 - The panel covers a live dashboard, feature switches, persona editing with history and restore, an audit log of every change, and settings for password rotation and session revocation.
 - The persona, tone and behaviour text lives in the database and is edited in the panel, with history and restore. It is never committed.
-- Chat replies are not wired up in this runtime yet. Today the bot serves the feature modules that are registered under `modules/`, which is the Deadlock stats commands.
+- Arky replies to direct bot mentions in allowed channels and threads. Chat starts off and replies locally with `zzz`. The **Arky chat** panel page configures a Chat Completions provider and a write-only API key. See [chat setup and behavior](docs/chat.md).
 
 ## Layout
 
@@ -63,6 +63,8 @@ It listens on `127.0.0.1:8080` by default. On a fresh database the first visitor
 | `AIBOT_PANEL_PORT` | Container listening port, default `8080`. |
 | `AIBOT_PANEL_PUBLISH_PORT` | Host loopback port, default `8080`. |
 | `DEADLOCK_API_KEY` | Optional key for the Deadlock stats module. |
+| `AIBOT_CHAT_KEY_FILE` | Dedicated Fernet secret file, mounted read-only into both services. Optional for off and keyless modes. |
+| `AIBOT_CHAT_LOCAL_ORIGIN`, `AIBOT_CHAT_LOCAL_IP` | Exact HTTP origin and expected IP for one keyless local provider. Both must be set together. |
 | `AIBOT_ENV`, `AIBOT_LOG_LEVEL` | `dev`, `test` or `prod`, defaulting to `dev`; and a log level. |
 
 No admin password or password hash belongs in the environment.
@@ -98,3 +100,6 @@ The host run skips panel tests when the panel dependencies are absent. To run ev
 ```sh
 uv run --python 3.11 --with-requirements requirements.txt python -m unittest discover -s tests
 ```
+
+Chat-specific verification and unverified provider compatibility are documented in
+[the chat verification guide](docs/chat-verification.md).

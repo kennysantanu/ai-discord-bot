@@ -510,8 +510,8 @@ class TestBotChannelEnforcementAndCatalog(unittest.IsolatedAsyncioTestCase):
                 uconn.execute(
                     "INSERT INTO config (key, value_json) VALUES ('test_key', '\"kept\"')"
                 )
-            self.assertEqual(migrate(uconn), [5])
-            self.assertEqual(current_version(uconn), 5)
+            self.assertEqual(migrate(uconn), [5, 6])
+            self.assertEqual(current_version(uconn), 6)
             kept = uconn.execute("SELECT value_json FROM config WHERE key = 'test_key'").fetchone()
             self.assertEqual(kept["value_json"], '"kept"')
             self.assertEqual(

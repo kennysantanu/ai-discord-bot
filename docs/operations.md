@@ -54,7 +54,28 @@ commands reply ephemerally to the invoker with no channel-visible output.
 The bot publishes visible channels from its gateway cache on ready and on each
 heartbeat tick so the panel stays token-free. During an upgrade, the panel
 returns `503` on `/healthz` until the bot has started and applied pending
-migrations (including `005_channels.sql`).
+migrations, including `005_channels.sql` and `006_chat_settings.sql`.
+
+## Arky chat
+
+Chat starts off with a local `zzz` reply to direct mentions in allowed channels.
+See [chat setup](chat.md) for the optional shared Fernet secret mount, UID `10001`
+readability checks, and key recovery. The panel's key status checks only its own
+mount. The bot needs the same readable key file.
+
+Back up SQLite before migration 006. An older image cannot use a version 6
+database. [Rollback requires the pre-006 backup](chat.md#back-up-and-roll-back-migration-006).
+Only the bot or an explicit migration command applies migrations. The panel
+returns `503` on chat reads and saves until 006 has been applied.
+
+Invalid or half-set `AIBOT_CHAT_LOCAL_ORIGIN` and `AIBOT_CHAT_LOCAL_IP` values stop
+services and config-loading CLI commands, even while chat is off. A missing or
+invalid Fernet file does not block application startup. File-backed Compose
+secret sources must still exist for Docker to mount them.
+
+Enabled mentions send the current text to the provider. Other users' mention
+tokens and channel IDs remain in that text. Review the
+[outbound text behavior](chat.md#reply-behavior) before enabling chat for a guild.
 
 ## Panel password
 

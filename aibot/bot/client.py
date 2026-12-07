@@ -220,6 +220,7 @@ class AIBot(_BotBase):
         intents = discord.Intents.none()
         for intent_name in REQUIRED_INTENTS:
             setattr(intents, intent_name, True)
+        intents.guild_messages = True
 
         super().__init__(
             command_prefix=_never_prefix,
@@ -238,6 +239,12 @@ class AIBot(_BotBase):
         self.loaded_extensions: set[str] = set()
         self.started_at: str = datetime.now(timezone.utc).isoformat()
         self.setup_complete: asyncio.Event = asyncio.Event()
+
+        from aibot.bot.chat import MentionChat
+        from aibot.core.chat_provider import ChatProvider
+
+        self.chat_provider = ChatProvider(config)
+        self.mention_chat = MentionChat(config, conn, self.chat_provider)
 
         from aibot.bot.reconcile import default_capabilities
 
@@ -304,6 +311,14 @@ class AIBot(_BotBase):
             publish_guild_channels(self.conn, self)
         except Exception:
             logger.exception("channel catalog publish failed in on_ready")
+
+    async def on_message(self, message: Any) -> None:
+        if self.user is not None:
+            await self.mention_chat.handle(message, self.user.id)
+
+    async def close(self) -> None:
+        await self.chat_provider.close()
+        await super().close()
 
     async def setup_hook(self) -> None:
         """Run migrations, seed features, purge global commands, and reconcile once."""

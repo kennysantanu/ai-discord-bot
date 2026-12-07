@@ -1,0 +1,627 @@
+"""Focused SQLite storage tests for aibot.core.chat_settings and 006_chat_settings.sql."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import tempfile
+import unittest
+
+import aibot.core.chat_settings as chat_settings_mod
+from aibot.core.chat_settings import (
+    DEFAULT_FALLBACK_REPLY,
+    HAS_CRYPTOGRAPHY,
+    ChatKeyOriginMismatchError,
+    ChatKeyUnreadableError,
+    ChatSettingsConflictError,
+    ChatSettingsMissingError,
+    ChatSettingsUpdate,
+    ChatSettingsValidationError,
+    KeyAction,
+    StoredKeyStatus,
+    canonical_origin,
+    canonicalize_base_url,
+    commit_chat_settings_update,
+    decrypt_api_key,
+    disable_chat_settings,
+    get_chat_settings_revision,
+    load_chat_settings_row,
+    load_chat_settings_view,
+    load_runtime_chat_settings,
+    prepare_chat_settings_update,
+    update_chat_settings,
+)
+from aibot.core.config import Secret
+from aibot.core.db import connect, transaction
+from aibot.core.migrate import current_version, default_migrations_dir, migrate
+
+
+class TestChatSettingsStorage(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+        self.conn = connect(self.tmp / "chat.db")
+        migrate(self.conn)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self._tmpdir.cleanup()
+
+    def _write_key_file(self, name: str = "chat.key") -> Path:
+        assert chat_settings_mod.Fernet is not None
+        path = self.tmp / name
+        path.write_bytes(chat_settings_mod.Fernet.generate_key())
+        return path
+
+    def test_migration_006_seeds_singleton_and_enforces_constraints(self) -> None:
+        row = load_chat_settings_row(self.conn)
+        self.assertEqual(row.revision, 0)
+        self.assertFalse(row.enabled)
+        self.assertEqual(row.fallback_reply, DEFAULT_FALLBACK_REPLY)
+        self.assertIsNone(row.base_url)
+        self.assertIsNone(row.model)
+        self.assertIsNone(row.api_key_ciphertext)
+        self.assertFalse(row.has_api_key)
+        self.assertEqual(row.updated_at, "1970-01-01T00:00:00+00:00")
+        self.assertEqual(get_chat_settings_revision(self.conn), 0)
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            with transaction(self.conn):
+                self.conn.execute(
+                    "INSERT INTO chat_settings (id, updated_at) "
+                    "VALUES (2, '2026-12-07T00:00:00+00:00')"
+                )
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            with transaction(self.conn):
+                self.conn.execute("UPDATE chat_settings SET revision = -1 WHERE id = 1")
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            with transaction(self.conn):
+                self.conn.execute("UPDATE chat_settings SET enabled = 2 WHERE id = 1")
+
+    def test_upgrade_from_005_preserves_data_and_seeds_chat_settings(self) -> None:
+        upgrade_db = self.tmp / "upgrade_005.db"
+        mig_005_dir = self.tmp / "mig_005"
+        mig_005_dir.mkdir()
+        with default_migrations_dir() as pkg_dir:
+            for name in (
+                "001_foundation.sql",
+                "002_bot_status.sql",
+                "003_panel.sql",
+                "004_admin_credentials.sql",
+                "005_channels.sql",
+            ):
+                shutil.copy2(pkg_dir / name, mig_005_dir / name)
+
+        uconn = connect(upgrade_db)
+        try:
+            self.assertEqual(migrate(uconn, mig_005_dir), [1, 2, 3, 4, 5])
+            with transaction(uconn):
+                uconn.execute(
+                    "INSERT INTO config (key, value_json) VALUES ('keep_me', '\"yes\"')"
+                )
+            self.assertEqual(migrate(uconn), [6])
+            self.assertEqual(current_version(uconn), 6)
+
+            kept = uconn.execute(
+                "SELECT value_json FROM config WHERE key = 'keep_me'"
+            ).fetchone()
+            self.assertEqual(kept["value_json"], '"yes"')
+
+            seeded = load_chat_settings_row(uconn)
+            self.assertEqual(seeded.revision, 0)
+            self.assertFalse(seeded.enabled)
+            self.assertEqual(seeded.fallback_reply, DEFAULT_FALLBACK_REPLY)
+            self.assertIsNone(seeded.base_url)
+            self.assertIsNone(seeded.model)
+            self.assertIsNone(seeded.api_key_ciphertext)
+        finally:
+            uconn.close()
+
+    def test_missing_singleton_row_raises_missing_error(self) -> None:
+        with transaction(self.conn):
+            self.conn.execute("DELETE FROM chat_settings WHERE id = 1")
+
+        with self.assertRaises(ChatSettingsMissingError) as row_cm:
+            load_chat_settings_row(self.conn)
+        self.assertEqual(row_cm.exception.category, "settings_row_missing")
+
+        with self.assertRaises(ChatSettingsMissingError):
+            get_chat_settings_revision(self.conn)
+
+        with self.assertRaises(ChatSettingsMissingError):
+            disable_chat_settings(self.conn, expected_revision=0, actor="panel")
+
+    def test_url_canonicalization_and_validation(self) -> None:
+        self.assertEqual(
+            canonicalize_base_url("HTTPS://Example.COM:443/v1/"),
+            "https://example.com/v1",
+        )
+        self.assertEqual(
+            canonical_origin("HTTPS://Example.COM/v1/"),
+            "https://example.com:443",
+        )
+        self.assertEqual(
+            canonicalize_base_url("http://127.0.0.1:8080/v1/"),
+            "http://127.0.0.1:8080/v1",
+        )
+        self.assertEqual(
+            canonical_origin("http://127.0.0.1:8080/v1/"),
+            "http://127.0.0.1:8080",
+        )
+
+        invalid_urls = [
+            "https://[broken",
+            "ftp://example.com/v1",
+            "https://user:pass@example.com/v1",
+            "https://example.com/v1?x=1",
+            "https://example.com/v1#frag",
+            "https://example.com/v1/../v2",
+            "http://[::ffff:127.0.0.1]:8080/v1",
+        ]
+        for bad in invalid_urls:
+            with self.subTest(url=bad):
+                with self.assertRaises(ChatSettingsValidationError) as cm:
+                    canonicalize_base_url(bad)
+                self.assertEqual(cm.exception.category, "invalid_base_url")
+
+    def test_keyless_update_cas_conflict_and_redacted_audit(self) -> None:
+        fixed_now = datetime(2026, 12, 7, 1, 2, 3, tzinfo=timezone.utc)
+        saved = update_chat_settings(
+            self.conn,
+            ChatSettingsUpdate(
+                expected_revision=0,
+                enabled=True,
+                fallback_reply="  busy right now  ",
+                base_url="HTTPS://Api.Example.com:443/v1/",
+                model="  gpt-4o-mini  ",
+                key_action=KeyAction.RETAIN,
+            ),
+            key_file=None,
+            actor="panel-admin",
+            now=fixed_now,
+        )
+        self.assertEqual(saved.revision, 1)
+        self.assertTrue(saved.enabled)
+        self.assertEqual(saved.fallback_reply, "busy right now")
+        self.assertEqual(saved.base_url, "https://api.example.com/v1")
+        self.assertEqual(saved.model, "gpt-4o-mini")
+        self.assertIsNone(saved.api_key_ciphertext)
+        self.assertEqual(saved.updated_at, "2026-12-07T01:02:03+00:00")
+
+        runtime = load_runtime_chat_settings(self.conn, key_file=None)
+        self.assertTrue(runtime.enabled)
+        self.assertEqual(runtime.revision, 1)
+        self.assertEqual(runtime.base_url, "https://api.example.com/v1")
+        self.assertEqual(runtime.canonical_origin, "https://api.example.com:443")
+        self.assertEqual(runtime.model, "gpt-4o-mini")
+        self.assertIsNone(runtime.api_key)
+
+        audit = self.conn.execute(
+            "SELECT actor, action, target, change_json FROM audit_log "
+            "WHERE action = 'chat.settings.update'"
+        ).fetchone()
+        self.assertIsNotNone(audit)
+        self.assertEqual(audit["actor"], "panel-admin")
+        self.assertEqual(audit["target"], "chat_settings")
+        self.assertNotIn("busy right now", audit["change_json"])
+        change = json.loads(audit["change_json"])
+        self.assertEqual(
+            change,
+            {
+                "base_url": "https://api.example.com/v1",
+                "enabled": True,
+                "fallback_changed": True,
+                "fallback_length": len("busy right now"),
+                "has_api_key": False,
+                "key_action": "retain",
+                "model": "gpt-4o-mini",
+                "revision": 1,
+            },
+        )
+
+        # Two updates prepared against the same revision: second commit hits CAS conflict.
+        current = load_chat_settings_row(self.conn)
+        first_prepared = prepare_chat_settings_update(
+            current,
+            ChatSettingsUpdate(
+                expected_revision=1,
+                enabled=True,
+                fallback_reply="fallback one",
+                base_url=current.base_url,
+                model=current.model,
+            ),
+            key_file=None,
+        )
+        second_prepared = prepare_chat_settings_update(
+            current,
+            ChatSettingsUpdate(
+                expected_revision=1,
+                enabled=True,
+                fallback_reply="fallback two",
+                base_url=current.base_url,
+                model=current.model,
+            ),
+            key_file=None,
+        )
+        self.assertFalse(first_prepared.requires_probe)
+        self.assertTrue(first_prepared.fallback_changed)
+
+        committed = commit_chat_settings_update(self.conn, first_prepared, actor="panel-a")
+        self.assertEqual(committed.revision, 2)
+        self.assertEqual(committed.fallback_reply, "fallback one")
+
+        with self.assertRaises(ChatSettingsConflictError) as conflict_cm:
+            commit_chat_settings_update(self.conn, second_prepared, actor="panel-b")
+        self.assertEqual(conflict_cm.exception.category, "revision_conflict")
+        self.assertEqual(conflict_cm.exception.expected_revision, 1)
+        self.assertEqual(conflict_cm.exception.actual_revision, 2)
+
+        latest = load_chat_settings_row(self.conn)
+        self.assertEqual(latest.revision, 2)
+        self.assertEqual(latest.fallback_reply, "fallback one")
+
+    def test_non_ascii_hosts_rejected_without_domain_remapping(self) -> None:
+        for host in ("straße.example", "ς.example", "a\u200db.example", "a\u200cb.example", "café.example", "K.example"):
+            with self.subTest(host=host):
+                with self.assertRaises(ChatSettingsValidationError) as cm:
+                    canonicalize_base_url(f"https://{host}/v1")
+                self.assertEqual(cm.exception.category, "invalid_base_url")
+        self.assertEqual(
+            canonicalize_base_url("HTTPS://XN--STRAE-OQA.EXAMPLE:443/v1/"),
+            "https://xn--strae-oqa.example/v1",
+        )
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
+    def test_disable_with_provider_edits_retains_unreadable_key_without_decryption(self) -> None:
+        key_file = self._write_key_file()
+        saved = update_chat_settings(
+            self.conn, ChatSettingsUpdate(
+                0, True, "zzz", "https://provider.example/v1", "fixture-model",
+                KeyAction.REPLACE, "fixture-provider-key",
+            ), key_file=key_file, actor="fixture",
+        )
+        invalid_file = self.tmp / "invalid.key"
+        invalid_file.write_text("fixture-invalid-fernet-key")
+        unusable_files = (None, self.tmp / "missing.key", invalid_file, self._write_key_file("other.key"))
+        for key_path in (*unusable_files, key_file):
+            for base, model in (
+                ("HTTPS://PROVIDER.EXAMPLE:443/v2/", "fixture-model"),
+                (saved.base_url, "new-model"),
+                (saved.base_url, None),
+            ):
+                with self.subTest(key_path=key_path, base=base, model=model):
+                    prepared = prepare_chat_settings_update(
+                        saved, ChatSettingsUpdate(saved.revision, False, "offline", base, model),
+                        key_file=key_path,
+                    )
+                    self.assertFalse(prepared.requires_probe)
+                    self.assertIsNone(prepared.probe_api_key)
+                    self.assertEqual(prepared.api_key_ciphertext, saved.api_key_ciphertext)
+        committed = commit_chat_settings_update(self.conn, prepared, actor="fixture")
+        self.assertFalse(committed.enabled)
+        self.assertEqual(committed.revision, saved.revision + 1)
+        self.assertEqual(committed.api_key_ciphertext, saved.api_key_ciphertext)
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
+    def test_disabled_provider_edits_still_require_readable_retained_key(self) -> None:
+        key_file = self._write_key_file()
+        saved = update_chat_settings(
+            self.conn, ChatSettingsUpdate(
+                0, False, "zzz", "https://provider.example/v1", "fixture-model",
+                KeyAction.REPLACE, "fixture-provider-key",
+            ), key_file=key_file, actor="fixture",
+        )
+        invalid_file = self.tmp / "invalid.key"
+        invalid_file.write_text("fixture-invalid-fernet-key")
+        for key_path in (None, self.tmp / "missing.key", invalid_file, self._write_key_file("other.key")):
+            for model in ("changed-model", None):
+                with self.subTest(key_path=key_path, model=model):
+                    with self.assertRaises(ChatSettingsValidationError) as cm:
+                        prepare_chat_settings_update(
+                            saved, ChatSettingsUpdate(saved.revision, False, "zzz", saved.base_url, model),
+                            key_file=key_path,
+                        )
+                    self.assertEqual(cm.exception.category, "retained_key_unreadable")
+        self.assertEqual(load_chat_settings_row(self.conn), saved)
+        complete = prepare_chat_settings_update(
+            saved, ChatSettingsUpdate(saved.revision, False, "zzz", saved.base_url, "changed-model"),
+            key_file=key_file,
+        )
+        self.assertTrue(complete.requires_probe)
+        self.assertEqual(complete.probe_api_key, Secret("fixture-provider-key"))
+        incomplete = prepare_chat_settings_update(
+            saved, ChatSettingsUpdate(saved.revision, False, "zzz", saved.base_url, None),
+            key_file=key_file,
+        )
+        self.assertFalse(incomplete.requires_probe)
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
+    def test_disabling_does_not_bypass_explicit_origin_key_action(self) -> None:
+        key_file = self._write_key_file()
+        saved = update_chat_settings(
+            self.conn, ChatSettingsUpdate(
+                0, True, "zzz", "https://provider.example/v1", "fixture-model",
+                KeyAction.REPLACE, "fixture-provider-key",
+            ), key_file=key_file, actor="fixture",
+        )
+        for old_enabled in (False, True):
+            current = replace(saved, enabled=old_enabled)
+            for base in ("https://other.example/v1", "https://provider.example:444/v1",
+                         "http://provider.example/v1", None):
+                with self.subTest(old_enabled=old_enabled, base=base):
+                    with self.assertRaises(ChatSettingsValidationError) as cm:
+                        prepare_chat_settings_update(
+                            current, ChatSettingsUpdate(saved.revision, False, "zzz", base, "fixture-model"),
+                            key_file=None,
+                        )
+                    self.assertEqual(cm.exception.category, "origin_change_requires_key_action")
+            cleared = prepare_chat_settings_update(
+                current, ChatSettingsUpdate(saved.revision, False, "zzz", "https://other.example/v1",
+                                            "fixture-model", KeyAction.CLEAR), key_file=None,
+            )
+            self.assertIsNone(cleared.api_key_ciphertext)
+            self.assertIsNone(cleared.probe_api_key)
+            self.assertEqual(cleared.requires_probe, not old_enabled)
+            replaced = prepare_chat_settings_update(
+                current, ChatSettingsUpdate(saved.revision, False, "zzz", "https://other.example/v1",
+                                            "fixture-model", KeyAction.REPLACE, "fixture-new-key"),
+                key_file=key_file,
+            )
+            self.assertEqual(replaced.requires_probe, not old_enabled)
+            self.assertEqual(decrypt_api_key(replaced.api_key_ciphertext, "https://other.example:443",
+                                            key_file=key_file), Secret("fixture-new-key"))
+        self.assertEqual(load_chat_settings_row(self.conn), saved)
+
+    def test_replacement_key_rejected_for_http_even_without_probe_or_key_file(self) -> None:
+        initial = load_chat_settings_row(self.conn)
+        for old_enabled, new_enabled, model in (
+            (True, False, "fixture-model"),
+            (False, False, None),
+            (False, False, "fixture-model"),
+            (False, True, "fixture-model"),
+        ):
+            with self.subTest(old_enabled=old_enabled, new_enabled=new_enabled, model=model):
+                with self.assertRaises(ChatSettingsValidationError) as cm:
+                    prepare_chat_settings_update(
+                        replace(initial, enabled=old_enabled,
+                                base_url="https://provider.example/v1", model="fixture-model"),
+                        ChatSettingsUpdate(initial.revision, new_enabled, "zzz", "http://lmstudio.test:1234/v1",
+                                           model, KeyAction.REPLACE, "fixture-key"),
+                        key_file=None,
+                    )
+                self.assertEqual(cm.exception.category, "local_credentials_rejected")
+        self.assertEqual(load_chat_settings_row(self.conn), initial)
+
+    def test_validation_rejects_incomplete_enabled_provider_and_bad_inputs(self) -> None:
+        with self.assertRaises(ChatSettingsValidationError) as cm:
+            update_chat_settings(
+                self.conn,
+                ChatSettingsUpdate(
+                    expected_revision=0,
+                    enabled=True,
+                    fallback_reply="zzz",
+                    base_url="https://api.example.com/v1",
+                    model=None,
+                ),
+                key_file=None,
+                actor="panel",
+            )
+        self.assertEqual(cm.exception.category, "enabled_requires_provider")
+
+        with self.assertRaises(ChatSettingsValidationError) as cm:
+            update_chat_settings(
+                self.conn,
+                ChatSettingsUpdate(
+                    expected_revision=0,
+                    enabled=False,
+                    fallback_reply="   ",
+                    base_url=None,
+                    model=None,
+                ),
+                key_file=None,
+                actor="panel",
+            )
+        self.assertEqual(cm.exception.category, "invalid_fallback")
+
+        with self.assertRaises(ChatSettingsValidationError) as cm:
+            update_chat_settings(
+                self.conn,
+                ChatSettingsUpdate(
+                    expected_revision=0,
+                    enabled=False,
+                    fallback_reply="zzz",
+                    base_url="https://api.example.com/v1",
+                    model="gpt-4o-mini",
+                    key_action=KeyAction.RETAIN,
+                    api_key=Secret("should-not-be-sent"),
+                ),
+                key_file=None,
+                actor="panel",
+            )
+        self.assertEqual(cm.exception.category, "invalid_key_action")
+
+    def test_disable_chat_settings_uses_cas_and_preserves_provider_fields(self) -> None:
+        saved = update_chat_settings(
+            self.conn,
+            ChatSettingsUpdate(
+                expected_revision=0,
+                enabled=True,
+                fallback_reply="offline",
+                base_url="https://api.example.com/v1",
+                model="gpt-4o-mini",
+            ),
+            key_file=None,
+            actor="panel",
+        )
+        self.assertEqual(saved.revision, 1)
+
+        with self.assertRaises(ChatSettingsConflictError) as cm:
+            disable_chat_settings(self.conn, expected_revision=0, actor="panel")
+        self.assertEqual(cm.exception.expected_revision, 0)
+        self.assertEqual(cm.exception.actual_revision, 1)
+
+        disabled = disable_chat_settings(self.conn, expected_revision=1, actor="panel")
+        self.assertEqual(disabled.revision, 2)
+        self.assertFalse(disabled.enabled)
+        self.assertEqual(disabled.fallback_reply, "offline")
+        self.assertEqual(disabled.base_url, "https://api.example.com/v1")
+        self.assertEqual(disabled.model, "gpt-4o-mini")
+
+        runtime = load_runtime_chat_settings(self.conn, key_file=None)
+        self.assertFalse(runtime.enabled)
+        self.assertIsNone(runtime.api_key)
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
+    def test_encrypted_api_key_lifecycle_origin_binding_and_fail_closed(self) -> None:
+        key_file = self._write_key_file("primary.key")
+        wrong_key_file = self._write_key_file("wrong.key")
+        missing_key_file = self.tmp / "does-not-exist.key"
+        secret_value = "sk-live-secret-token-987654"
+
+        saved = update_chat_settings(
+            self.conn,
+            ChatSettingsUpdate(
+                expected_revision=0,
+                enabled=True,
+                fallback_reply="zzz",
+                base_url="https://api.example.com/v1",
+                model="gpt-4o-mini",
+                key_action=KeyAction.REPLACE,
+                api_key=Secret(secret_value),
+            ),
+            key_file=key_file,
+            actor="panel-admin",
+        )
+        self.assertEqual(saved.revision, 1)
+        self.assertIsNotNone(saved.api_key_ciphertext)
+        assert saved.api_key_ciphertext is not None
+        self.assertNotIn(secret_value, saved.api_key_ciphertext)
+
+        # Audit log never records plaintext or ciphertext.
+        audit = self.conn.execute(
+            "SELECT change_json FROM audit_log WHERE action = 'chat.settings.update'"
+        ).fetchone()
+        self.assertNotIn(secret_value, audit["change_json"])
+        self.assertNotIn(saved.api_key_ciphertext, audit["change_json"])
+        self.assertTrue(json.loads(audit["change_json"])["has_api_key"])
+
+        # Safe view and runtime load succeed with matching key file.
+        view = load_chat_settings_view(self.conn, key_file=key_file)
+        self.assertEqual(view.key_status, StoredKeyStatus.CONFIGURED)
+        self.assertEqual(view.key_diagnostic, "ok")
+        self.assertTrue(view.key_file_ready)
+        self.assertTrue(view.has_api_key)
+
+        runtime = load_runtime_chat_settings(self.conn, key_file=key_file)
+        self.assertEqual(runtime.api_key, Secret(secret_value))
+
+        # Changing path on the same origin retains the key and decrypts it for probing.
+        same_origin = prepare_chat_settings_update(
+            saved,
+            ChatSettingsUpdate(
+                expected_revision=1,
+                enabled=True,
+                fallback_reply="zzz",
+                base_url="https://api.example.com/v2",
+                model="gpt-4o-mini",
+                key_action=KeyAction.RETAIN,
+            ),
+            key_file=key_file,
+        )
+        self.assertTrue(same_origin.requires_probe)
+        self.assertEqual(same_origin.probe_api_key, Secret(secret_value))
+        self.assertEqual(same_origin.api_key_ciphertext, saved.api_key_ciphertext)
+
+        # Changing origin while retaining a stored key is rejected.
+        with self.assertRaises(ChatSettingsValidationError) as origin_cm:
+            prepare_chat_settings_update(
+                saved,
+                ChatSettingsUpdate(
+                    expected_revision=1,
+                    enabled=True,
+                    fallback_reply="zzz",
+                    base_url="https://other.example.com/v1",
+                    model="gpt-4o-mini",
+                    key_action=KeyAction.RETAIN,
+                ),
+                key_file=key_file,
+            )
+        self.assertEqual(origin_cm.exception.category, "origin_change_requires_key_action")
+
+        # Direct decryption against a different origin fails closed.
+        with self.assertRaises(ChatKeyOriginMismatchError) as mismatch_cm:
+            decrypt_api_key(
+                saved.api_key_ciphertext,
+                "https://other.example.com/v1",
+                key_file=key_file,
+            )
+        self.assertEqual(mismatch_cm.exception.category, "origin_mismatch")
+
+        # Wrong key file marks stored key unreadable and fails runtime closed.
+        bad_view = load_chat_settings_view(self.conn, key_file=wrong_key_file)
+        self.assertEqual(bad_view.key_status, StoredKeyStatus.UNREADABLE)
+        self.assertEqual(bad_view.key_diagnostic, "ciphertext_invalid")
+        self.assertTrue(bad_view.key_file_ready)
+        with self.assertRaises(ChatKeyUnreadableError):
+            load_runtime_chat_settings(self.conn, key_file=wrong_key_file)
+
+        # Missing key file still allows disabling and fallback-only edits without decrypting.
+        missing_view = load_chat_settings_view(self.conn, key_file=missing_key_file)
+        self.assertEqual(missing_view.key_status, StoredKeyStatus.UNREADABLE)
+        self.assertEqual(missing_view.key_diagnostic, "key_file_missing")
+        self.assertFalse(missing_view.key_file_ready)
+
+        fallback_updated = update_chat_settings(
+            self.conn,
+            ChatSettingsUpdate(
+                expected_revision=1,
+                enabled=True,
+                fallback_reply="temporarily unavailable",
+                base_url=saved.base_url,
+                model=saved.model,
+                key_action=KeyAction.RETAIN,
+            ),
+            key_file=missing_key_file,
+            actor="panel-admin",
+        )
+        self.assertEqual(fallback_updated.revision, 2)
+        self.assertEqual(fallback_updated.api_key_ciphertext, saved.api_key_ciphertext)
+
+        disabled = disable_chat_settings(self.conn, expected_revision=2, actor="panel-admin")
+        self.assertEqual(disabled.revision, 3)
+        self.assertFalse(disabled.enabled)
+        self.assertEqual(disabled.api_key_ciphertext, saved.api_key_ciphertext)
+        disabled_runtime = load_runtime_chat_settings(self.conn, key_file=missing_key_file)
+        self.assertFalse(disabled_runtime.enabled)
+        self.assertIsNone(disabled_runtime.api_key)
+
+        # Clearing the stored key works even without a valid key file.
+        cleared = update_chat_settings(
+            self.conn,
+            ChatSettingsUpdate(
+                expected_revision=3,
+                enabled=False,
+                fallback_reply="temporarily unavailable",
+                base_url=disabled.base_url,
+                model=disabled.model,
+                key_action=KeyAction.CLEAR,
+            ),
+            key_file=missing_key_file,
+            actor="panel-admin",
+        )
+        self.assertEqual(cleared.revision, 4)
+        self.assertIsNone(cleared.api_key_ciphertext)
+        cleared_view = load_chat_settings_view(self.conn, key_file=key_file)
+        self.assertEqual(cleared_view.key_status, StoredKeyStatus.NONE)
+        self.assertEqual(cleared_view.key_diagnostic, "no_key_stored")
+        self.assertFalse(cleared_view.has_api_key)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,15 @@
+services:
+  bot:
+    environment:
+      AIBOT_CHAT_KEY_FILE: /run/secrets/arky_chat_key
+    secrets:
+      - arky_chat_key
+  panel:
+    environment:
+      AIBOT_CHAT_KEY_FILE: /run/secrets/arky_chat_key
+    secrets:
+      - arky_chat_key
+
+secrets:
+  arky_chat_key:
+    file: ${AIBOT_CHAT_KEY_HOST_FILE:?Set a separate Fernet secret file path}
