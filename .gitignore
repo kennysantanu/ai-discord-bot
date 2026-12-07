@@ -169,4 +169,4 @@ logs/
 stack.env
 
 # Runtime state: local SQLite database, credentials and sessions
-data/
+/data/
