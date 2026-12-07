@@ -45,8 +45,6 @@ from aibot.core.character_cards import (
     list_character_cards,
     normalize_character_card,
     parse_strict_json,
-    render_escaped_card_detail,
-    render_escaped_card_summary,
 )
 from aibot.core.db import connect, transaction
 from aibot.core.migrate import current_version, default_migrations_dir, migrate
@@ -663,7 +661,12 @@ class TestCardNormalizationAndLimits(unittest.TestCase):
             ),
         )
 
-    def test_escaped_rendering_at_api_boundary(self) -> None:
+    def test_stored_card_fields_remain_raw_unescaped_text(self) -> None:
+        import aibot.core.character_cards as cc_mod
+
+        self.assertFalse(hasattr(cc_mod, "render_escaped_card_summary"))
+        self.assertFalse(hasattr(cc_mod, "render_escaped_card_detail"))
+
         xss_name = '<script>alert("n")</script> & \'q\''
         card_payload = _v2_card(
             {
@@ -700,30 +703,15 @@ class TestCardNormalizationAndLimits(unittest.TestCase):
                 res = import_character_card(conn, _json_bytes(card_payload))
                 record = get_character_card(conn, res.card_id)
                 assert record is not None
-                # Stored DB values remain raw unescaped text for prompt assembly.
+                # Stored DB values remain raw unescaped text for prompt assembly;
+                # Jinja autoescaping handles HTML encoding in the panel.
                 self.assertEqual(record.name, xss_name)
                 self.assertEqual(record.definition["description"], '<img src=x onerror="1"> & desc')
+                self.assertEqual(record.definition["lore_entries"][0]["content"], "<lore>text</lore>")
+                self.assertTrue(any("<bad>" in w for w in record.definition["warnings"]))
 
                 summary = list_character_cards(conn)[0]
-                esc_summary = render_escaped_card_summary(summary)
-                self.assertNotIn("<script>", esc_summary["name"])
-                self.assertIn("&lt;script&gt;", esc_summary["name"])
-                self.assertIn("&#x27;", esc_summary["name"])
-
-                esc_detail = render_escaped_card_detail(record)
-                self.assertEqual(esc_detail["description"], "&lt;img src=x onerror=&quot;1&quot;&gt; &amp; desc")
-                self.assertEqual(esc_detail["personality"], "&lt;b&gt;bold&lt;/b&gt;")
-                self.assertEqual(esc_detail["post_history_instructions"], "&lt;/textarea&gt;&lt;script&gt;")
-                self.assertEqual(esc_detail["examples"][0][0]["content"], "&lt;i&gt;u&lt;/i&gt;")
-                self.assertEqual(esc_detail["unrecognized_examples"][0], "&lt;unrec&gt;raw&lt;/unrec&gt;")
-                self.assertEqual(esc_detail["greetings"]["first_mes"], "&lt;a&gt;hi&lt;/a&gt;")
-                self.assertEqual(esc_detail["greetings"]["alternate_greetings"][0], "&lt;div&gt;alt&lt;/div&gt;")
-                self.assertEqual(esc_detail["creator_metadata"]["creator"], "&lt;creator&gt;")
-                self.assertEqual(esc_detail["lore_entries"][0]["keys"][0], "&lt;key&gt;")
-                self.assertEqual(esc_detail["lore_entries"][0]["secondary_keys"][0], "&lt;sec&gt;")
-                self.assertEqual(esc_detail["lore_entries"][0]["content"], "&lt;lore&gt;text&lt;/lore&gt;")
-                self.assertTrue(any("&lt;bad&gt;" in w for w in esc_detail["warnings"]))
-                self.assertFalse(any("<bad>" in w for w in esc_detail["warnings"]))
+                self.assertEqual(summary.name, xss_name)
             finally:
                 conn.close()
 
@@ -1529,7 +1517,8 @@ class TestCanonicalHashingAndCatalog(unittest.TestCase):
         with self.assertRaises(CharacterCardConflictError) as cm_fk:
             delete_character_card(self.conn, res1.card_id)
         self.assertEqual(cm_fk.exception.category, "card_in_use")
-        self.assertEqual(cm_fk.exception.assignment_count, 1)
+        self.assertEqual(cm_fk.exception.assignment_count, 0)
+        self.assertIn("currently referenced by channel assignments", str(cm_fk.exception))
         self.assertIsNotNone(get_character_card(self.conn, res1.card_id))
         self.assertEqual(count_card_assignments(self.conn, res1.card_id), 0)
         self.assertEqual(list_character_cards(self.conn)[0].assignment_count, 0)

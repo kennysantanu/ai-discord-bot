@@ -7,7 +7,6 @@ import binascii
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
-import html
 import json
 import math
 import re
@@ -124,10 +123,10 @@ class CharacterCardNotFoundError(CharacterCardError):
 class CharacterCardConflictError(CharacterCardError):
     """Raised when attempting to delete a character card that is still referenced."""
 
-    def __init__(self, *, card_id: int, assignment_count: int) -> None:
+    def __init__(self, *, card_id: int, assignment_count: int = 0) -> None:
         super().__init__(
             "card_in_use",
-            f"Character card {card_id} is currently assigned and cannot be deleted.",
+            f"Character card {card_id} is currently referenced by channel assignments and cannot be deleted.",
         )
         self.card_id = card_id
         self.assignment_count = assignment_count
@@ -1648,7 +1647,7 @@ def delete_character_card(
         except sqlite3.IntegrityError as exc:
             raise CharacterCardConflictError(
                 card_id=card_id,
-                assignment_count=max(1, count_card_assignments(conn, card_id)),
+                assignment_count=count_card_assignments(conn, card_id),
             ) from exc
 
         if clean_actor is not None:
@@ -1668,88 +1667,3 @@ def delete_character_card(
                     json.dumps(audit_change, sort_keys=True),
                 ),
             )
-
-
-def _esc(value: str) -> str:
-    return html.escape(value, quote=True)
-
-
-def render_escaped_card_summary(summary: CharacterCardSummary) -> dict[str, Any]:
-    """Return an HTML-escaped view dictionary for a character card summary."""
-    return {
-        "id": summary.id,
-        "name": _esc(summary.name),
-        "source_spec": _esc(summary.source_spec),
-        "normalizer_version": summary.normalizer_version,
-        "import_hash": _esc(summary.import_hash),
-        "created_at": _esc(summary.created_at),
-        "assignment_count": summary.assignment_count,
-    }
-
-
-def render_escaped_card_detail(card: CharacterCardRecord) -> dict[str, Any]:
-    """Return an HTML-escaped view dictionary for safe rendering at the API boundary."""
-    defn = card.definition
-    greetings = defn.get("greetings", {})
-    creator_meta = defn.get("creator_metadata", {})
-
-    return {
-        "id": card.id,
-        "name": _esc(card.name),
-        "source_spec": _esc(card.source_spec),
-        "normalizer_version": card.normalizer_version,
-        "import_hash": _esc(card.import_hash),
-        "created_at": _esc(card.created_at),
-        "assignment_count": card.assignment_count,
-        "description": _esc(str(defn.get("description", ""))),
-        "personality": _esc(str(defn.get("personality", ""))),
-        "scenario": _esc(str(defn.get("scenario", ""))),
-        "system_prompt": _esc(str(defn.get("system_prompt", ""))),
-        "post_history_instructions": _esc(str(defn.get("post_history_instructions", ""))),
-        "examples": [
-            [
-                {
-                    "speaker": _esc(str(turn.get("speaker", ""))),
-                    "content": _esc(str(turn.get("content", ""))),
-                }
-                for turn in block
-            ]
-            for block in defn.get("examples", [])
-        ],
-        "unrecognized_examples": [
-            _esc(str(block)) for block in defn.get("unrecognized_examples", [])
-        ],
-        "greetings": {
-            "first_mes": _esc(str(greetings.get("first_mes", ""))),
-            "alternate_greetings": [
-                _esc(str(item)) for item in greetings.get("alternate_greetings", [])
-            ],
-        },
-        "creator_metadata": {
-            "creator": _esc(str(creator_meta.get("creator", ""))),
-            "character_version": _esc(str(creator_meta.get("character_version", ""))),
-            "creator_notes": _esc(str(creator_meta.get("creator_notes", ""))),
-            "tags": [_esc(str(tag)) for tag in creator_meta.get("tags", [])],
-            "nickname": _esc(str(creator_meta.get("nickname", ""))),
-        },
-        "lore_entries": [
-            {
-                "keys": [_esc(str(k)) for k in entry.get("keys", [])],
-                "secondary_keys": [_esc(str(k)) for k in entry.get("secondary_keys", [])],
-                "content": _esc(str(entry.get("content", ""))),
-                "enabled": bool(entry.get("enabled", False)),
-                "constant": bool(entry.get("constant", False)),
-                "selective": bool(entry.get("selective", False)),
-                "selective_logic": _esc(str(entry.get("selective_logic", ""))),
-                "case_sensitive": bool(entry.get("case_sensitive", False)),
-                "match_whole_words": bool(entry.get("match_whole_words", False)),
-                "scan_depth": int(entry.get("scan_depth", DEFAULT_LORE_SCAN_DEPTH)),
-                "use_probability": bool(entry.get("use_probability", True)),
-                "probability": entry.get("probability", 100),
-                "position": _esc(str(entry.get("position", ""))),
-                "insertion_order": entry.get("insertion_order", 0),
-            }
-            for entry in defn.get("lore_entries", [])
-        ],
-        "warnings": [_esc(str(w)) for w in defn.get("warnings", [])],
-    }
