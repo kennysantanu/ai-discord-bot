@@ -11,20 +11,27 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from cryptography.fernet import Fernet
-import httpx
+try:
+    from cryptography.fernet import Fernet
+    import httpx
+    from aibot.bot.chat import FAILURE_REPLY, MentionChat
+    from aibot.core.chat_provider import ChatProvider, ChatProviderError, PROBE_PROMPT, SYSTEM_INSTRUCTION
+    from aibot.panel.app import connect_panel, create_app
 
-from aibot.core.chat_provider import ChatProvider, ChatProviderError, PROBE_PROMPT, SYSTEM_INSTRUCTION
+    HAS_PANEL_DEPS = True
+except ModuleNotFoundError:
+    HAS_PANEL_DEPS = False
+
 from aibot.core.chat_settings import (
     ChatSettingsUpdate, KeyAction, load_chat_settings_row, load_runtime_chat_settings,
     update_chat_settings,
 )
 from aibot.core.config import Config, Secret
 from aibot.core.migrate import default_migrations_dir, migrate
-from aibot.panel.app import connect_panel, create_app
 from aibot.panel.auth import create_credential, create_session, csrf_token, session_cookie_name
 
 
+@unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
 class TestChatPanel(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -215,6 +222,78 @@ class TestChatPanel(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(row.base_url)
         self.assertEqual(row.fallback_reply, "changed while probing")
 
+    async def test_busy_chat_writes_do_not_stall_health_handler(self):
+        await self.save_provider()
+        before = load_chat_settings_row(self.conn)
+        self.conn.execute("PRAGMA busy_timeout=500")
+        loop = asyncio.get_running_loop()
+        other = connect_panel(self.config.db_path)
+        try:
+            for changes in ({"fallback_reply": "busy edit"}, {"action": "disable"}):
+                with self.subTest(changes=changes):
+                    form = self.form(**changes)
+                    entered = asyncio.Event()
+
+                    def trace(statement):
+                        if statement == "BEGIN IMMEDIATE":
+                            loop.call_soon_threadsafe(entered.set)
+
+                    other.execute("BEGIN IMMEDIATE")
+                    self.conn.set_trace_callback(trace)
+                    pending = asyncio.create_task(self.client.post("/chat", data=form))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 2)
+                        self.assertFalse(pending.done(), "chat exhausted the busy timeout before the event loop resumed")
+                        health = await asyncio.wait_for(self.client.get("/healthz"), 0.25)
+                        self.assertEqual(health.status_code, 200)
+                        self.assertFalse(pending.done())
+                    finally:
+                        response = await asyncio.wait_for(pending, 2)
+                        self.conn.set_trace_callback(None)
+                        other.execute("ROLLBACK")
+                    self.assertEqual(response.status_code, 503)
+                    self.assertEqual(response.text, "Chat settings unavailable.")
+                    self.assertEqual(load_chat_settings_row(self.conn), before)
+        finally:
+            self.conn.set_trace_callback(None)
+            other.close()
+
+    async def test_chat_page_redraw_and_preparation_do_not_stall_health_handler(self):
+        import threading
+        from aibot.panel import app as panel_app
+
+        cases = (
+            ("load_chat_settings_view", None, 200),
+            ("load_chat_settings_view", {"revision": "invalid"}, 400),
+            ("prepare_chat_settings_update", {"fallback_reply": "new reply"}, 303),
+        )
+        loop = asyncio.get_running_loop()
+        for target, changes, expected_status in cases:
+            with self.subTest(target=target, changes=changes):
+                entered, release = asyncio.Event(), threading.Event()
+                original = getattr(panel_app, target)
+                form = self.form(**changes) if changes is not None else None
+
+                def delayed(*args, **kwargs):
+                    loop.call_soon_threadsafe(entered.set)
+                    if not release.wait(2):
+                        raise AssertionError("chat settings work blocked the event loop")
+                    return original(*args, **kwargs)
+
+                with patch.object(panel_app, target, side_effect=delayed):
+                    request = self.client.get("/chat") if form is None else self.client.post("/chat", data=form)
+                    pending = asyncio.create_task(request)
+                    try:
+                        await asyncio.wait_for(entered.wait(), 2)
+                        self.assertFalse(pending.done())
+                        health = await asyncio.wait_for(self.client.get("/healthz"), 1)
+                        self.assertEqual(health.status_code, 200)
+                        self.assertFalse(pending.done())
+                    finally:
+                        release.set()
+                        response = await asyncio.wait_for(pending, 2)
+                self.assertEqual(response.status_code, expected_status)
+
     async def test_stale_before_probe_and_invalid_input_preserve_live_settings(self):
         await self.save_provider()
         self.provider.probe.reset_mock()
@@ -275,7 +354,6 @@ class TestChatPanel(unittest.IsolatedAsyncioTestCase):
                          Secret("replacement-fixture"))
 
     async def test_panel_key_status_does_not_guarantee_bot_mount_readability(self):
-        from aibot.bot.chat import FAILURE_REPLY, MentionChat
         from tests.test_chat_listener import message
 
         await self.save_provider(api_key="fixture-key")
@@ -349,6 +427,55 @@ class TestChatPanel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cleared.status_code, 303)
         self.assertIsNone(load_chat_settings_row(self.conn).api_key_ciphertext)
         self.provider.probe.assert_not_awaited()
+
+    async def test_off_clear_with_complete_provider_probes_keyless_and_failure_preserves_key(self):
+        await self.save_provider(api_key="fixture-key")
+        disabled = await self.client.post("/chat", data=self.form(action="disable"))
+        self.assertEqual(disabled.status_code, 303)
+        before = load_chat_settings_row(self.conn)
+        self.key_file.unlink()
+        self.provider.probe.reset_mock()
+        self.provider.probe.side_effect = ChatProviderError("upstream_status")
+
+        response = await self.client.post("/chat", data=self.form(clear_key="on"))
+
+        self.assertEqual(response.status_code, 400)
+        self.provider.probe.assert_awaited_once_with("https://provider.example/v1", "fixture-model", None)
+        self.assertEqual(load_chat_settings_row(self.conn), before)
+
+        self.provider.probe.reset_mock()
+        self.provider.probe.side_effect = None
+        response = await self.client.post("/chat", data=self.form(clear_key="on"))
+        self.assertEqual(response.status_code, 303)
+        self.provider.probe.assert_awaited_once_with("https://provider.example/v1", "fixture-model", None)
+        after = load_chat_settings_row(self.conn)
+        self.assertFalse(after.enabled)
+        self.assertIsNone(after.api_key_ciphertext)
+        self.assertEqual(after.base_url, before.base_url)
+        self.assertEqual(after.model, before.model)
+
+    async def test_off_clear_with_blank_provider_removes_unreadable_key_without_probe(self):
+        await self.save_provider(api_key="fixture-key")
+        self.key_file.unlink()
+        self.provider.probe.reset_mock()
+        self.provider.probe.side_effect = ChatProviderError("upstream_status")
+        disabled = await self.client.post("/chat", data=self.form(action="disable"))
+        self.assertEqual(disabled.status_code, 303)
+        before = load_chat_settings_row(self.conn)
+
+        response = await self.client.post("/chat", data=self.form(
+            enabled="", base_url="", model="", clear_key="on"))
+
+        self.assertEqual(response.status_code, 303)
+        self.provider.probe.assert_not_awaited()
+        after = load_chat_settings_row(self.conn)
+        self.assertFalse(after.enabled)
+        self.assertIsNone(after.api_key_ciphertext)
+        self.assertIsNone(after.base_url)
+        self.assertIsNone(after.model)
+        self.assertEqual(after.revision, before.revision + 1)
+        self.assertEqual(after.fallback_reply, before.fallback_reply)
+        self.assertIn("none", (await self.client.get("/chat")).text)
 
     async def test_isolated_panel_and_bot_share_transport_with_fake_upstream_counter(self):
         from aibot.bot.client import AIBot

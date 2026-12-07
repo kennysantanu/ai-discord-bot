@@ -72,6 +72,21 @@ the enabled flag and needs neither the provider nor the Fernet file.
 Editing provider settings while chat is already off is a different operation.
 A changed complete provider tuple is verified. An unreadable retained key must be
 replaced or cleared for provider edits even when the tuple is incomplete.
+Clearing a stored key changes the provider tuple. If the URL and model remain
+set while chat is off, saving the clear sends a keyless verification request.
+If that request fails, the stored key and all other settings remain unchanged.
+
+To remove a stored key without contacting the provider or requiring a readable
+Fernet file:
+
+1. Select **Turn chat off** and confirm that chat is off.
+2. Keep **Enable model replies** unchecked. Blank both the base URL and model,
+   select **Clear stored key**, and save.
+3. Confirm that the key status is `none` and chat is still off.
+
+This procedure removes the active stored ciphertext. It does not revoke the key
+at the provider or remove copies from backups. Restoring a complete provider
+tuple triggers verification again, even while chat remains off.
 
 The API key field is write-only. GET shows `none`, `configured`, or `unreadable`.
 Blank retains a stored key only for the same canonical origin, defined by scheme,

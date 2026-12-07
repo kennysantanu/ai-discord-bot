@@ -32,6 +32,7 @@ from aibot.core.chat_settings import (
     ChatSettingsError,
     ChatSettingsUpdate,
     KeyAction,
+    PreparedChatSettingsUpdate,
     commit_chat_settings_update,
     disable_chat_settings,
     load_chat_settings_row,
@@ -2011,7 +2012,20 @@ def create_app(
 
     @app.get("/chat")
     async def chat_get(request: Request) -> Response:
-        return _chat_page(request)
+        return await run_in_threadpool(_chat_page, request)
+
+    def _disable_chat(revision: int) -> None:
+        with db_lock:
+            disable_chat_settings(active_conn, expected_revision=revision, actor=PANEL_ACTOR)
+
+    def _prepare_chat_update(update: ChatSettingsUpdate) -> PreparedChatSettingsUpdate:
+        with db_lock:
+            current = load_chat_settings_row(active_conn)
+        return prepare_chat_settings_update(current, update, key_file=config.chat_key_file)
+
+    def _commit_chat_update(prepared: PreparedChatSettingsUpdate) -> None:
+        with db_lock:
+            commit_chat_settings_update(active_conn, prepared, actor=PANEL_ACTOR)
 
     @app.post("/chat")
     async def chat_post(request: Request) -> Response:
@@ -2022,8 +2036,7 @@ def create_app(
         try:
             revision = int(str(form.get("revision", "")))
             if form.get("action") == "disable":
-                with db_lock:
-                    disable_chat_settings(active_conn, expected_revision=revision, actor=PANEL_ACTOR)
+                await run_in_threadpool(_disable_chat, revision)
             else:
                 raw_key = form.get("api_key", "")
                 if not isinstance(raw_key, str):
@@ -2040,22 +2053,28 @@ def create_app(
                     base_url=form.get("base_url"), model=form.get("model"),
                     key_action=key_action, api_key=raw_key if key_action == KeyAction.REPLACE else None,
                 )
-                with db_lock:
-                    current = load_chat_settings_row(active_conn)
-                prepared = prepare_chat_settings_update(current, update, key_file=config.chat_key_file)
+                prepared = await run_in_threadpool(_prepare_chat_update, update)
                 if prepared.requires_probe:
                     await app.state.chat_provider.probe(
                         prepared.base_url, prepared.model, prepared.probe_api_key,
                     )
-                with db_lock:
-                    commit_chat_settings_update(active_conn, prepared, actor=PANEL_ACTOR)
+                await run_in_threadpool(_commit_chat_update, prepared)
         except ChatSettingsConflictError:
-            return _chat_page(request, error="Settings changed. Reload and try again.", status_code=409)
+            return await run_in_threadpool(
+                _chat_page, request, error="Settings changed. Reload and try again.", status_code=409,
+            )
         except ChatProviderError as exc:
             logger.warning("chat verification failed", extra={"category": exc.category})
-            return _chat_page(request, error="Provider verification failed. Settings were not saved.", status_code=400)
+            return await run_in_threadpool(
+                _chat_page, request,
+                error="Provider verification failed. Settings were not saved.", status_code=400,
+            )
         except (ChatSettingsError, ValueError, TypeError):
-            return _chat_page(request, error="Invalid settings. Check the fields. Replace or clear an unreadable key before enabling or changing provider.", status_code=400)
+            return await run_in_threadpool(
+                _chat_page, request,
+                error="Invalid settings. Check the fields. Replace or clear an unreadable key before enabling or changing provider.",
+                status_code=400,
+            )
         except sqlite3.Error:
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
         return RedirectResponse("/chat", status_code=303)

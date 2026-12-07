@@ -8,11 +8,16 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from aibot.bot.chat import FAILURE_REPLY, MentionChat, MentionCooldowns
-from aibot.bot.client import AIBot
-from aibot.core.chat_provider import ChatProviderError
+try:
+    from aibot.bot.chat import FAILURE_REPLY, MentionChat, MentionCooldowns
+    from aibot.bot.client import AIBot
+    from aibot.core.chat_provider import ChatProviderError
+
+    HAS_CHAT_DEPS = True
+except ModuleNotFoundError:
+    HAS_CHAT_DEPS = False
 from aibot.core.chat_settings import (
-    ChatSettingsUpdate, KeyAction, update_chat_settings,
+    HAS_CRYPTOGRAPHY, ChatSettingsUpdate, KeyAction, update_chat_settings,
 )
 from aibot.core.config import Config
 from aibot.core.db import connect
@@ -29,6 +34,7 @@ def message(content="<@99> hello", *, user=1, channel=10, parent=None, guild=7, 
     )
 
 
+@unittest.skipUnless(HAS_CHAT_DEPS, "chat listener dependencies are not installed")
 class TestMentionChat(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -207,6 +213,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         await self.chat.handle(fresh, 99)
         self.assert_reply(fresh, "fresh")
 
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
     async def test_unreadable_key_and_tampered_origin_fail_closed(self):
         from cryptography.fernet import Fernet
         path = Path(self.tmp.name) / "key"
