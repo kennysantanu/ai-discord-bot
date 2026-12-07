@@ -22,7 +22,7 @@ MAX_OUTPUT_CHARS = 2000
 MAX_INPUT_CHARS = 4000
 MAX_MESSAGE_BYTES = 24 * 1024
 SYSTEM_INSTRUCTION = (
-    "You are Arky, a helpful Discord assistant. Reply concisely in plain text. "
+    "You are a helpful Discord assistant. Reply concisely in plain text. "
     "Do not request tools or claim to have accessed attachments or conversation history."
 )
 PROBE_PROMPT = "Reply with OK."
