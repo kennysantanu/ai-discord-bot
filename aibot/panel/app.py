@@ -41,20 +41,26 @@ from aibot.core.registry import (
 from aibot.panel.auth import (
     PANEL_ACTOR,
     SESSION_TTL,
+    SETTINGS_PASSWORD_ACCOUNT,
+    SETTINGS_PASSWORD_MAX_FAILURES,
     SETUP_COOKIE_NAME,
     SETUP_NONCE_BYTES,
     PasswordPolicyError,
+    clear_login_failures,
     count_recent_failures,
     create_session,
     csrf_token,
     get_credential_hash,
     hash_password,
+    list_sessions,
     load_or_create_session_secret,
     login_failure_delay,
     needs_setup,
     prune_login_failures,
     record_login_failure,
+    revoke_all_sessions_audited,
     revoke_session,
+    revoke_session_by_id,
     session_cookie_name,
     set_credential,
     setup_csrf_token,
@@ -71,6 +77,7 @@ PANEL_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = PANEL_DIR / "templates"
 STYLE_CSS_PATH = PANEL_DIR / "static" / "style.css"
 APP_JS_PATH = PANEL_DIR / "static" / "app.js"
+SETTINGS_JS_PATH = PANEL_DIR / "static" / "settings.js"
 
 PANEL_BUSY_TIMEOUT_MS = 1000
 MAX_BODY_BYTES = 512 * 1024
@@ -84,14 +91,25 @@ MAX_PERSONA_EXAMPLES = 50
 MAX_PERSONA_EXAMPLE_BYTES = 500
 SESSION_COOKIE_MAX_AGE = int(SESSION_TTL.total_seconds())
 
-_STATIC_PATHS = frozenset({"/static/style.css", "/static/app.js"})
-_ALWAYS_PUBLIC_PATHS = frozenset({"/healthz", "/static/style.css", "/static/app.js"})
-_UNAUTH_PATHS = frozenset({"/healthz", "/login", "/setup", "/static/style.css", "/static/app.js"})
+_STATIC_PATHS = frozenset({"/static/style.css", "/static/app.js", "/static/settings.js"})
+_ALWAYS_PUBLIC_PATHS = frozenset(
+    {"/healthz", "/static/style.css", "/static/app.js", "/static/settings.js"}
+)
+_UNAUTH_PATHS = frozenset(
+    {"/healthz", "/login", "/setup", "/static/style.css", "/static/app.js", "/static/settings.js"}
+)
 _DB_BUSY_MESSAGE = "Service temporarily unavailable: database busy"
 _SETUP_NONCE_RE = re.compile(rf"[0-9a-fA-F]{{{SETUP_NONCE_BYTES * 2}}}")
 _PERSONA_NOTICES: dict[str, str] = {
     "saved": "Persona saved.",
     "restored": "Persona restored from history.",
+}
+_LOGIN_NOTICES: dict[str, str] = {
+    "password-changed": "Password updated. Sign in with your new password.",
+    "signed-out-everywhere": "All sessions were signed out. Sign in again to continue.",
+}
+_SETTINGS_NOTICES: dict[str, str] = {
+    "session-revoked": "Session revoked.",
 }
 
 
@@ -158,6 +176,40 @@ def _format_heartbeat_age(seconds: float | None) -> str:
     if seconds is None:
         return "none"
     return f"{_format_uptime(seconds)} ago"
+
+
+def _format_utc_timestamp(raw: str | None) -> str:
+    if not raw:
+        return "unknown"
+    dt = _parse_iso_utc(raw)
+    if dt is None:
+        return raw
+    return dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _load_sessions_view(
+    conn: sqlite3.Connection,
+    secret: str,
+    current_token: str | None,
+    *,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    rows = list_sessions(conn, secret, current_token, now=now)
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        created_raw = str(row["created_at"])
+        last_seen_raw = str(row["last_seen_at"])
+        expires_raw = str(row["expires_at"])
+        items.append(
+            {
+                "id": str(row["id"]),
+                "created_at": _format_utc_timestamp(created_raw),
+                "last_seen_at": _format_utc_timestamp(last_seen_raw),
+                "expires_at": _format_utc_timestamp(expires_raw),
+                "is_current": bool(row["is_current"]),
+            }
+        )
+    return items
 
 
 def _escape_like(value: str) -> str:
@@ -546,6 +598,37 @@ def _write_csrf_audit(
     return True
 
 
+def _record_settings_password_failure(
+    conn: sqlite3.Connection,
+    *,
+    client_ip: str,
+    now: datetime,
+) -> int:
+    with transaction(conn):
+        record_login_failure(conn, client_ip, SETTINGS_PASSWORD_ACCOUNT, now=now)
+        failure_count = count_recent_failures(
+            conn, SETTINGS_PASSWORD_ACCOUNT, now=now
+        )
+        conn.execute(
+            "INSERT INTO audit_log (at, actor, action, target, change_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                now.astimezone(timezone.utc).isoformat(),
+                PANEL_ACTOR,
+                "admin.password.failed",
+                "admin_credentials",
+                json.dumps(
+                    {
+                        "failure_count": failure_count,
+                        "max_failures": SETTINGS_PASSWORD_MAX_FAILURES,
+                    },
+                    sort_keys=True,
+                ),
+            ),
+        )
+        return failure_count
+
+
 class _RequestLogAndHeadersMiddleware:
     """Log request method, path, status, and duration; add baseline security headers."""
 
@@ -806,6 +889,7 @@ def create_app(
     login_lock = asyncio.Lock()
     style_css_bytes = STYLE_CSS_PATH.read_bytes()
     app_js_bytes = APP_JS_PATH.read_bytes()
+    settings_js_bytes = SETTINGS_JS_PATH.read_bytes()
 
     jinja_env = jinja2.Environment(
         loader=jinja2.FileSystemLoader(str(TEMPLATES_DIR)),
@@ -884,6 +968,13 @@ def create_app(
     async def static_app_js() -> Response:
         return Response(
             content=app_js_bytes,
+            media_type="application/javascript; charset=utf-8",
+        )
+
+    @app.get("/static/settings.js")
+    async def static_settings_js() -> Response:
+        return Response(
+            content=settings_js_bytes,
             media_type="application/javascript; charset=utf-8",
         )
 
@@ -1094,10 +1185,12 @@ def create_app(
                         return RedirectResponse("/", status_code=303)
             except sqlite3.OperationalError:
                 return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+        notice_key = request.query_params.get("notice", "").strip()
+        notice = _LOGIN_NOTICES.get(notice_key)
         return templates.TemplateResponse(
             request,
             "login.html",
-            _template_ctx(request, authenticated=False, error=None),
+            _template_ctx(request, authenticated=False, error=None, notice=notice),
         )
 
     @app.post("/login")
@@ -1614,5 +1707,289 @@ def create_app(
             "audit.html",
             _template_ctx(request, load_error=False, retry_url="/audit", **audit_ctx),
         )
+
+    @app.get("/settings")
+    async def settings_get(request: Request) -> Response:
+        notice_key = request.query_params.get("notice", "").strip()
+        notice = _SETTINGS_NOTICES.get(notice_key)
+        current_token = getattr(request.state, "session_token", None)
+        try:
+            with db_lock:
+                sessions = _load_sessions_view(
+                    active_conn, session_secret, current_token, now=clock()
+                )
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+        return templates.TemplateResponse(
+            request,
+            "settings.html",
+            _template_ctx(
+                request,
+                sessions=sessions,
+                notice=notice,
+                password_error=None,
+                session_error=None,
+            ),
+        )
+
+    @app.post("/settings/password")
+    async def settings_password_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+
+        raw_current = form.get("current_password")
+        raw_new = form.get("new_password")
+        raw_confirm = form.get("confirm")
+        current_password = raw_current if isinstance(raw_current, str) else ""
+        new_password = raw_new if isinstance(raw_new, str) else ""
+        confirm = raw_confirm if isinstance(raw_confirm, str) else ""
+
+        client_ip = request.client.host if request.client is not None else "unknown"
+        current_token = getattr(request.state, "session_token", None)
+        errors: dict[str, str] = {}
+        initial_hash: str | None = None
+        throttled = False
+
+        async with login_lock:
+            now = clock()
+            try:
+                with db_lock:
+                    prune_login_failures(active_conn, now=now)
+                    prior_failures = count_recent_failures(
+                        active_conn, SETTINGS_PASSWORD_ACCOUNT, now=now
+                    )
+                    initial_hash = get_credential_hash(active_conn)
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+
+            if prior_failures >= SETTINGS_PASSWORD_MAX_FAILURES:
+                throttled = True
+            else:
+                delay = login_failure_delay(prior_failures)
+                if delay > 0:
+                    await sleep(delay)
+
+                current_ok = (
+                    bool(current_password)
+                    and initial_hash is not None
+                    and await run_in_threadpool(
+                        verify_password, current_password, initial_hash
+                    )
+                )
+
+                if not current_ok:
+                    try:
+                        with db_lock:
+                            _record_settings_password_failure(
+                                active_conn,
+                                client_ip=client_ip,
+                                now=clock(),
+                            )
+                    except sqlite3.OperationalError:
+                        return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+                    errors["current_password"] = "Current password is incorrect."
+
+        if throttled:
+            try:
+                with db_lock:
+                    sessions = _load_sessions_view(
+                        active_conn, session_secret, current_token, now=clock()
+                    )
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+            return templates.TemplateResponse(
+                request,
+                "settings.html",
+                _template_ctx(
+                    request,
+                    sessions=sessions,
+                    password_error="Too many failed password attempts. Try again in 15 minutes.",
+                    session_error=None,
+                ),
+                status_code=429,
+                headers={"Retry-After": "900"},
+            )
+
+        try:
+            validate_password_policy(new_password)
+        except PasswordPolicyError as exc:
+            errors["new_password"] = str(exc)
+
+        if not hmac.compare_digest(new_password.encode("utf-8"), confirm.encode("utf-8")):
+            errors["confirm"] = "Passwords do not match."
+
+        if errors:
+            try:
+                with db_lock:
+                    sessions = _load_sessions_view(
+                        active_conn, session_secret, current_token, now=clock()
+                    )
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+            return templates.TemplateResponse(
+                request,
+                "settings.html",
+                _template_ctx(
+                    request,
+                    sessions=sessions,
+                    errors=errors,
+                    password_error=None,
+                    session_error=None,
+                ),
+                status_code=400,
+            )
+
+        password_hash = await run_in_threadpool(hash_password, new_password)
+        rotated = False
+        try:
+            async with login_lock:
+                with db_lock:
+                    with transaction(active_conn):
+                        latest_hash = get_credential_hash(active_conn)
+                        if (
+                            initial_hash is not None
+                            and latest_hash is not None
+                            and hmac.compare_digest(
+                                initial_hash.encode("utf-8"),
+                                latest_hash.encode("utf-8"),
+                            )
+                        ):
+                            set_credential(
+                                active_conn,
+                                new_password,
+                                actor=PANEL_ACTOR,
+                                overwrite=True,
+                                now=clock(),
+                                _precomputed_hash=password_hash,
+                            )
+                            clear_login_failures(
+                                active_conn, SETTINGS_PASSWORD_ACCOUNT
+                            )
+                            rotated = True
+                        else:
+                            _record_settings_password_failure(
+                                active_conn,
+                                client_ip=client_ip,
+                                now=clock(),
+                            )
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+
+        if not rotated:
+            try:
+                with db_lock:
+                    sessions = _load_sessions_view(
+                        active_conn, session_secret, current_token, now=clock()
+                    )
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+            return templates.TemplateResponse(
+                request,
+                "settings.html",
+                _template_ctx(
+                    request,
+                    sessions=sessions,
+                    errors={"current_password": "Current password is incorrect."},
+                    password_error=None,
+                    session_error=None,
+                ),
+                status_code=400,
+            )
+
+        response = RedirectResponse("/login?notice=password-changed", status_code=303)
+        response.delete_cookie(
+            key=cookie_name,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookie,
+        )
+        return response
+
+    @app.post("/settings/sessions/revoke")
+    async def settings_session_revoke_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+
+        raw_session_id = form.get("session_id")
+        session_id = raw_session_id.strip() if isinstance(raw_session_id, str) else ""
+        current_token = getattr(request.state, "session_token", None)
+
+        try:
+            with db_lock:
+                revoked, was_current = revoke_session_by_id(
+                    active_conn,
+                    session_secret,
+                    session_id,
+                    current_token=current_token,
+                    actor=PANEL_ACTOR,
+                    now=clock(),
+                )
+                sessions = (
+                    []
+                    if revoked
+                    else _load_sessions_view(
+                        active_conn, session_secret, current_token, now=clock()
+                    )
+                )
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+
+        if not revoked:
+            return templates.TemplateResponse(
+                request,
+                "settings.html",
+                _template_ctx(
+                    request,
+                    sessions=sessions,
+                    password_error=None,
+                    session_error="Session not found or already expired.",
+                ),
+                status_code=404,
+            )
+
+        if was_current:
+            response = RedirectResponse("/login", status_code=303)
+            response.delete_cookie(
+                key=cookie_name,
+                path="/",
+                httponly=True,
+                samesite="lax",
+                secure=secure_cookie,
+            )
+            return response
+
+        return RedirectResponse("/settings?notice=session-revoked", status_code=303)
+
+    @app.post("/settings/sessions/revoke-all")
+    async def settings_sessions_revoke_all_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+
+        try:
+            with db_lock:
+                revoke_all_sessions_audited(
+                    active_conn,
+                    actor=PANEL_ACTOR,
+                    now=clock(),
+                )
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+
+        response = RedirectResponse("/login?notice=signed-out-everywhere", status_code=303)
+        response.delete_cookie(
+            key=cookie_name,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=secure_cookie,
+        )
+        return response
 
     return app

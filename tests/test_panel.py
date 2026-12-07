@@ -48,10 +48,17 @@ from aibot.panel.auth import (
     SESSION_COOKIE_NAME,
     SESSION_IDLE_TTL,
     SESSION_SECRET_CONFIG_KEY,
+    SETTINGS_PASSWORD_ACCOUNT,
+    SETTINGS_PASSWORD_MAX_FAILURES,
     SETUP_COOKIE_NAME,
     create_credential,
+    create_session,
     get_credential_hash,
+    hash_session_token,
     needs_setup,
+    record_login_failure,
+    set_credential,
+    verify_credential,
 )
 
 
@@ -1034,7 +1041,14 @@ class TestPanelApp(unittest.TestCase):
         self.assertEqual(after_audits, before_audits + 1)
 
     def test_route_auth_and_csrf_sweep(self) -> None:
-        exempt_paths = {"/login", "/setup", "/healthz", "/static/style.css", "/static/app.js"}
+        exempt_paths = {
+            "/login",
+            "/setup",
+            "/healthz",
+            "/static/style.css",
+            "/static/app.js",
+            "/static/settings.js",
+        }
 
         # Once configured, /setup returns 404 for GET and 403 for POST.
         self.assertEqual(self.client.get("/setup", follow_redirects=False).status_code, 404)
@@ -1135,7 +1149,7 @@ class TestPanelApp(unittest.TestCase):
             with TestClient(guarded_app) as client:
                 self.assertEqual(client.get("/healthz").status_code, 200)
                 csrf = self._login(client)
-                for path in ("/", "/api/status", "/features", "/persona", "/audit"):
+                for path in ("/", "/api/status", "/features", "/persona", "/audit", "/settings"):
                     r = client.get(path)
                     self.assertEqual(r.status_code, 200)
                     self.assertNotIn(canary, r.text)
@@ -1240,7 +1254,7 @@ class TestPanelApp(unittest.TestCase):
         self._login()
 
         # Verify no page emits a meta refresh tag.
-        for path in ("/", "/features", "/persona", "/audit"):
+        for path in ("/", "/features", "/persona", "/audit", "/settings"):
             with self.subTest(meta_refresh_check=path):
                 page = self.client.get(path)
                 self.assertEqual(page.status_code, 200)
@@ -1781,6 +1795,11 @@ class TestPanelApp(unittest.TestCase):
         js = self.client.get("/static/app.js")
         self.assertEqual(js.status_code, 200)
         self.assertIn("javascript", js.headers["content-type"])
+        settings_js = self.client.get("/static/settings.js")
+        self.assertEqual(settings_js.status_code, 200)
+        self.assertIn("javascript", settings_js.headers["content-type"])
+        self.assertEqual(settings_js.headers.get("x-content-type-options"), "nosniff")
+        self.assertNotIn("no-store", settings_js.headers.get("cache-control", ""))
         traversal = self.client.get("/static/../app.py", follow_redirects=False)
         self.assertIn(traversal.status_code, (303, 404))
 
@@ -1861,6 +1880,7 @@ class TestPanelApp(unittest.TestCase):
             ("/features", "/features"),
             ("/persona", "/persona"),
             ("/audit", "/audit"),
+            ("/settings", "/settings"),
         ]
         for path, expected_active in expected_pages:
             with self.subTest(path=path):
@@ -1875,7 +1895,9 @@ class TestPanelApp(unittest.TestCase):
                 self.assertTrue(dom.has_main)
                 self.assertTrue(dom.app_js_deferred)
                 self.assertFalse(dom.has_inline_script)
-                self.assertEqual(dom.nav_hrefs, ["/", "/features", "/persona", "/audit"])
+                self.assertEqual(
+                    dom.nav_hrefs, ["/", "/features", "/persona", "/audit", "/settings"]
+                )
                 self.assertEqual(dom.active_nav_hrefs, [expected_active])
                 self.assertEqual(dom.tables_outside_wrap, 0)
                 if path == "/features":
@@ -2277,6 +2299,907 @@ class TestPanelApp(unittest.TestCase):
         self.assertIn("alert-success", after_restore.text)
 
 
+    def test_settings_requires_auth_and_setup_gate(self) -> None:
+        # Unauthenticated GET /settings and POST routes redirect to /login.
+        for method, path in (
+            ("GET", "/settings"),
+            ("POST", "/settings/password"),
+            ("POST", "/settings/sessions/revoke"),
+            ("POST", "/settings/sessions/revoke-all"),
+        ):
+            with self.subTest(method=method, path=path):
+                resp = self.client.request(method, path, follow_redirects=False)
+                self.assertEqual(resp.status_code, 303)
+                self.assertEqual(resp.headers["location"], "/login")
+
+        # In first-run setup mode, /settings redirects to /setup and POST returns 403.
+        with transaction(self.conn):
+            self.conn.execute("DELETE FROM admin_credentials")
+        self.assertEqual(
+            self.client.get("/settings", follow_redirects=False).headers["location"],
+            "/setup",
+        )
+        self.assertEqual(
+            self.client.post("/settings/password", data={}, follow_redirects=False).status_code,
+            403,
+        )
+
+    def test_settings_password_validation_errors_preserve_no_values_and_change_nothing(self) -> None:
+        csrf = self._login()
+        initial_hash = get_credential_hash(self.conn)
+        initial_sessions = self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0]
+
+        cases = [
+            (
+                "wrong_current",
+                {
+                    "csrf_token": csrf,
+                    "current_password": "wrong-current-password-999",
+                    "new_password": "new-valid-password-1234",
+                    "confirm": "new-valid-password-1234",
+                },
+                "Current password is incorrect.",
+                "current_password",
+            ),
+            (
+                "mismatched_confirm",
+                {
+                    "csrf_token": csrf,
+                    "current_password": self.password,
+                    "new_password": "new-valid-password-1234",
+                    "confirm": "different-password-5678",
+                },
+                "Passwords do not match.",
+                "confirm",
+            ),
+            (
+                "short_new_password",
+                {
+                    "csrf_token": csrf,
+                    "current_password": self.password,
+                    "new_password": "too-short",
+                    "confirm": "too-short",
+                },
+                "at least 12 characters",
+                "new_password",
+            ),
+            (
+                "whitespace_new_password",
+                {
+                    "csrf_token": csrf,
+                    "current_password": self.password,
+                    "new_password": "            ",
+                    "confirm": "            ",
+                },
+                "whitespace only",
+                "new_password",
+            ),
+        ]
+
+        for label, payload, expected_err, field_name in cases:
+            with self.subTest(case=label):
+                resp = self.client.post("/settings/password", data=payload)
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn(expected_err, resp.text)
+                self.assertIn(f'id="{field_name}-error"', resp.text)
+                self.assertIn('aria-invalid="true"', resp.text)
+                # Never echo submitted password values back into HTML.
+                for secret_key in ("current_password", "new_password", "confirm"):
+                    val = payload[secret_key]
+                    if val.strip():
+                        self.assertNotIn(val, resp.text)
+                # No credential or session change, no password audit row.
+                self.assertEqual(get_credential_hash(self.conn), initial_hash)
+                self.assertEqual(
+                    self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+                    initial_sessions,
+                )
+                self.assertEqual(
+                    self.conn.execute(
+                        "SELECT COUNT(*) FROM audit_log WHERE action = 'admin.password.set'"
+                    ).fetchone()[0],
+                    0,
+                )
+
+        # Wrong current password wrote exactly one admin.password.failed audit row with counts only;
+        # policy/confirm failures with a valid current password wrote none.
+        failed_audits = self.conn.execute(
+            "SELECT actor, action, target, change_json FROM audit_log "
+            "WHERE action = 'admin.password.failed'"
+        ).fetchall()
+        self.assertEqual(len(failed_audits), 1)
+        self.assertEqual(failed_audits[0]["actor"], PANEL_ACTOR)
+        self.assertEqual(failed_audits[0]["target"], "admin_credentials")
+        self.assertEqual(
+            json.loads(failed_audits[0]["change_json"]),
+            {"failure_count": 1, "max_failures": SETTINGS_PASSWORD_MAX_FAILURES},
+        )
+        self.assertNotIn("wrong-current-password-999", failed_audits[0]["change_json"])
+
+    def test_settings_password_change_success_rotates_revokes_audits_and_notices(self) -> None:
+        new_pw = "brand-new-secure-password-2026"
+        csrf = self._login()
+
+        # Open a second session in another client.
+        with TestClient(self.app) as client2:
+            self._login(client2)
+            self.assertEqual(
+                self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+                2,
+            )
+
+            log_stream = io.StringIO()
+            http_logger = logging.getLogger("aibot.panel.http")
+            handler = logging.StreamHandler(log_stream)
+            http_logger.addHandler(handler)
+            try:
+                resp = self.client.post(
+                    "/settings/password",
+                    data={
+                        "csrf_token": csrf,
+                        "current_password": self.password,
+                        "new_password": new_pw,
+                        "confirm": new_pw,
+                    },
+                    follow_redirects=False,
+                )
+            finally:
+                http_logger.removeHandler(handler)
+
+            self.assertEqual(resp.status_code, 303)
+            self.assertEqual(resp.headers["location"], "/login?notice=password-changed")
+            self.assertNotIn(self.password, log_stream.getvalue())
+            self.assertNotIn(new_pw, log_stream.getvalue())
+
+            # Every session is revoked; both clients are now signed out.
+            self.assertEqual(
+                self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+                0,
+            )
+            self.assertEqual(self.client.get("/api/status").status_code, 401)
+            self.assertEqual(client2.get("/api/status").status_code, 401)
+
+            # Exactly one admin.password.set audit row with counts only (no hashes/passwords).
+            audit_rows = self.conn.execute(
+                "SELECT actor, action, target, change_json FROM audit_log "
+                "WHERE action = 'admin.password.set'"
+            ).fetchall()
+            self.assertEqual(len(audit_rows), 1)
+            self.assertEqual(audit_rows[0]["actor"], PANEL_ACTOR)
+            self.assertEqual(audit_rows[0]["target"], "admin_credentials")
+            change = json.loads(audit_rows[0]["change_json"])
+            self.assertEqual(change, {"rotated": True, "sessions_revoked": 2})
+            self.assertNotIn(new_pw, audit_rows[0]["change_json"])
+            self.assertNotIn(self.password, audit_rows[0]["change_json"])
+
+            # Login renders a neutral notice for password-changed and ignores unknown keys.
+            login_page = self.client.get("/login?notice=password-changed")
+            self.assertEqual(login_page.status_code, 200)
+            self.assertIn("Password updated. Sign in with your new password.", login_page.text)
+            self.assertIn("alert-info", login_page.text)
+
+            unknown_notice = self.client.get("/login?notice=unknown-injected-text")
+            self.assertEqual(unknown_notice.status_code, 200)
+            self.assertNotIn("unknown-injected-text", unknown_notice.text)
+            self.assertNotIn("alert-info", unknown_notice.text)
+
+            # Old password fails; new password signs in.
+            old_login = self.client.post(
+                "/login", data={"password": self.password}, follow_redirects=False
+            )
+            self.assertEqual(old_login.status_code, 401)
+            new_login = self.client.post(
+                "/login", data={"password": new_pw}, follow_redirects=False
+            )
+            self.assertEqual(new_login.status_code, 303)
+            self.assertEqual(new_login.headers["location"], "/")
+
+    def test_settings_password_throttle_returns_429_after_5_failures(self) -> None:
+        csrf = self._login()
+        initial_hash = get_credential_hash(self.conn)
+
+        for i in range(5):
+            resp = self.client.post(
+                "/settings/password",
+                data={
+                    "csrf_token": csrf,
+                    "current_password": f"wrong-attempt-{i}-password",
+                    "new_password": "valid-new-password-1234",
+                    "confirm": "valid-new-password-1234",
+                },
+            )
+            self.assertEqual(resp.status_code, 400, msg=f"attempt {i + 1}")
+
+        # Failures recorded under fixed account settings-password.
+        failure_rows = self.conn.execute(
+            "SELECT account FROM login_failures WHERE account = ?",
+            (SETTINGS_PASSWORD_ACCOUNT,),
+        ).fetchall()
+        self.assertEqual(len(failure_rows), 5)
+
+        # 6th attempt returns 429 even if the submitted current_password is now correct.
+        throttled = self.client.post(
+            "/settings/password",
+            data={
+                "csrf_token": csrf,
+                "current_password": self.password,
+                "new_password": "valid-new-password-1234",
+                "confirm": "valid-new-password-1234",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(throttled.status_code, 429)
+        self.assertIn("Too many failed password attempts", throttled.text)
+        self.assertEqual(get_credential_hash(self.conn), initial_hash)
+
+        # After 15 minutes, the throttle window expires and password change succeeds.
+        self.clock.advance(minutes=16)
+        ok_resp = self.client.post(
+            "/settings/password",
+            data={
+                "csrf_token": csrf,
+                "current_password": self.password,
+                "new_password": "valid-new-password-after-wait",
+                "confirm": "valid-new-password-after-wait",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(ok_resp.status_code, 303)
+        self.assertEqual(ok_resp.headers["location"], "/login?notice=password-changed")
+
+    def test_settings_sessions_list_prune_revoke_single_current_and_all(self) -> None:
+        csrf1 = self._login(self.client)
+        tok1 = self.client.cookies.get(SESSION_COOKIE_NAME) or ""
+        hash1 = hash_session_token(self.session_secret, tok1)
+
+        self.clock.advance(minutes=2)
+        with TestClient(self.app) as client2:
+            self._login(client2)
+            tok2 = client2.cookies.get(SESSION_COOKIE_NAME) or ""
+            hash2 = hash_session_token(self.session_secret, tok2)
+
+            # Insert an already-expired session directly so GET /settings must prune it.
+            expired_tok = "e" * 64
+            expired_hash = hash_session_token(self.session_secret, expired_tok)
+            expired_iso = (self.clock() - SESSION_IDLE_TTL - timedelta(minutes=10)).isoformat()
+            with transaction(self.conn):
+                self.conn.execute(
+                    "INSERT INTO admin_sessions (token_hash, created_at, last_seen_at, expires_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (expired_hash, expired_iso, expired_iso, expired_iso),
+                )
+            self.assertEqual(
+                self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+                3,
+            )
+
+            page = self.client.get("/settings")
+            self.assertEqual(page.status_code, 200)
+            # Pruned expired row; shows 2 active sessions; marks current session.
+            self.assertIn("2 active sessions", page.text)
+            self.assertIn("current session", page.text)
+            self.assertEqual(
+                self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+                2,
+            )
+            # No raw tokens or stored hashes anywhere in HTML.
+            for secret_val in (expired_tok, expired_hash, tok1, hash1, tok2, hash2):
+                self.assertNotIn(secret_val, page.text)
+
+            # Extract the two session_id hidden inputs from the rendered forms (newest first -> client2 first).
+            session_ids = re.findall(
+                r'name="session_id"\s+value="([^"]+)"', page.text
+            )
+            self.assertEqual(len(session_ids), 2)
+            other_session_id = session_ids[0]
+            current_session_id = session_ids[1]
+
+            # Settings loads /static/settings.js with defer; other routes do not.
+            self.assertIn('<script src="/static/settings.js" defer></script>', page.text)
+            for other_path in ("/", "/features", "/persona", "/audit"):
+                other_resp = self.client.get(other_path)
+                self.assertEqual(other_resp.status_code, 200)
+                self.assertNotIn("/static/settings.js", other_resp.text)
+
+            # Unknown notice query parameter on /settings is ignored and never reflected.
+            weird_settings = self.client.get("/settings?notice=<script>alert(1)</script>")
+            self.assertEqual(weird_settings.status_code, 200)
+            self.assertNotIn("<script>alert(1)</script>", weird_settings.text)
+            self.assertNotIn("alert-success", weird_settings.text)
+
+            # Submitting a raw stored token_hash as session_id is rejected with 404,
+            # leaves client2 signed in, and writes no audit row.
+            raw_hash_rev = self.client.post(
+                "/settings/sessions/revoke",
+                data={"csrf_token": csrf1, "session_id": hash2},
+            )
+            self.assertEqual(raw_hash_rev.status_code, 404)
+            self.assertEqual(client2.get("/api/status").status_code, 200)
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'admin.session.revoke'"
+                ).fetchone()[0],
+                0,
+            )
+
+            # Revoke the other session (client2).
+            rev_other = self.client.post(
+                "/settings/sessions/revoke",
+                data={"csrf_token": csrf1, "session_id": other_session_id},
+                follow_redirects=False,
+            )
+            self.assertEqual(rev_other.status_code, 303)
+            self.assertEqual(rev_other.headers["location"], "/settings?notice=session-revoked")
+
+            # client2 is now unauthorized; client1 stays signed in and sees polite notice.
+            self.assertEqual(client2.get("/api/status").status_code, 401)
+            self.assertEqual(
+                client2.get("/", follow_redirects=False).headers["location"], "/login"
+            )
+            after_other = self.client.get("/settings?notice=session-revoked")
+            self.assertEqual(after_other.status_code, 200)
+            self.assertIn("Session revoked.", after_other.text)
+            self.assertIn("1 active session", after_other.text)
+            self.assertIn("Only your current session is active.", after_other.text)
+
+            # Revoking an already-revoked session returns 404 and writes no extra audit row.
+            rev_missing = self.client.post(
+                "/settings/sessions/revoke",
+                data={"csrf_token": csrf1, "session_id": other_session_id},
+            )
+            self.assertEqual(rev_missing.status_code, 404)
+            self.assertIn("Session not found", rev_missing.text)
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'admin.session.revoke'"
+                ).fetchone()[0],
+                1,
+            )
+
+            # Revoke current session -> redirects to /login and invalidates session.
+            rev_self = self.client.post(
+                "/settings/sessions/revoke",
+                data={"csrf_token": csrf1, "session_id": current_session_id},
+                follow_redirects=False,
+            )
+            self.assertEqual(rev_self.status_code, 303)
+            self.assertEqual(rev_self.headers["location"], "/login")
+            self.assertEqual(self.client.get("/api/status").status_code, 401)
+
+            # Check two admin.session.revoke audit rows with counts only, never hashes.
+            revoke_audits = self.conn.execute(
+                "SELECT action, target, change_json FROM audit_log "
+                "WHERE action = 'admin.session.revoke' ORDER BY id ASC"
+            ).fetchall()
+            self.assertEqual(len(revoke_audits), 2)
+            self.assertEqual(
+                json.loads(revoke_audits[0]["change_json"]),
+                {"current_session": False, "sessions_revoked": 1},
+            )
+            self.assertEqual(
+                json.loads(revoke_audits[1]["change_json"]),
+                {"current_session": True, "sessions_revoked": 1},
+            )
+            for row in revoke_audits:
+                for secret_val in (tok1, hash1, tok2, hash2):
+                    self.assertNotIn(secret_val, row["change_json"])
+
+            # Sign both clients in again, add an expired session, and test revoke-all.
+            csrf_a = self._login(self.client)
+            self._login(client2)
+            stale_hash = hash_session_token(self.session_secret, "d" * 64)
+            stale_iso = (self.clock() - SESSION_IDLE_TTL - timedelta(minutes=15)).isoformat()
+            with transaction(self.conn):
+                self.conn.execute(
+                    "INSERT INTO admin_sessions (token_hash, created_at, last_seen_at, expires_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (stale_hash, stale_iso, stale_iso, stale_iso),
+                )
+            self.assertEqual(
+                self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+                3,
+            )
+
+            rev_all = self.client.post(
+                "/settings/sessions/revoke-all",
+                data={"csrf_token": csrf_a},
+                follow_redirects=False,
+            )
+            self.assertEqual(rev_all.status_code, 303)
+            self.assertEqual(
+                rev_all.headers["location"], "/login?notice=signed-out-everywhere"
+            )
+            self.assertEqual(self.client.get("/api/status").status_code, 401)
+            self.assertEqual(client2.get("/api/status").status_code, 401)
+            self.assertEqual(
+                self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+                0,
+            )
+
+            # Login renders the signed-out-everywhere notice.
+            signed_out_login = self.client.get("/login?notice=signed-out-everywhere")
+            self.assertEqual(signed_out_login.status_code, 200)
+            self.assertIn(
+                "All sessions were signed out. Sign in again to continue.",
+                signed_out_login.text,
+            )
+
+            # Exactly one admin.sessions.revoke_all audit row with active-only count (2, not 3).
+            all_audits = self.conn.execute(
+                "SELECT target, change_json FROM audit_log "
+                "WHERE action = 'admin.sessions.revoke_all'"
+            ).fetchall()
+            self.assertEqual(len(all_audits), 1)
+            self.assertEqual(all_audits[0]["target"], "admin_sessions")
+            self.assertEqual(
+                json.loads(all_audits[0]["change_json"]), {"sessions_revoked": 2}
+            )
+
+    def test_settings_csrf_failure_on_all_posts_changes_nothing(self) -> None:
+        self._login()
+        initial_hash = get_credential_hash(self.conn)
+        initial_sessions = self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0]
+
+        for path, body in (
+            (
+                "/settings/password",
+                {
+                    "csrf_token": "bad-csrf",
+                    "current_password": self.password,
+                    "new_password": "new-valid-password-1234",
+                    "confirm": "new-valid-password-1234",
+                },
+            ),
+            (
+                "/settings/sessions/revoke",
+                {"csrf_token": "bad-csrf", "session_id": "anything"},
+            ),
+            (
+                "/settings/sessions/revoke-all",
+                {"csrf_token": "bad-csrf"},
+            ),
+        ):
+            with self.subTest(path=path):
+                resp = self.client.post(path, data=body, follow_redirects=False)
+                self.assertEqual(resp.status_code, 403)
+                self.assertEqual(get_credential_hash(self.conn), initial_hash)
+                self.assertEqual(
+                    self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+                    initial_sessions,
+                )
+
+    def test_settings_password_rotation_and_concurrent_old_login_no_surviving_session(self) -> None:
+        csrf = self._login()
+        new_pw = "concurrent-rotated-password-99"
+        old_pw = self.password
+
+        async def _run_concurrent() -> tuple[httpx.Response, httpx.Response]:
+            transport = httpx.ASGITransport(app=self.app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://testserver",
+                cookies={SESSION_COOKIE_NAME: self.client.cookies.get(SESSION_COOKIE_NAME, "")},
+            ) as admin_c, httpx.AsyncClient(
+                transport=transport,
+                base_url="http://testserver",
+            ) as login_c:
+                rotate_task = asyncio.create_task(
+                    admin_c.post(
+                        "/settings/password",
+                        data={
+                            "csrf_token": csrf,
+                            "current_password": old_pw,
+                            "new_password": new_pw,
+                            "confirm": new_pw,
+                        },
+                        follow_redirects=False,
+                    )
+                )
+                login_task = asyncio.create_task(
+                    login_c.post(
+                        "/login",
+                        data={"password": old_pw},
+                        follow_redirects=False,
+                    )
+                )
+                return await asyncio.gather(rotate_task, login_task)
+
+        rotate_resp, login_resp = asyncio.run(_run_concurrent())
+        self.assertEqual(rotate_resp.status_code, 303)
+        self.assertEqual(rotate_resp.headers["location"], "/login?notice=password-changed")
+        # Regardless of scheduling order, zero sessions may survive using the old password.
+        self.assertIn(login_resp.status_code, (303, 401))
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+            0,
+        )
+
+    def test_settings_password_parallel_wrong_current_serialized_and_throttled(self) -> None:
+        import aibot.panel.app as app_mod
+
+        csrf = self._login()
+        cookie_val = self.client.cookies.get(SESSION_COOKIE_NAME, "")
+        real_verify = app_mod.verify_password
+
+        active_verifies = 0
+        max_concurrent_verifies = 0
+        verify_calls = 0
+        db_lock_held_during_verify = False
+        events: list[tuple[str, float | int]] = []
+        state_lock = threading.Lock()
+
+        async def _tracking_sleep(seconds: float) -> None:
+            events.append(("sleep_start", seconds))
+            # Yield so any other task waiting on login_lock gets a chance to run if unlocked.
+            await asyncio.sleep(0.01)
+            events.append(("sleep_end", seconds))
+            self.sleeps.append(seconds)
+
+        app_parallel = self._create_app(
+            self.config,
+            self.conn,
+            now_fn=self.clock,
+            sleep_fn=_tracking_sleep,
+        )
+
+        def _tracking_verify(password: str, encoded: str) -> bool:
+            nonlocal active_verifies, max_concurrent_verifies, verify_calls, db_lock_held_during_verify
+            with state_lock:
+                active_verifies += 1
+                verify_calls += 1
+                call_idx = verify_calls
+                if active_verifies > max_concurrent_verifies:
+                    max_concurrent_verifies = active_verifies
+                if app_parallel.state.db_lock.locked():
+                    db_lock_held_during_verify = True
+                events.append(("verify_start", call_idx))
+            try:
+                time.sleep(0.01)
+                return real_verify(password, encoded)
+            finally:
+                with state_lock:
+                    events.append(("verify_end", call_idx))
+                    active_verifies -= 1
+
+        async def _run_burst() -> list[httpx.Response]:
+            transport = httpx.ASGITransport(app=app_parallel)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://testserver",
+                cookies={SESSION_COOKIE_NAME: cookie_val},
+            ) as async_client:
+                tasks = [
+                    asyncio.create_task(
+                        async_client.post(
+                            "/settings/password",
+                            data={
+                                "csrf_token": csrf,
+                                "current_password": f"parallel-wrong-guess-{i}",
+                                "new_password": "valid-new-password-1234",
+                                "confirm": "valid-new-password-1234",
+                            },
+                            follow_redirects=False,
+                        )
+                    )
+                    for i in range(8)
+                ]
+                return list(await asyncio.gather(*tasks))
+
+        with mock.patch.object(app_mod, "verify_password", side_effect=_tracking_verify):
+            responses = asyncio.run(_run_burst())
+
+        statuses = sorted(r.status_code for r in responses)
+        self.assertEqual(statuses, [400, 400, 400, 400, 400, 429, 429, 429])
+        for resp in responses:
+            if resp.status_code == 429:
+                self.assertEqual(resp.headers.get("retry-after"), "900")
+        self.assertEqual(verify_calls, SETTINGS_PASSWORD_MAX_FAILURES)
+        self.assertEqual(max_concurrent_verifies, 1)
+        self.assertFalse(db_lock_held_during_verify)
+        self.assertEqual(self.sleeps, [0.5, 1.0, 2.0])
+
+        # Verify strict serialization: no verify starts while a sleep or another verify is active.
+        in_sleep = False
+        in_verify = False
+        for kind, _val in events:
+            if kind == "sleep_start":
+                self.assertFalse(in_sleep)
+                self.assertFalse(in_verify)
+                in_sleep = True
+            elif kind == "sleep_end":
+                self.assertTrue(in_sleep)
+                in_sleep = False
+            elif kind == "verify_start":
+                self.assertFalse(in_sleep)
+                self.assertFalse(in_verify)
+                in_verify = True
+            elif kind == "verify_end":
+                self.assertTrue(in_verify)
+                in_verify = False
+
+        # Exactly 5 failure rows and 5 counts-only admin.password.failed audit rows.
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM login_failures WHERE account = ?",
+                (SETTINGS_PASSWORD_ACCOUNT,),
+            ).fetchone()[0],
+            5,
+        )
+        failed_audits = self.conn.execute(
+            "SELECT actor, action, target, change_json FROM audit_log "
+            "WHERE action = 'admin.password.failed' ORDER BY id ASC"
+        ).fetchall()
+        self.assertEqual(len(failed_audits), 5)
+        self.assertEqual(
+            [json.loads(r["change_json"])["failure_count"] for r in failed_audits],
+            [1, 2, 3, 4, 5],
+        )
+        for row in failed_audits:
+            self.assertEqual(row["actor"], PANEL_ACTOR)
+            self.assertNotIn("parallel-wrong-guess", row["change_json"])
+
+    def test_settings_password_verify_does_not_hold_db_lock(self) -> None:
+        import aibot.panel.app as app_mod
+
+        csrf = self._login()
+        cookie_val = self.client.cookies.get(SESSION_COOKIE_NAME, "")
+        real_verify = app_mod.verify_password
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _blocking_verify(password: str, encoded: str) -> bool:
+            entered.set()
+            release.wait(timeout=5.0)
+            return real_verify(password, encoded)
+
+        async def _run_check() -> tuple[httpx.Response, httpx.Response]:
+            transport = httpx.ASGITransport(app=self.app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://testserver",
+                cookies={SESSION_COOKIE_NAME: cookie_val},
+            ) as async_client:
+                pw_task = asyncio.create_task(
+                    async_client.post(
+                        "/settings/password",
+                        data={
+                            "csrf_token": csrf,
+                            "current_password": "wrong-while-checking-lock",
+                            "new_password": "valid-new-password-1234",
+                            "confirm": "valid-new-password-1234",
+                        },
+                        follow_redirects=False,
+                    )
+                )
+                deadline = time.monotonic() + 5.0
+                while not entered.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.005)
+                self.assertTrue(entered.is_set(), "verify_password did not start")
+                self.assertFalse(self.app.state.db_lock.locked())
+                # Other DB-backed requests succeed while scrypt verification is in progress.
+                status_resp = await async_client.get("/api/status")
+                release.set()
+                pw_resp = await pw_task
+                return pw_resp, status_resp
+
+        with mock.patch.object(app_mod, "verify_password", side_effect=_blocking_verify):
+            pw_resp, status_resp = asyncio.run(_run_check())
+
+        self.assertEqual(status_resp.status_code, 200)
+        self.assertEqual(pw_resp.status_code, 400)
+
+    def test_settings_password_success_clears_failure_window(self) -> None:
+        csrf = self._login()
+        # Record a separate login failure under PANEL_ACTOR to confirm it is untouched.
+        record_login_failure(self.conn, "127.0.0.1", PANEL_ACTOR, now=self.clock())
+
+        for i in range(4):
+            resp = self.client.post(
+                "/settings/password",
+                data={
+                    "csrf_token": csrf,
+                    "current_password": f"typo-before-success-{i}",
+                    "new_password": "new-password-after-typos",
+                    "confirm": "new-password-after-typos",
+                },
+            )
+            self.assertEqual(resp.status_code, 400)
+
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM login_failures WHERE account = ?",
+                (SETTINGS_PASSWORD_ACCOUNT,),
+            ).fetchone()[0],
+            4,
+        )
+
+        # Successful rotation deletes this account's login_failures rows inside the transaction.
+        new_pw = "fresh-password-clears-window"
+        ok_resp = self.client.post(
+            "/settings/password",
+            data={
+                "csrf_token": csrf,
+                "current_password": self.password,
+                "new_password": new_pw,
+                "confirm": new_pw,
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(ok_resp.status_code, 303)
+        self.assertEqual(ok_resp.headers["location"], "/login?notice=password-changed")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM login_failures WHERE account = ?",
+                (SETTINGS_PASSWORD_ACCOUNT,),
+            ).fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM login_failures WHERE account = ?",
+                (PANEL_ACTOR,),
+            ).fetchone()[0],
+            1,
+        )
+
+        # Sign back in with the new password; a single typo must return 400 (not 429).
+        csrf2 = self._login(password=new_pw)
+        typo_after = self.client.post(
+            "/settings/password",
+            data={
+                "csrf_token": csrf2,
+                "current_password": "one-typo-after-signin",
+                "new_password": "another-valid-password-99",
+                "confirm": "another-valid-password-99",
+            },
+        )
+        self.assertEqual(typo_after.status_code, 400)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM login_failures WHERE account = ?",
+                (SETTINGS_PASSWORD_ACCOUNT,),
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_settings_password_rotated_false_race_path(self) -> None:
+        import aibot.panel.app as app_mod
+
+        csrf = self._login()
+        real_hash = app_mod.hash_password
+        winner_pw = "cli-winner-rotated-password-1"
+        loser_pw = "panel-loser-password-2"
+
+        def _rotate_during_hash(password: str) -> str:
+            # Simulate a concurrent rotation winning between verification and rotation lock.
+            set_credential(
+                self.conn,
+                winner_pw,
+                actor="cli",
+                overwrite=True,
+                now=self.clock(),
+                n=1024,
+                r=8,
+                p=1,
+            )
+            return real_hash(password, n=1024, r=8, p=1)
+
+        with mock.patch.object(app_mod, "hash_password", side_effect=_rotate_during_hash):
+            resp = self.client.post(
+                "/settings/password",
+                data={
+                    "csrf_token": csrf,
+                    "current_password": self.password,
+                    "new_password": loser_pw,
+                    "confirm": loser_pw,
+                },
+                follow_redirects=False,
+            )
+
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Current password is incorrect.", resp.text)
+        self.assertNotIn(self.password, resp.text)
+        self.assertNotIn(loser_pw, resp.text)
+        # Winner's password remains intact; loser did not overwrite it.
+        self.assertTrue(verify_credential(self.conn, winner_pw))
+        self.assertFalse(verify_credential(self.conn, loser_pw))
+        set_audits = self.conn.execute(
+            "SELECT actor FROM audit_log WHERE action = 'admin.password.set'"
+        ).fetchall()
+        self.assertEqual([r["actor"] for r in set_audits], ["cli"])
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM login_failures WHERE account = ?",
+                (SETTINGS_PASSWORD_ACCOUNT,),
+            ).fetchone()[0],
+            1,
+        )
+        failed_audits = self.conn.execute(
+            "SELECT actor, change_json FROM audit_log WHERE action = 'admin.password.failed'"
+        ).fetchall()
+        self.assertEqual(len(failed_audits), 1)
+        self.assertEqual(failed_audits[0]["actor"], PANEL_ACTOR)
+        self.assertEqual(
+            json.loads(failed_audits[0]["change_json"]),
+            {"failure_count": 1, "max_failures": SETTINGS_PASSWORD_MAX_FAILURES},
+        )
+
+    def test_settings_db_busy_paths_return_503(self) -> None:
+        import aibot.panel.app as app_mod
+
+        csrf = self._login()
+        busy_err = sqlite3.OperationalError("database is locked")
+
+        # GET /settings -> 503 when session listing fails with locked DB.
+        with mock.patch.object(app_mod, "list_sessions", side_effect=busy_err):
+            resp = self.client.get("/settings", follow_redirects=False)
+            self.assertEqual(resp.status_code, 503)
+            self.assertNotIn("Traceback", resp.text)
+
+        # POST /settings/password -> 503 during throttle read, failure record, and rotation write.
+        with mock.patch.object(app_mod, "prune_login_failures", side_effect=busy_err):
+            resp = self.client.post(
+                "/settings/password",
+                data={
+                    "csrf_token": csrf,
+                    "current_password": self.password,
+                    "new_password": "busy-db-new-password-1",
+                    "confirm": "busy-db-new-password-1",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(resp.status_code, 503)
+            self.assertNotIn("Traceback", resp.text)
+
+        with mock.patch.object(app_mod, "record_login_failure", side_effect=busy_err):
+            resp = self.client.post(
+                "/settings/password",
+                data={
+                    "csrf_token": csrf,
+                    "current_password": "wrong-password-busy-db",
+                    "new_password": "busy-db-new-password-1",
+                    "confirm": "busy-db-new-password-1",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(resp.status_code, 503)
+            self.assertNotIn("Traceback", resp.text)
+
+        with mock.patch.object(app_mod, "set_credential", side_effect=busy_err):
+            resp = self.client.post(
+                "/settings/password",
+                data={
+                    "csrf_token": csrf,
+                    "current_password": self.password,
+                    "new_password": "busy-db-new-password-1",
+                    "confirm": "busy-db-new-password-1",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(resp.status_code, 503)
+            self.assertNotIn("Traceback", resp.text)
+
+        # POST /settings/sessions/revoke -> 503 on DB busy.
+        with mock.patch.object(app_mod, "revoke_session_by_id", side_effect=busy_err):
+            resp = self.client.post(
+                "/settings/sessions/revoke",
+                data={"csrf_token": csrf, "session_id": "0" * 24},
+                follow_redirects=False,
+            )
+            self.assertEqual(resp.status_code, 503)
+            self.assertNotIn("Traceback", resp.text)
+
+        # POST /settings/sessions/revoke-all -> 503 on DB busy.
+        with mock.patch.object(app_mod, "revoke_all_sessions_audited", side_effect=busy_err):
+            resp = self.client.post(
+                "/settings/sessions/revoke-all",
+                data={"csrf_token": csrf},
+                follow_redirects=False,
+            )
+            self.assertEqual(resp.status_code, 503)
+            self.assertNotIn("Traceback", resp.text)
+
+
 class TestPanelSetupFlow(unittest.TestCase):
     def setUp(self) -> None:
         if not HAS_FASTAPI:
@@ -2348,8 +3271,13 @@ class TestPanelSetupFlow(unittest.TestCase):
         self.assertEqual(js.status_code, 200)
         self.assertIn("javascript", js.headers["content-type"])
 
+        settings_js = self.client.get("/static/settings.js")
+        self.assertEqual(settings_js.status_code, 200)
+        self.assertIn("javascript", settings_js.headers["content-type"])
+
         setup_page = self.client.get("/setup")
         self.assertEqual(setup_page.status_code, 200)
+        self.assertNotIn("/static/settings.js", setup_page.text)
         setup_dom = _inspect_html(setup_page.text)
         self.assertFalse(setup_dom.has_sidebar)
         self.assertFalse(setup_dom.has_sidebar_close)

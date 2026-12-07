@@ -6,6 +6,7 @@
   <title>{% block title %}Bot Admin{% endblock %}</title>
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/app.js" defer></script>
+  {% block extra_scripts %}{% endblock %}
 </head>
 <body class="{% if authenticated %}app-shell{% else %}auth-shell{% endif %}">
   <a class="skip-link" href="#main">Skip to main content</a>
@@ -43,6 +44,7 @@
       <a href="/features" class="nav-link"{% if current_path == "/features" or current_path.startswith("/features/") %} aria-current="page"{% endif %}>Features</a>
       <a href="/persona" class="nav-link"{% if current_path == "/persona" or current_path.startswith("/persona/") %} aria-current="page"{% endif %}>Persona</a>
       <a href="/audit" class="nav-link"{% if current_path == "/audit" or current_path.startswith("/audit/") %} aria-current="page"{% endif %}>Audit</a>
+      <a href="/settings" class="nav-link"{% if current_path == "/settings" or current_path.startswith("/settings/") %} aria-current="page"{% endif %}>Settings</a>
     </nav>
     <div class="sidebar-footer">
       <form method="post" action="/logout">
