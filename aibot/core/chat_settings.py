@@ -1,6 +1,6 @@
 """Typed SQLite chat settings storage with revision CAS and origin-bound Fernet keys.
 
-Any committed settings change—including a fallback-only edit—increments the
+Any committed settings change, including a fallback-only edit, increments the
 singleton ``chat_settings.revision`` counter. Callers can compare a captured
 revision against ``get_chat_settings_revision`` to suppress stale in-flight
 replies; invalidating in-flight replies on fallback-only edits is an intentional
@@ -1003,7 +1003,7 @@ def commit_chat_settings_update(
 ) -> ChatSettingsRow:
     """Atomically apply ``prepared`` using revision CAS and write a redacted audit entry.
 
-    Every committed update—including a fallback-only edit—bumps ``revision`` by 1,
+    Every committed update, including a fallback-only edit, bumps ``revision`` by 1,
     which intentionally invalidates any in-flight reply started on an earlier revision.
     """
     clean_actor = _normalize_actor(actor)
