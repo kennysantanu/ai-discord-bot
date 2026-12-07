@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 import io
 import json
 import logging
@@ -68,6 +69,94 @@ def _extract_csrf(html: str) -> str:
     if not match:
         raise AssertionError("csrf_token hidden input not found in HTML")
     return match.group(1)
+
+
+class _ShellHTMLInspector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.html_classes: set[str] = set()
+        self.has_sidebar = False
+        self.has_sidebar_close = False
+        self.has_menu_toggle = False
+        self.has_skip_link = False
+        self.has_main = False
+        self.app_js_deferred = False
+        self.has_inline_script = False
+        self.nav_hrefs: list[str] = []
+        self.active_nav_hrefs: list[str] = []
+        self.td_data_labels: list[str | None] = []
+        self.table_wrap_attrs: list[tuple[str | None, str | None, str | None]] = []
+        self.tables_outside_wrap = 0
+        self._in_sidebar = False
+        self._in_sidebar_nav = False
+        self._table_wrap_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        classes = set((attr_map.get("class") or "").split())
+
+        if tag == "html":
+            self.html_classes = classes
+        elif tag == "aside" and attr_map.get("id") == "sidebar" and "sidebar" in classes:
+            self.has_sidebar = True
+            self._in_sidebar = True
+        elif (
+            tag == "button"
+            and self._in_sidebar
+            and "sidebar-close" in classes
+            and attr_map.get("aria-label") == "Close navigation"
+        ):
+            self.has_sidebar_close = True
+        elif tag == "button" and "menu-toggle" in classes:
+            if (
+                attr_map.get("aria-controls") == "sidebar"
+                and attr_map.get("aria-expanded") == "false"
+            ):
+                self.has_menu_toggle = True
+        elif tag == "a" and "skip-link" in classes and attr_map.get("href") == "#main":
+            self.has_skip_link = True
+        elif tag == "main" and attr_map.get("id") == "main":
+            self.has_main = True
+        elif tag == "script":
+            if attr_map.get("src") == "/static/app.js" and "defer" in attr_map:
+                self.app_js_deferred = True
+            elif not attr_map.get("src"):
+                self.has_inline_script = True
+        elif tag == "nav" and "sidebar-nav" in classes:
+            self._in_sidebar_nav = True
+        elif tag == "a" and self._in_sidebar_nav:
+            href = attr_map.get("href") or ""
+            self.nav_hrefs.append(href)
+            if attr_map.get("aria-current") == "page":
+                self.active_nav_hrefs.append(href)
+        elif tag == "div" and "table-wrap" in classes:
+            self._table_wrap_depth += 1
+            self.table_wrap_attrs.append(
+                (
+                    attr_map.get("tabindex"),
+                    attr_map.get("role"),
+                    attr_map.get("aria-label"),
+                )
+            )
+        elif tag == "table":
+            if self._table_wrap_depth == 0:
+                self.tables_outside_wrap += 1
+        elif tag == "td":
+            self.td_data_labels.append(attr_map.get("data-label"))
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "aside" and self._in_sidebar:
+            self._in_sidebar = False
+        elif tag == "nav" and self._in_sidebar_nav:
+            self._in_sidebar_nav = False
+        elif tag == "div" and self._table_wrap_depth > 0:
+            self._table_wrap_depth -= 1
+
+
+def _inspect_html(html: str) -> _ShellHTMLInspector:
+    parser = _ShellHTMLInspector()
+    parser.feed(html)
+    return parser
 
 
 class TestPanelApp(unittest.TestCase):
@@ -943,7 +1032,7 @@ class TestPanelApp(unittest.TestCase):
         self.assertEqual(after_audits, before_audits + 1)
 
     def test_route_auth_and_csrf_sweep(self) -> None:
-        exempt_paths = {"/login", "/setup", "/healthz", "/static/style.css"}
+        exempt_paths = {"/login", "/setup", "/healthz", "/static/style.css", "/static/app.js"}
 
         # Once configured, /setup returns 404 for GET and 403 for POST.
         self.assertEqual(self.client.get("/setup", follow_redirects=False).status_code, 404)
@@ -1205,10 +1294,13 @@ class TestPanelApp(unittest.TestCase):
             verify_conn.close()
 
     def test_body_size_limit_static_traversal_and_request_logging(self) -> None:
-        # Static CSS served; traversal rejected.
+        # Static CSS and JS served; traversal rejected.
         css = self.client.get("/static/style.css")
         self.assertEqual(css.status_code, 200)
         self.assertIn("text/css", css.headers["content-type"])
+        js = self.client.get("/static/app.js")
+        self.assertEqual(js.status_code, 200)
+        self.assertIn("javascript", js.headers["content-type"])
         traversal = self.client.get("/static/../app.py", follow_redirects=False)
         self.assertIn(traversal.status_code, (303, 404))
 
@@ -1246,6 +1338,76 @@ class TestPanelApp(unittest.TestCase):
         self.assertEqual(http_logs[-1]["path"], "/login")
         self.assertEqual(http_logs[-1]["status"], 401)
         self.assertIn("duration_ms", http_logs[-1])
+
+    def test_shell_sidebar_active_links_table_labels_and_deferred_js(self) -> None:
+        # Unauthenticated login page has no sidebar, no inline script, deferred app.js, skip link, and no-js class.
+        login_page = self.client.get("/login")
+        self.assertEqual(login_page.status_code, 200)
+        login_dom = _inspect_html(login_page.text)
+        self.assertFalse(login_dom.has_sidebar)
+        self.assertFalse(login_dom.has_sidebar_close)
+        self.assertFalse(login_dom.has_menu_toggle)
+        self.assertTrue(login_dom.has_skip_link)
+        self.assertTrue(login_dom.has_main)
+        self.assertTrue(login_dom.app_js_deferred)
+        self.assertFalse(login_dom.has_inline_script)
+        self.assertIn("no-js", login_dom.html_classes)
+
+        # app.js owns the no-js -> js transition, sidebar close control, and inert toggling.
+        app_js = self.client.get("/static/app.js")
+        self.assertEqual(app_js.status_code, 200)
+        self.assertIn('classList.add("js")', app_js.text)
+        self.assertIn('classList.remove("no-js")', app_js.text)
+        self.assertIn(".sidebar-close", app_js.text)
+        self.assertIn("inert", app_js.text)
+
+        csrf = self._login()
+
+        # Save a persona entry so dashboard recent audit, audit log, and persona history all have rows.
+        save = self.client.post(
+            "/persona",
+            data={
+                "csrf_token": csrf,
+                "name": "Shell Test Bot",
+                "system_prompt": "Be concise and helpful.",
+                "examples": "User: hi\nBot: hello",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(save.status_code, 303)
+
+        expected_pages = [
+            ("/", "/"),
+            ("/features", "/features"),
+            ("/persona", "/persona"),
+            ("/audit", "/audit"),
+        ]
+        for path, expected_active in expected_pages:
+            with self.subTest(path=path):
+                resp = self.client.get(path)
+                self.assertEqual(resp.status_code, 200)
+                dom = _inspect_html(resp.text)
+                self.assertIn("no-js", dom.html_classes)
+                self.assertTrue(dom.has_sidebar)
+                self.assertTrue(dom.has_sidebar_close)
+                self.assertTrue(dom.has_menu_toggle)
+                self.assertTrue(dom.has_skip_link)
+                self.assertTrue(dom.has_main)
+                self.assertTrue(dom.app_js_deferred)
+                self.assertFalse(dom.has_inline_script)
+                self.assertEqual(dom.nav_hrefs, ["/", "/features", "/persona", "/audit"])
+                self.assertEqual(dom.active_nav_hrefs, [expected_active])
+                self.assertEqual(dom.tables_outside_wrap, 0)
+                self.assertGreater(len(dom.table_wrap_attrs), 0)
+                for tabindex, role, aria_label in dom.table_wrap_attrs:
+                    self.assertEqual(tabindex, "0")
+                    self.assertEqual(role, "region")
+                    self.assertTrue(aria_label and aria_label.strip())
+                self.assertGreater(len(dom.td_data_labels), 0)
+                self.assertTrue(
+                    all(label is not None and label.strip() != "" for label in dom.td_data_labels),
+                    msg=f"{path} had table cells missing data-label: {dom.td_data_labels}",
+                )
 
 
 class TestPanelSetupFlow(unittest.TestCase):
@@ -1315,8 +1477,20 @@ class TestPanelSetupFlow(unittest.TestCase):
         css = self.client.get("/static/style.css")
         self.assertEqual(css.status_code, 200)
 
+        js = self.client.get("/static/app.js")
+        self.assertEqual(js.status_code, 200)
+        self.assertIn("javascript", js.headers["content-type"])
+
         setup_page = self.client.get("/setup")
         self.assertEqual(setup_page.status_code, 200)
+        setup_dom = _inspect_html(setup_page.text)
+        self.assertFalse(setup_dom.has_sidebar)
+        self.assertFalse(setup_dom.has_sidebar_close)
+        self.assertFalse(setup_dom.has_menu_toggle)
+        self.assertTrue(setup_dom.has_skip_link)
+        self.assertTrue(setup_dom.has_main)
+        self.assertTrue(setup_dom.app_js_deferred)
+        self.assertFalse(setup_dom.has_inline_script)
         self.assertIn('name="password"', setup_page.text)
         self.assertIn('name="confirm"', setup_page.text)
         self.assertTrue(_extract_csrf(setup_page.text))

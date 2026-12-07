@@ -1,49 +1,58 @@
 {% extends "base.html" %}
 {% block title %}Features | Bot Admin{% endblock %}
+{% block page_title %}Features{% endblock %}
 {% block content %}
-<h1>Features</h1>
+<div class="page-header">
+  <div class="page-header-text">
+    <h1>Features</h1>
+  </div>
+</div>
 
 {% if error %}
 <div class="alert alert-error" role="alert">{{ error }}</div>
 {% endif %}
 
 {% if features %}
-<table>
-  <thead>
-    <tr>
-      <th>Feature</th>
-      <th>Desired</th>
-      <th>Applied</th>
-      <th>Status</th>
-      <th>Reason</th>
-      <th>Action</th>
-    </tr>
-  </thead>
-  <tbody>
-    {% for f in features %}
-    <tr>
-      <td>
-        <strong>{{ f.name }}</strong> <code>({{ f.key }})</code>
-        {% if f.description %}
-        <div class="help">{{ f.description }}</div>
-        {% endif %}
-      </td>
-      <td>{{ "enabled" if f.desired else "disabled" }} (rev {{ f.revision }})</td>
-      <td>rev {{ f.applied_revision }}</td>
-      <td><span class="badge badge-{{ f.status }}">{{ f.status }}</span></td>
-      <td>{{ f.reason or "none" }}</td>
-      <td>
-        <form method="post" action="/features/{{ f.key }}">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="desired" value="{{ '0' if f.desired else '1' }}">
-          <button type="submit">{{ "Disable" if f.desired else "Enable" }}</button>
-        </form>
-      </td>
-    </tr>
-    {% endfor %}
-  </tbody>
-</table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Features">
+  <table>
+    <thead>
+      <tr>
+        <th>Feature</th>
+        <th>Desired</th>
+        <th>Applied</th>
+        <th>Status</th>
+        <th>Reason</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for f in features %}
+      <tr>
+        <td data-label="Feature">
+          <strong>{{ f.name }}</strong> <code>({{ f.key }})</code>
+          {% if f.description %}
+          <div class="help">{{ f.description }}</div>
+          {% endif %}
+        </td>
+        <td data-label="Desired">{{ "enabled" if f.desired else "disabled" }} (rev {{ f.revision }})</td>
+        <td data-label="Applied">rev {{ f.applied_revision }}</td>
+        <td data-label="Status"><span class="badge badge-{{ f.status }}">{{ f.status }}</span></td>
+        <td data-label="Reason">{{ f.reason or "none" }}</td>
+        <td data-label="Action">
+          <form method="post" action="/features/{{ f.key }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="desired" value="{{ '0' if f.desired else '1' }}">
+            <button type="submit" class="btn btn-primary">{{ "Disable" if f.desired else "Enable" }}</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% else %}
-<p class="muted">No features registered.</p>
+<div class="empty-state">
+  <p class="muted">No features registered.</p>
+</div>
 {% endif %}
 {% endblock %}

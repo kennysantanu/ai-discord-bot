@@ -1,34 +1,43 @@
 {% extends "base.html" %}
 {% block title %}Audit Log | Bot Admin{% endblock %}
+{% block page_title %}Audit Log{% endblock %}
 {% block content %}
-<h1>Audit Log (last 100)</h1>
+<div class="page-header">
+  <div class="page-header-text">
+    <h1>Audit Log (last 100)</h1>
+  </div>
+</div>
 
 {% if rows %}
-<table>
-  <thead>
-    <tr>
-      <th>ID</th>
-      <th>Time (UTC)</th>
-      <th>Actor</th>
-      <th>Action</th>
-      <th>Target</th>
-      <th>Change</th>
-    </tr>
-  </thead>
-  <tbody>
-    {% for row in rows %}
-    <tr>
-      <td>{{ row.id }}</td>
-      <td><code>{{ row.at }}</code></td>
-      <td>{{ row.actor }}</td>
-      <td><code>{{ row.action }}</code></td>
-      <td><code>{{ row.target }}</code></td>
-      <td><pre>{{ row.change_json }}</pre></td>
-    </tr>
-    {% endfor %}
-  </tbody>
-</table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Audit log">
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Time (UTC)</th>
+        <th>Actor</th>
+        <th>Action</th>
+        <th>Target</th>
+        <th>Change</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td data-label="ID">{{ row.id }}</td>
+        <td data-label="Time (UTC)"><code>{{ row.at }}</code></td>
+        <td data-label="Actor">{{ row.actor }}</td>
+        <td data-label="Action"><code>{{ row.action }}</code></td>
+        <td data-label="Target"><code>{{ row.target }}</code></td>
+        <td data-label="Change"><pre>{{ row.change_json }}</pre></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% else %}
-<p class="muted">No audit entries yet.</p>
+<div class="empty-state">
+  <p class="muted">No audit entries yet.</p>
+</div>
 {% endif %}
 {% endblock %}

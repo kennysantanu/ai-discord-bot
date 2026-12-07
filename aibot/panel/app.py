@@ -68,6 +68,7 @@ logger = get_logger("aibot.panel.http")
 PANEL_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = PANEL_DIR / "templates"
 STYLE_CSS_PATH = PANEL_DIR / "static" / "style.css"
+APP_JS_PATH = PANEL_DIR / "static" / "app.js"
 
 PANEL_BUSY_TIMEOUT_MS = 1000
 MAX_BODY_BYTES = 512 * 1024
@@ -79,8 +80,9 @@ MAX_PERSONA_EXAMPLES = 50
 MAX_PERSONA_EXAMPLE_BYTES = 500
 SESSION_COOKIE_MAX_AGE = int(SESSION_TTL.total_seconds())
 
-_ALWAYS_PUBLIC_PATHS = frozenset({"/healthz", "/static/style.css"})
-_UNAUTH_PATHS = frozenset({"/healthz", "/login", "/setup", "/static/style.css"})
+_STATIC_PATHS = frozenset({"/static/style.css", "/static/app.js"})
+_ALWAYS_PUBLIC_PATHS = frozenset({"/healthz", "/static/style.css", "/static/app.js"})
+_UNAUTH_PATHS = frozenset({"/healthz", "/login", "/setup", "/static/style.css", "/static/app.js"})
 _DB_BUSY_MESSAGE = "Service temporarily unavailable: database busy"
 _SETUP_NONCE_RE = re.compile(rf"[0-9a-fA-F]{{{SETUP_NONCE_BYTES * 2}}}")
 
@@ -380,7 +382,7 @@ class _RequestLogAndHeadersMiddleware:
                     headers.append((b"x-frame-options", b"DENY"))
                 if b"referrer-policy" not in existing:
                     headers.append((b"referrer-policy", b"same-origin"))
-                if path != "/static/style.css" and b"cache-control" not in existing:
+                if path not in _STATIC_PATHS and b"cache-control" not in existing:
                     headers.append((b"cache-control", b"no-store"))
                 message = {**message, "headers": headers}
             await send(message)
@@ -604,6 +606,7 @@ def create_app(
     db_lock = threading.Lock()
     login_lock = asyncio.Lock()
     style_css_bytes = STYLE_CSS_PATH.read_bytes()
+    app_js_bytes = APP_JS_PATH.read_bytes()
 
     jinja_env = jinja2.Environment(
         loader=jinja2.FileSystemLoader(str(TEMPLATES_DIR)),
@@ -677,6 +680,13 @@ def create_app(
     @app.get("/static/style.css")
     async def static_style_css() -> Response:
         return Response(content=style_css_bytes, media_type="text/css; charset=utf-8")
+
+    @app.get("/static/app.js")
+    async def static_app_js() -> Response:
+        return Response(
+            content=app_js_bytes,
+            media_type="application/javascript; charset=utf-8",
+        )
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:

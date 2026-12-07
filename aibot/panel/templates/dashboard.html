@@ -1,14 +1,20 @@
 {% extends "base.html" %}
 {% block title %}Dashboard | Bot Admin{% endblock %}
+{% block page_title %}Dashboard{% endblock %}
 {% block content %}
-<h1>Dashboard</h1>
+<div class="page-header">
+  <div class="page-header-text">
+    <h1>Dashboard</h1>
+  </div>
+</div>
+
 {% if needs_setup %}
 <div class="alert alert-warn" role="alert">
   Initial setup is not complete. <a href="/setup">Set the admin password</a> to secure this panel.
 </div>
 {% endif %}
 
-<div class="grid">
+<div class="metric-grid">
   <div class="card">
     <div class="metric-label">Heartbeat</div>
     <div class="metric-value">
@@ -52,7 +58,7 @@
 </div>
 
 <h2>Features by Status</h2>
-<div class="grid">
+<div class="metric-grid">
   <div class="card">
     <div class="metric-label">Applied</div>
     <div class="metric-value">{{ status.feature_counts.applied }}</div>
@@ -73,31 +79,35 @@
 
 <h2>Recent Audit Events</h2>
 {% if status.recent_audit %}
-<table>
-  <thead>
-    <tr>
-      <th>ID</th>
-      <th>Time (UTC)</th>
-      <th>Actor</th>
-      <th>Action</th>
-      <th>Target</th>
-      <th>Change</th>
-    </tr>
-  </thead>
-  <tbody>
-    {% for row in status.recent_audit %}
-    <tr>
-      <td>{{ row.id }}</td>
-      <td><code>{{ row.at }}</code></td>
-      <td>{{ row.actor }}</td>
-      <td><code>{{ row.action }}</code></td>
-      <td><code>{{ row.target }}</code></td>
-      <td><pre>{{ row.change_json }}</pre></td>
-    </tr>
-    {% endfor %}
-  </tbody>
-</table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Recent audit events">
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Time (UTC)</th>
+        <th>Actor</th>
+        <th>Action</th>
+        <th>Target</th>
+        <th>Change</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in status.recent_audit %}
+      <tr>
+        <td data-label="ID">{{ row.id }}</td>
+        <td data-label="Time (UTC)"><code>{{ row.at }}</code></td>
+        <td data-label="Actor">{{ row.actor }}</td>
+        <td data-label="Action"><code>{{ row.action }}</code></td>
+        <td data-label="Target"><code>{{ row.target }}</code></td>
+        <td data-label="Change"><pre>{{ row.change_json }}</pre></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% else %}
-<p class="muted">No audit events recorded yet.</p>
+<div class="empty-state">
+  <p class="muted">No audit events recorded yet.</p>
+</div>
 {% endif %}
 {% endblock %}
