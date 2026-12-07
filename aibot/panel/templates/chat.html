@@ -119,5 +119,93 @@
       </div>
     </div>
   </form>
+
+  <form method="post" action="/chat/profiles" autocomplete="off" class="chat-profiles-form" data-chat-profiles-form>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="revision" value="{{ chat.revision }}">
+    {% if profiles.guild_id %}
+    <input type="hidden" name="guild_id" value="{{ profiles.guild_id }}">
+    {% endif %}
+
+    <section class="card chat-section" aria-labelledby="chat-profiles-heading" data-chat-profiles>
+      <h2 id="chat-profiles-heading" class="card-heading">Assistant profiles and context</h2>
+      <p class="card-intro muted">Configure the default assistant, model context size, and per-channel overrides. Saving these controls never contacts the provider.</p>
+
+      <div class="chat-field-grid">
+        <div class="field">
+          <label for="default_character_id">Default assistant</label>
+          <select id="default_character_id" name="default_character_id" aria-describedby="default-assistant-help">
+            <option value=""{% if not profiles.default_selection %} selected{% endif %}>Built-in assistant</option>
+            {% for card in profiles.cards %}
+            <option value="{{ card.id }}"{% if profiles.default_selection == (card.id | string) %} selected{% endif %}>{{ card.label }}</option>
+            {% endfor %}
+          </select>
+          <p id="default-assistant-help" class="help">Applies to allowed channels set to Inherit and their threads. Manage cards on the <a href="/characters">Characters</a> page.</p>
+        </div>
+
+        <div class="field">
+          <label for="context_tokens">Model context size</label>
+          <input
+            id="context_tokens"
+            name="context_tokens"
+            type="number"
+            min="{{ profiles.min_context_tokens }}"
+            max="{{ profiles.max_context_tokens }}"
+            step="1"
+            value="{{ chat.context_tokens }}"
+            required
+            aria-describedby="context-tokens-help"
+          >
+          <p id="context-tokens-help" class="help">Integer from {{ profiles.min_context_tokens }} to {{ profiles.max_context_tokens }} (default {{ profiles.default_context_tokens }}). Approximate usable request size (estimate): up to {{ "{:,}".format(profiles.usable_bytes_estimate) }} ASCII characters ({{ "{:,}".format(profiles.usable_bytes_estimate) }} UTF-8 bytes; non-ASCII text and emoji use more bytes).</p>
+        </div>
+      </div>
+
+      <div class="chat-channel-assignments" data-chat-channel-assignments>
+        <h3 class="chat-subheading">Allowed channel assignments</h3>
+        <p class="help">Choose Inherit, Built-in assistant, or a character card for each catalogued allowed channel. Threads inherit their parent channel's selection. Removing a channel from the allowlist removes its override.</p>
+        {% if profiles.channel_assignments %}
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Allowed channel assistant assignments">
+          <table>
+            <thead>
+              <tr>
+                <th>Channel</th>
+                <th>Selection</th>
+                <th>Effective assistant</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for ch in profiles.channel_assignments %}
+              <tr>
+                <td data-label="Channel">
+                  <label for="channel-override-{{ ch.channel_id }}">#{{ ch.name }}</label>
+                  <div class="muted chat-channel-meta">{{ ch.category_name }}</div>
+                </td>
+                <td data-label="Selection">
+                  <select id="channel-override-{{ ch.channel_id }}" name="channel_override:{{ ch.channel_id }}">
+                    <option value="inherit"{% if ch.selection_value == "inherit" %} selected{% endif %}>Inherit</option>
+                    <option value="builtin"{% if ch.selection_value == "builtin" %} selected{% endif %}>Built-in assistant</option>
+                    {% for card in profiles.cards %}
+                    <option value="{{ card.id }}"{% if ch.selection_value == (card.id | string) %} selected{% endif %}>{{ card.label }}</option>
+                    {% endfor %}
+                  </select>
+                </td>
+                <td data-label="Effective assistant">
+                  <span data-effective-selection="{{ ch.channel_id }}">{{ ch.effective_label }}</span>
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% else %}
+        <p class="muted chat-channel-empty">No catalogued allowed channels yet. Allow channels on the <a href="/channels">Channels</a> page to configure per-channel assistants.</p>
+        {% endif %}
+      </div>
+
+      <div class="form-actions">
+        <button type="submit" class="btn btn-secondary">Save assistant settings</button>
+      </div>
+    </section>
+  </form>
 </div>
 {% endblock %}

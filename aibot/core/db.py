@@ -104,3 +104,17 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
                     except sqlite3.Error:
                         pass
                 raise
+
+
+@contextmanager
+def read_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Run a read-only block inside an explicit ``BEGIN DEFERRED`` snapshot."""
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN DEFERRED")
+    try:
+        yield conn
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")

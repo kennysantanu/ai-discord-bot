@@ -11,13 +11,15 @@ from typing import Any
 import discord
 
 from aibot.core.channels import channel_allowed
-from aibot.core.chat_provider import ChatProviderError, build_mention_messages
+from aibot.core.chat_prompt import assemble_prompt, resolve_profile
+from aibot.core.chat_provider import ChatProviderError
 from aibot.core.chat_settings import (
+    capture_mention_snapshot,
     get_chat_settings_revision,
-    load_chat_settings_row,
     load_runtime_chat_settings,
 )
 from aibot.core.config import Config
+from aibot.core.db import read_transaction
 from aibot.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -60,6 +62,12 @@ class MentionChat:
             parent_id=getattr(channel, "parent_id", None),
         )
 
+    def _current_and_eligible(self, message: Any, expected_revision: int) -> bool:
+        with read_transaction(self.conn):
+            if not self.eligible(message):
+                return False
+            return get_chat_settings_revision(self.conn) == expected_revision
+
     async def handle(self, message: Any, bot_id: int) -> None:
         author = getattr(message, "author", None)
         if author is None or getattr(author, "bot", True) or getattr(message, "webhook_id", None):
@@ -68,13 +76,25 @@ class MentionChat:
         mention = re.compile(rf"<@!?{bot_id}>")
         if not isinstance(content, str) or not mention.search(content):
             return
+        guild_id = getattr(getattr(message, "guild", None), "id", None)
+        if guild_id != self.config.guild_id:
+            return
+        channel = getattr(message, "channel", None)
+        channel_id = getattr(channel, "id", None)
+        parent_id = getattr(channel, "parent_id", None)
         try:
-            if not self.eligible(message):
-                return
-            row = load_chat_settings_row(self.conn)
+            snapshot = capture_mention_snapshot(
+                self.conn,
+                guild_id=guild_id,
+                channel_id=channel_id,
+                parent_id=parent_id,
+            )
         except Exception:
             logger.warning("chat settings unavailable", extra={"category": "settings_failed"})
             return
+        if snapshot is None:
+            return
+        row = snapshot.settings
         text = mention.sub("", content).strip()
         if row.enabled and not text:
             return
@@ -83,15 +103,56 @@ class MentionChat:
 
         reply = row.fallback_reply
         if row.enabled:
+            profile = resolve_profile(
+                row,
+                snapshot.override,
+                snapshot.card,
+                is_thread=snapshot.is_thread,
+            )
+            if profile.unavailable:
+                logger.warning(
+                    "chat profile unavailable",
+                    extra={"category": "profile_unavailable", "card_id": profile.card_id},
+                )
+            author_name = (
+                getattr(author, "display_name", None)
+                or getattr(author, "global_name", None)
+                or getattr(author, "name", None)
+            )
             try:
+                assembled = assemble_prompt(
+                    profile=profile,
+                    user_text=text,
+                    author_name=author_name,
+                    context_tokens=row.context_tokens,
+                )
                 settings = load_runtime_chat_settings(self.conn, key_file=self.config.chat_key_file)
-                if not settings.enabled or settings.revision != row.revision or not self.eligible(message):
+                if (
+                    not settings.enabled
+                    or settings.revision != row.revision
+                    or not self._current_and_eligible(message, row.revision)
+                ):
                     return
+                logger.debug(
+                    "chat prompt assembled",
+                    extra={
+                        "is_legacy": assembled.is_legacy,
+                        "system_bytes": assembled.system_bytes,
+                        "user_bytes": assembled.user_bytes,
+                        "total_bytes": assembled.total_bytes,
+                        "estimated_tokens": assembled.estimated_tokens,
+                        "trimmed_fields": list(assembled.trimmed_fields),
+                        "omitted_fields": list(assembled.omitted_fields),
+                        "admitted_examples": assembled.admitted_examples,
+                        "skipped_examples": assembled.skipped_examples,
+                        "user_truncated": assembled.user_truncated,
+                    },
+                )
                 reply = await self.provider.complete(
                     settings.base_url,
                     settings.model,
                     settings.api_key,
-                    build_mention_messages(text),
+                    list(assembled.messages),
                 )
             except ChatProviderError as exc:
                 logger.warning("chat request failed", extra={"category": exc.category})
@@ -101,7 +162,7 @@ class MentionChat:
                 reply = FAILURE_REPLY
 
         try:
-            if get_chat_settings_revision(self.conn) != row.revision or not self.eligible(message):
+            if not self._current_and_eligible(message, row.revision):
                 return
             await message.reply(
                 reply[:2000], allowed_mentions=discord.AllowedMentions.none(), mention_author=False,

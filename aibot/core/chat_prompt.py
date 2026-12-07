@@ -1,0 +1,555 @@
+"""Pure assistant profile resolution, macro expansion, token estimation, and bounded prompt assembly."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+import re
+from typing import Literal
+import unicodedata
+
+from aibot.core.character_cards import CharacterCardRecord
+from aibot.core.chat_provider import (
+    ChatMessage,
+    MAX_INPUT_CHARS,
+    MAX_MESSAGE_BYTES,
+    SYSTEM_INSTRUCTION,
+    build_mention_messages,
+    utf8_byte_length,
+)
+from aibot.core.chat_settings import (
+    ChannelOverrideSnapshot,
+    ChatSettingsRow,
+    DEFAULT_CONTEXT_TOKENS,
+    MAX_CONTEXT_TOKENS,
+    MIN_CONTEXT_TOKENS,
+)
+
+DEFAULT_USER_NAME = "User"
+DEFAULT_CHAR_NAME = "Assistant"
+MAX_NAME_CODE_POINTS = 64
+MAX_MANDATORY_SYSTEM_BYTES = 512
+
+RESPONSE_TOKEN_RESERVE = 512
+VARIANCE_TOKEN_RESERVE = 512
+INPUT_TOKEN_RESERVE = RESPONSE_TOKEN_RESERVE + VARIANCE_TOKEN_RESERVE
+TWO_MESSAGE_FRAMING_TOKENS = 24
+CONTENT_TOKEN_OVERHEAD = INPUT_TOKEN_RESERVE + TWO_MESSAGE_FRAMING_TOKENS
+
+CARD_APPLICATION_INSTRUCTION = (
+    "You are a Discord assistant. Reply concisely in plain text. "
+    "Do not request tools or claim to have accessed attachments or conversation history."
+)
+
+STATIC_REDUCTION_ORDER: tuple[str, ...] = (
+    "scenario",
+    "personality",
+    "description",
+    "reply_guidance",
+    "main_guidance",
+)
+
+_LINE_BREAK_CHARS = frozenset({"\r", "\n", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"})
+_STRIPPED_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+_EXACT_MACRO_RE = re.compile(r"\{\{(?:char|user)\}\}")
+_VALID_EXAMPLE_SPEAKERS = frozenset({"user", "char"})
+_OPTIONAL_CARD_TEXT_FIELDS = (
+    "description",
+    "personality",
+    "scenario",
+    "system_prompt",
+    "post_history_instructions",
+)
+
+ProfileSource = Literal[
+    "builtin",
+    "default",
+    "channel_override",
+    "parent_override",
+    "fallback_unavailable",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class MacroNames:
+    """Sanitized replacement values for ``{{char}}`` and ``{{user}}``."""
+
+    char: str
+    user: str
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedProfile:
+    """Resolved assistant profile from captured settings, override, and card snapshots."""
+
+    is_builtin: bool
+    card: CharacterCardRecord | None = None
+    card_id: int | None = None
+    source: ProfileSource = "builtin"
+    unavailable: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AssembledPrompt:
+    """Final two-message payload and non-content sizing metadata."""
+
+    messages: tuple[ChatMessage, ChatMessage]
+    is_legacy: bool
+    system_bytes: int
+    user_bytes: int
+    total_bytes: int
+    estimated_tokens: int
+    user_truncated: bool
+    trimmed_fields: tuple[str, ...] = ()
+    omitted_fields: tuple[str, ...] = ()
+    admitted_examples: int = 0
+    skipped_examples: int = 0
+
+
+def sanitize_name(raw: str | None, *, fallback: str) -> str:
+    """Sanitize a display or assistant name for macro and prompt insertion.
+
+    Strips line and paragraph separators plus Unicode control and format characters,
+    trims surrounding whitespace, caps at 64 Unicode code points, and falls back to
+    ``fallback`` when the result is empty.
+    """
+    if not isinstance(raw, str):
+        return fallback
+    chars: list[str] = []
+    for ch in raw:
+        if ch in _LINE_BREAK_CHARS:
+            continue
+        if unicodedata.category(ch) in _STRIPPED_UNICODE_CATEGORIES:
+            continue
+        chars.append(ch)
+    cleaned = "".join(chars).strip()[:MAX_NAME_CODE_POINTS].strip()
+    return cleaned if cleaned else fallback
+
+
+def sanitize_user_name(raw: str | None) -> str:
+    """Sanitize a Discord author display name for ``{{user}}``."""
+    return sanitize_name(raw, fallback=DEFAULT_USER_NAME)
+
+
+def sanitize_char_name(raw: str | None) -> str:
+    """Sanitize an assistant or card name for ``{{char}}``."""
+    return sanitize_name(raw, fallback=DEFAULT_CHAR_NAME)
+
+
+def expand_macros(text: str, names: MacroNames | Mapping[str, str]) -> str:
+    """Expand exact ``{{char}}`` and ``{{user}}`` placeholders in one literal pass.
+
+    Unknown or differently cased placeholders remain literal. Replacement values
+    are inserted verbatim without re-scanning.
+    """
+    if not text:
+        return ""
+    if isinstance(names, MacroNames):
+        char_val = names.char
+        user_val = names.user
+    else:
+        raw_char = names.get("char", names.get("{{char}}", DEFAULT_CHAR_NAME))
+        raw_user = names.get("user", names.get("{{user}}", DEFAULT_USER_NAME))
+        char_val = str(raw_char)
+        user_val = str(raw_user)
+    replacements = {"{{char}}": char_val, "{{user}}": user_val}
+    return _EXACT_MACRO_RE.sub(lambda match: replacements[match.group(0)], text)
+
+
+def aggregate_content_bytes(messages: Sequence[ChatMessage]) -> int:
+    """Return total UTF-8 byte length across ``messages`` using the shared helper."""
+    return sum(utf8_byte_length(message.content) for message in messages)
+
+
+def estimate_tokens(messages: Sequence[ChatMessage]) -> int:
+    """Estimate input tokens as ``8 + sum(8 + ceil(utf8_bytes / 2))``."""
+    return 8 + sum(8 + ((utf8_byte_length(message.content) + 1) // 2) for message in messages)
+
+
+def effective_content_byte_ceiling(context_tokens: int) -> int:
+    """Return the even-split two-message UTF-8 content byte ceiling for ``context_tokens``."""
+    return min(MAX_MESSAGE_BYTES, 2 * (context_tokens - CONTENT_TOKEN_OVERHEAD))
+
+
+def estimate_usable_content_bytes(
+    context_tokens: int,
+    *,
+    char_name: str | None = None,
+) -> int:
+    """Estimate usable UTF-8 content bytes after reserving mandatory fixed system text."""
+    mandatory_bytes = utf8_byte_length(
+        _build_mandatory_system_text(sanitize_char_name(char_name))
+    )
+    remaining_tokens = max(
+        0,
+        (context_tokens - CONTENT_TOKEN_OVERHEAD) - ((mandatory_bytes + 1) // 2),
+    )
+    return min(max(0, MAX_MESSAGE_BYTES - mandatory_bytes), 2 * remaining_tokens)
+
+
+def fits_two_message_budget(
+    system_content: str,
+    user_content: str,
+    context_tokens: int,
+) -> bool:
+    """Check both the per-message rounded token budget and the 24 KiB content cap."""
+    s_bytes = utf8_byte_length(system_content)
+    u_bytes = utf8_byte_length(user_content)
+    if s_bytes + u_bytes > MAX_MESSAGE_BYTES:
+        return False
+    content_tokens = ((s_bytes + 1) // 2) + ((u_bytes + 1) // 2)
+    return content_tokens <= context_tokens - CONTENT_TOKEN_OVERHEAD
+
+
+def _is_valid_example_block(block: object) -> bool:
+    if not isinstance(block, list) or not block:
+        return False
+    for turn in block:
+        if not isinstance(turn, dict):
+            return False
+        if turn.get("speaker") not in _VALID_EXAMPLE_SPEAKERS:
+            return False
+        if not isinstance(turn.get("content"), str):
+            return False
+    return True
+
+
+def _is_valid_card_snapshot(
+    card: CharacterCardRecord | None,
+    *,
+    expected_id: int,
+) -> bool:
+    if not isinstance(card, CharacterCardRecord):
+        return False
+    if card.id != expected_id:
+        return False
+    if not isinstance(card.name, str) or not card.name.strip():
+        return False
+    if not isinstance(card.definition, dict):
+        return False
+    for field_name in _OPTIONAL_CARD_TEXT_FIELDS:
+        val = card.definition.get(field_name)
+        if val is not None and not isinstance(val, str):
+            return False
+    raw_examples = card.definition.get("examples")
+    if raw_examples is not None and not isinstance(raw_examples, list):
+        return False
+    return True
+
+
+def resolve_profile(
+    settings: ChatSettingsRow,
+    override: ChannelOverrideSnapshot | None,
+    card: CharacterCardRecord | None,
+    *,
+    is_thread: bool = False,
+) -> ResolvedProfile:
+    """Resolve the active assistant from captured settings, applicable override, and card.
+
+    Non-thread mentions apply the channel override (if any) before the global default.
+    Thread mentions apply the parent channel's override (if any) before the global default.
+    An explicit override with ``character_id=None`` selects the Built-in assistant.
+    Missing or invalid cards fall back to the Built-in assistant with ``unavailable=True``.
+    """
+    selected_card_id: int | None
+    selected_source: ProfileSource
+
+    if override is not None:
+        selected_source = "parent_override" if is_thread else "channel_override"
+        selected_card_id = override.character_id
+    else:
+        selected_card_id = settings.default_character_id
+        selected_source = "default" if selected_card_id is not None else "builtin"
+
+    if selected_card_id is None:
+        return ResolvedProfile(
+            is_builtin=True,
+            card=None,
+            card_id=None,
+            source=selected_source,
+            unavailable=False,
+        )
+
+    if not _is_valid_card_snapshot(card, expected_id=selected_card_id):
+        return ResolvedProfile(
+            is_builtin=True,
+            card=None,
+            card_id=selected_card_id,
+            source="fallback_unavailable",
+            unavailable=True,
+        )
+
+    return ResolvedProfile(
+        is_builtin=False,
+        card=card,
+        card_id=selected_card_id,
+        source=selected_source,
+        unavailable=False,
+    )
+
+
+def _longest_fitting_prefix(
+    text: str,
+    predicate: Callable[[str], bool],
+) -> str:
+    """Return the longest non-empty code-point prefix of ``text`` satisfying ``predicate``."""
+    if not text:
+        return ""
+    if predicate(text):
+        return text
+    lo = 1
+    hi = len(text)
+    best = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if predicate(text[:mid]):
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return text[:best] if best > 0 else ""
+
+
+def _build_mandatory_system_text(
+    char_name: str,
+    *,
+    instruction: str = CARD_APPLICATION_INSTRUCTION,
+) -> str:
+    """Build mandatory system header within ``MAX_MANDATORY_SYSTEM_BYTES``."""
+    prefix = f"{instruction}\n\nAssistant: "
+    candidate = prefix + char_name
+    if utf8_byte_length(candidate) <= MAX_MANDATORY_SYSTEM_BYTES:
+        return candidate
+    fitted_name = _longest_fitting_prefix(
+        char_name,
+        lambda name: utf8_byte_length(prefix + name) <= MAX_MANDATORY_SYSTEM_BYTES,
+    )
+    if not fitted_name:
+        fitted_name = _longest_fitting_prefix(
+            DEFAULT_CHAR_NAME,
+            lambda name: utf8_byte_length(prefix + name) <= MAX_MANDATORY_SYSTEM_BYTES,
+        )
+    result = prefix + fitted_name
+    if utf8_byte_length(result) > MAX_MANDATORY_SYSTEM_BYTES:
+        raise ValueError("Mandatory system instruction exceeds 512 UTF-8 bytes.")
+    return result
+
+
+def _render_system_message(
+    mandatory_system: str,
+    fields: Mapping[str, str],
+    examples: Sequence[str],
+) -> str:
+    """Render the card system message in canonical section order."""
+    sections: list[str] = [mandatory_system]
+    if fields.get("main_guidance"):
+        sections.append(f"System guidance:\n{fields['main_guidance']}")
+    if fields.get("description"):
+        sections.append(f"Description:\n{fields['description']}")
+    if fields.get("personality"):
+        sections.append(f"Personality:\n{fields['personality']}")
+    if fields.get("scenario"):
+        sections.append(f"Scenario:\n{fields['scenario']}")
+    if examples:
+        sections.append("Example dialogue:\n" + "\n\n".join(examples))
+    if fields.get("reply_guidance"):
+        sections.append(f"Reply guidance:\n{fields['reply_guidance']}")
+    return "\n\n".join(sections)
+
+
+def _render_example_block(
+    block: Sequence[Mapping[str, str]],
+    names: MacroNames,
+) -> str:
+    lines: list[str] = []
+    for turn in block:
+        label = names.user if turn["speaker"] == "user" else names.char
+        expanded = expand_macros(turn["content"], names)
+        lines.append(f"{label}: {expanded}")
+    return "\n".join(lines)
+
+
+def _validate_context_tokens(context_tokens: int) -> int:
+    if isinstance(context_tokens, bool) or not isinstance(context_tokens, int):
+        raise ValueError("context_tokens must be an integer.")
+    if not (MIN_CONTEXT_TOKENS <= context_tokens <= MAX_CONTEXT_TOKENS):
+        raise ValueError(
+            f"context_tokens must be between {MIN_CONTEXT_TOKENS} and {MAX_CONTEXT_TOKENS}."
+        )
+    return context_tokens
+
+
+def assemble_prompt(
+    *,
+    profile: ResolvedProfile,
+    user_text: str,
+    author_name: str | None = None,
+    context_tokens: int = DEFAULT_CONTEXT_TOKENS,
+) -> AssembledPrompt:
+    """Assemble a bounded two-message request and non-content diagnostics."""
+    if not isinstance(user_text, str):
+        raise ValueError("user_text must be a string.")
+
+    if profile.is_builtin:
+        legacy_list = build_mention_messages(user_text)
+        if not legacy_list[1].content:
+            raise ValueError("Current user text must not be blank.")
+        legacy_tuple = (legacy_list[0], legacy_list[1])
+        sys_bytes = utf8_byte_length(legacy_tuple[0].content)
+        usr_bytes = utf8_byte_length(legacy_tuple[1].content)
+        return AssembledPrompt(
+            messages=legacy_tuple,
+            is_legacy=True,
+            system_bytes=sys_bytes,
+            user_bytes=usr_bytes,
+            total_bytes=sys_bytes + usr_bytes,
+            estimated_tokens=estimate_tokens(legacy_tuple),
+            user_truncated=len(user_text.strip()) > MAX_INPUT_CHARS,
+        )
+
+    validated_context = _validate_context_tokens(context_tokens)
+    card = profile.card
+    if card is None:
+        raise ValueError("Non-builtin profile requires a valid character card.")
+
+    char_name = sanitize_char_name(card.name)
+    user_name = sanitize_user_name(author_name)
+    names = MacroNames(char=char_name, user=user_name)
+
+    # Step 1: Reserve mandatory system text (<= 512 UTF-8 bytes) and fit user text.
+    mandatory_system = _build_mandatory_system_text(char_name)
+    stripped_user = user_text.strip()
+    if not stripped_user:
+        raise ValueError("Current user text must not be blank.")
+    capped_user = stripped_user[:MAX_INPUT_CHARS]
+    user_truncated = len(stripped_user) > MAX_INPUT_CHARS
+
+    if fits_two_message_budget(mandatory_system, capped_user, validated_context):
+        final_user = capped_user
+    else:
+        final_user = _longest_fitting_prefix(
+            capped_user,
+            lambda candidate: fits_two_message_budget(
+                mandatory_system, candidate, validated_context
+            ),
+        )
+        user_truncated = True
+        if not final_user or not final_user.strip():
+            raise ValueError("Current user text cannot fit within the context budget.")
+
+    # Step 2: Expand and fit static profile fields.
+    defn = card.definition
+    active_fields: dict[str, str] = {
+        "main_guidance": expand_macros(str(defn.get("system_prompt") or ""), names).strip(),
+        "description": expand_macros(str(defn.get("description") or ""), names).strip(),
+        "personality": expand_macros(str(defn.get("personality") or ""), names).strip(),
+        "scenario": expand_macros(str(defn.get("scenario") or ""), names).strip(),
+        "reply_guidance": expand_macros(
+            str(defn.get("post_history_instructions") or ""), names
+        ).strip(),
+    }
+
+    trimmed_fields: list[str] = []
+    omitted_fields: list[str] = []
+
+    if not fits_two_message_budget(
+        _render_system_message(mandatory_system, active_fields, ()),
+        final_user,
+        validated_context,
+    ):
+        for field_key in STATIC_REDUCTION_ORDER:
+            original = active_fields[field_key]
+            if not original:
+                continue
+            active_fields[field_key] = ""
+            without_system = _render_system_message(mandatory_system, active_fields, ())
+            if not fits_two_message_budget(without_system, final_user, validated_context):
+                omitted_fields.append(field_key)
+                continue
+
+            def _candidate_fits(prefix: str, key: str = field_key) -> bool:
+                trial = dict(active_fields)
+                trial[key] = prefix
+                return fits_two_message_budget(
+                    _render_system_message(mandatory_system, trial, ()),
+                    final_user,
+                    validated_context,
+                )
+
+            fitted = _longest_fitting_prefix(original, _candidate_fits)
+            if fitted and fitted.strip():
+                active_fields[field_key] = fitted
+                trimmed_fields.append(field_key)
+            else:
+                active_fields[field_key] = ""
+                omitted_fields.append(field_key)
+            break
+
+    # Step 4 (PR 3: no history/lore yet): Admit whole recognized example blocks in order.
+    raw_examples = defn.get("examples")
+    if not isinstance(raw_examples, list):
+        raw_examples = []
+    admitted_examples: list[str] = []
+    skipped_examples = 0
+    for idx, block in enumerate(raw_examples):
+        if not _is_valid_example_block(block):
+            skipped_examples += 1
+            continue
+        rendered_block = _render_example_block(block, names)
+        trial_examples = admitted_examples + [rendered_block]
+        candidate_system = _render_system_message(
+            mandatory_system, active_fields, trial_examples
+        )
+        if fits_two_message_budget(candidate_system, final_user, validated_context):
+            admitted_examples.append(rendered_block)
+        else:
+            skipped_examples += len(raw_examples) - idx
+            break
+
+    # Step 5: Final validation before dispatch.
+    final_system = _render_system_message(
+        mandatory_system, active_fields, admitted_examples
+    )
+    if not fits_two_message_budget(final_system, final_user, validated_context):
+        raise ValueError("Assembled prompt exceeded configured context limits.")
+
+    final_messages = (
+        ChatMessage(role="system", content=final_system),
+        ChatMessage(role="user", content=final_user),
+    )
+    sys_bytes = utf8_byte_length(final_system)
+    usr_bytes = utf8_byte_length(final_user)
+    est_tokens = estimate_tokens(final_messages)
+    if sys_bytes + usr_bytes > MAX_MESSAGE_BYTES or est_tokens > validated_context - INPUT_TOKEN_RESERVE:
+        raise ValueError("Assembled prompt violated request limits.")
+
+    return AssembledPrompt(
+        messages=final_messages,
+        is_legacy=False,
+        system_bytes=sys_bytes,
+        user_bytes=usr_bytes,
+        total_bytes=sys_bytes + usr_bytes,
+        estimated_tokens=est_tokens,
+        user_truncated=user_truncated,
+        trimmed_fields=tuple(trimmed_fields),
+        omitted_fields=tuple(omitted_fields),
+        admitted_examples=len(admitted_examples),
+        skipped_examples=skipped_examples,
+    )
+
+
+def build_messages(
+    *,
+    profile: ResolvedProfile,
+    user_text: str,
+    author_name: str | None = None,
+    context_tokens: int = DEFAULT_CONTEXT_TOKENS,
+) -> list[ChatMessage]:
+    """Build exactly two provider messages (``system`` and ``user``) for a mention."""
+    assembled = assemble_prompt(
+        profile=profile,
+        user_text=user_text,
+        author_name=author_name,
+        context_tokens=context_tokens,
+    )
+    return list(assembled.messages)

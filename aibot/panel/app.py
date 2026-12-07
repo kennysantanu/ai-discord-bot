@@ -44,11 +44,19 @@ from aibot.core.character_cards import (
     list_character_cards,
 )
 from aibot.core.config import Config
+from aibot.core.chat_prompt import estimate_usable_content_bytes
 from aibot.core.chat_provider import ChatProvider, ChatProviderError
 from aibot.core.chat_settings import (
+    DEFAULT_CONTEXT_TOKENS,
+    MAX_CONTEXT_TOKENS,
+    MIN_CONTEXT_TOKENS,
+    ChannelOverrideChange,
+    ChatProfilesUpdate,
     ChatSettingsConflictError,
     ChatSettingsError,
     ChatSettingsUpdate,
+    ChatSettingsValidationError,
+    ChatSettingsView,
     KeyAction,
     PreparedChatSettingsUpdate,
     commit_chat_settings_update,
@@ -56,6 +64,7 @@ from aibot.core.chat_settings import (
     load_chat_settings_row,
     load_chat_settings_view,
     prepare_chat_settings_update,
+    update_chat_profiles,
 )
 from aibot.core.db import connect, transaction
 from aibot.core.logging import get_logger
@@ -754,6 +763,124 @@ def _load_channels_view(conn: sqlite3.Connection) -> dict[str, Any]:
         "total_channels": len(catalog_ids),
         "allowed_count": len(allowed_current_ids),
         "unavailable": unavailable,
+    }
+
+
+def _parse_strict_int(raw: Any) -> int:
+    if not isinstance(raw, str):
+        raise ValueError("Expected integer string")
+    text = raw.strip()
+    if not text:
+        raise ValueError("Blank integer string")
+    digits = text[1:] if text[0] in ("+", "-") else text
+    if not digits or not digits.isascii() or not digits.isdigit():
+        raise ValueError("Invalid integer")
+    return int(text)
+
+
+def _load_chat_profiles_view(
+    conn: sqlite3.Connection,
+    settings: ChatSettingsView,
+) -> dict[str, Any]:
+    cards = list_character_cards(conn)
+    name_counts: dict[str, int] = {}
+    for card in cards:
+        name_counts[card.name] = name_counts.get(card.name, 0) + 1
+
+    card_options: list[dict[str, Any]] = []
+    card_labels: dict[int, str] = {}
+    for card in cards:
+        label = (
+            f"{card.name} (#{card.id})"
+            if name_counts.get(card.name, 0) > 1
+            else card.name
+        )
+        card_labels[card.id] = label
+        card_options.append({"id": card.id, "name": card.name, "label": label})
+
+    selected_default_name: str | None = None
+    if settings.default_character_id is None:
+        default_selection = ""
+        default_assistant_label = "Built-in assistant"
+    else:
+        default_selection = str(settings.default_character_id)
+        default_assistant_label = card_labels.get(
+            settings.default_character_id,
+            "Built-in assistant (unavailable)",
+        )
+        for card in cards:
+            if card.id == settings.default_character_id:
+                selected_default_name = card.name
+                break
+
+    guild_id = _current_guild_id(conn)
+    channel_assignments: list[dict[str, Any]] = []
+    if guild_id is not None:
+        rows = conn.execute(
+            "SELECT gc.channel_id, gc.name, gc.kind, gc.category_name, "
+            "       CASE WHEN o.channel_id IS NOT NULL THEN 1 ELSE 0 END AS has_override, "
+            "       o.character_id AS override_character_id "
+            "FROM channel_allowlist ca "
+            "INNER JOIN guild_channels gc "
+            "  ON gc.guild_id = ca.guild_id AND gc.channel_id = ca.channel_id "
+            "LEFT JOIN channel_chat_overrides o "
+            "  ON o.guild_id = ca.guild_id AND o.channel_id = ca.channel_id "
+            "WHERE ca.guild_id = ? "
+            "ORDER BY "
+            "  CASE WHEN gc.category_name IS NULL THEN 1 ELSE 0 END, "
+            "  LOWER(COALESCE(gc.category_name, '')), "
+            "  COALESCE(gc.category_id, ''), "
+            "  LOWER(gc.name), "
+            "  gc.channel_id",
+            (guild_id,),
+        ).fetchall()
+        for row in rows:
+            cid = str(row["channel_id"])
+            has_override = bool(row["has_override"])
+            raw_override_id = row["override_character_id"]
+            override_card_id = int(raw_override_id) if raw_override_id is not None else None
+            if not has_override:
+                selection_value = "inherit"
+                effective_label = f"{default_assistant_label} (inherited)"
+            elif override_card_id is None:
+                selection_value = "builtin"
+                effective_label = "Built-in assistant"
+            else:
+                selection_value = str(override_card_id)
+                effective_label = card_labels.get(
+                    override_card_id,
+                    "Built-in assistant (unavailable)",
+                )
+            cat_name = (
+                str(row["category_name"])
+                if row["category_name"] is not None and str(row["category_name"]).strip()
+                else "Uncategorized"
+            )
+            channel_assignments.append(
+                {
+                    "channel_id": cid,
+                    "name": str(row["name"]),
+                    "kind": str(row["kind"]),
+                    "category_name": cat_name,
+                    "selection_value": selection_value,
+                    "effective_label": effective_label,
+                }
+            )
+
+    usable_bytes = estimate_usable_content_bytes(
+        settings.context_tokens,
+        char_name=selected_default_name,
+    )
+    return {
+        "cards": card_options,
+        "default_selection": default_selection,
+        "default_assistant_label": default_assistant_label,
+        "usable_bytes_estimate": usable_bytes,
+        "min_context_tokens": MIN_CONTEXT_TOKENS,
+        "max_context_tokens": MAX_CONTEXT_TOKENS,
+        "default_context_tokens": DEFAULT_CONTEXT_TOKENS,
+        "guild_id": guild_id,
+        "channel_assignments": channel_assignments,
     }
 
 
@@ -1757,6 +1884,12 @@ def create_app(
                                     "VALUES (?, ?, ?, ?)",
                                     (current_guild, channel_id, now_iso, PANEL_ACTOR),
                                 )
+                                active_conn.execute(
+                                    "UPDATE chat_settings "
+                                    "SET revision = revision + 1, updated_at = ? "
+                                    "WHERE id = 1",
+                                    (now_iso,),
+                                )
                                 change = json.dumps(
                                     {
                                         "after": "allowed",
@@ -1835,9 +1968,20 @@ def create_app(
                             error_msg = "Channel is not in the current server catalog."
                         elif existing is not None:
                             active_conn.execute(
+                                "DELETE FROM channel_chat_overrides "
+                                "WHERE guild_id = ? AND channel_id = ?",
+                                (target_guild, channel_id),
+                            )
+                            active_conn.execute(
                                 "DELETE FROM channel_allowlist "
                                 "WHERE guild_id = ? AND channel_id = ?",
                                 (target_guild, channel_id),
+                            )
+                            active_conn.execute(
+                                "UPDATE chat_settings "
+                                "SET revision = revision + 1, updated_at = ? "
+                                "WHERE id = 1",
+                                (now_iso,),
                             )
                             channel_name = (
                                 str(catalog_row["name"]) if catalog_row is not None else None
@@ -2421,10 +2565,13 @@ def create_app(
         try:
             with db_lock:
                 settings = load_chat_settings_view(active_conn, key_file=config.chat_key_file)
+                profiles = _load_chat_profiles_view(active_conn, settings)
         except (ChatSettingsError, sqlite3.Error):
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
         return templates.TemplateResponse(
-            request, "chat.html", _template_ctx(request, chat=settings, error=error),
+            request,
+            "chat.html",
+            _template_ctx(request, chat=settings, profiles=profiles, error=error),
             status_code=status_code,
         )
 
@@ -2444,6 +2591,132 @@ def create_app(
     def _commit_chat_update(prepared: PreparedChatSettingsUpdate) -> None:
         with db_lock:
             commit_chat_settings_update(active_conn, prepared, actor=PANEL_ACTOR)
+
+    def _save_chat_profiles(
+        *,
+        revision: int,
+        default_character_id: int | None,
+        context_tokens: int,
+        submitted_guild_id: str,
+        raw_overrides: list[tuple[str, str]],
+    ) -> None:
+        now = clock().astimezone(timezone.utc)
+        with db_lock:
+            current_guild = _current_guild_id(active_conn)
+            if submitted_guild_id and submitted_guild_id != current_guild:
+                raise ChatSettingsValidationError(
+                    "guild_mismatch",
+                    "Server changed; reload and try again.",
+                )
+            changes: list[ChannelOverrideChange] = []
+            if raw_overrides:
+                if current_guild is None:
+                    raise ChatSettingsValidationError(
+                        "guild_missing",
+                        "No active server is connected.",
+                    )
+                for channel_id, raw_val in raw_overrides:
+                    val = raw_val.strip()
+                    if val == "inherit":
+                        changes.append(
+                            ChannelOverrideChange(
+                                guild_id=current_guild,
+                                channel_id=channel_id,
+                                inherit=True,
+                                character_id=None,
+                            )
+                        )
+                    elif val in ("builtin", ""):
+                        changes.append(
+                            ChannelOverrideChange(
+                                guild_id=current_guild,
+                                channel_id=channel_id,
+                                inherit=False,
+                                character_id=None,
+                            )
+                        )
+                    else:
+                        card_id = _parse_strict_int(val)
+                        changes.append(
+                            ChannelOverrideChange(
+                                guild_id=current_guild,
+                                channel_id=channel_id,
+                                inherit=False,
+                                character_id=card_id,
+                            )
+                        )
+            update_chat_profiles(
+                active_conn,
+                ChatProfilesUpdate(
+                    expected_revision=revision,
+                    default_character_id=default_character_id,
+                    context_tokens=context_tokens,
+                    channel_overrides=tuple(changes),
+                ),
+                actor=PANEL_ACTOR,
+                now=now,
+                require_catalog=True,
+            )
+
+    @app.post("/chat/profiles")
+    async def chat_profiles_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            revision = _parse_strict_int(form.get("revision"))
+            raw_default = form.get("default_character_id", "")
+            if not isinstance(raw_default, str):
+                raise ValueError()
+            cleaned_default = raw_default.strip()
+            default_character_id = (
+                None
+                if cleaned_default in ("", "builtin")
+                else _parse_strict_int(cleaned_default)
+            )
+            context_tokens = _parse_strict_int(form.get("context_tokens"))
+            raw_guild = form.get("guild_id", "")
+            if not isinstance(raw_guild, str):
+                raise ValueError()
+            submitted_guild_id = raw_guild.strip()
+
+            raw_overrides: list[tuple[str, str]] = []
+            for key, val in form.multi_items():
+                if not key.startswith("channel_override:"):
+                    continue
+                if not isinstance(val, str):
+                    raise ValueError()
+                cid = key[len("channel_override:") :].strip()
+                if not cid:
+                    raise ValueError()
+                raw_overrides.append((cid, val))
+
+            await run_in_threadpool(
+                _save_chat_profiles,
+                revision=revision,
+                default_character_id=default_character_id,
+                context_tokens=context_tokens,
+                submitted_guild_id=submitted_guild_id,
+                raw_overrides=raw_overrides,
+            )
+        except ChatSettingsConflictError:
+            return await run_in_threadpool(
+                _chat_page,
+                request,
+                error="Settings changed. Reload and try again.",
+                status_code=409,
+            )
+        except (ChatSettingsError, ValueError, TypeError):
+            return await run_in_threadpool(
+                _chat_page,
+                request,
+                error="Invalid assistant or context settings. Check the selections and try again.",
+                status_code=400,
+            )
+        except sqlite3.Error:
+            return PlainTextResponse("Chat settings unavailable.", status_code=503)
+        return RedirectResponse("/chat", status_code=303)
 
     @app.post("/chat")
     async def chat_post(request: Request) -> Response:
