@@ -58,10 +58,18 @@ _V1_REQUIRED_FIELDS = (
     "mes_example",
 )
 
-_V3_VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?$")
+_V3_VERSION_RE = re.compile(r"^(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?$", re.ASCII)
 _REGEX_KEY_RE = re.compile(r"^/.+/[gimsuy]*$", re.DOTALL)
+_REGEX_META_CHARS = frozenset(r"\.^$?*+[]{}|()")
 _MACRO_RE = re.compile(r"\{\{[^{}]*\}\}")
 _SUPPORTED_MACROS = frozenset({"{{char}}", "{{user}}"})
+_EXAMPLE_SPEAKER_RE = re.compile(r"^\{\{(user|char)\}\}:", re.ASCII | re.IGNORECASE)
+_DROPPED_V3_FIELDS = (
+    "group_only_greetings",
+    "creator_notes_multilingual",
+    "assets",
+    "source",
+)
 
 _SELECTIVE_LOGIC_MAP: dict[int, str] = {
     0: "AND_ANY",
@@ -247,7 +255,7 @@ def _clean_warning_text(message: str) -> str:
     normalized = _normalize_line_endings(message).replace("\n", " ")
     chars: list[str] = []
     for ch in normalized:
-        if unicodedata.category(ch) == "Cc" and ch != " ":
+        if unicodedata.category(ch) in ("Cc", "Cf") and ch != " ":
             continue
         chars.append(ch)
     return " ".join("".join(chars).split())
@@ -613,10 +621,10 @@ def _validate_card_name(raw_value: Any) -> str:
     if not isinstance(raw_value, str):
         raise CharacterCardValidationError("invalid_name", "Card name must be a string.")
     for ch in raw_value:
-        if ch in _LINE_BREAK_CHARS or unicodedata.category(ch) == "Cc":
+        if ch in _LINE_BREAK_CHARS or unicodedata.category(ch) in ("Cc", "Cf"):
             raise CharacterCardValidationError(
                 "invalid_name",
-                "Card name must be single-line and must not contain control characters.",
+                "Card name must be single-line and must not contain control or format characters.",
             )
     cleaned = raw_value.strip()
     if not cleaned:
@@ -726,10 +734,14 @@ def _parse_example_blocks(
         valid_block = True
 
         for line in lines:
-            if line.startswith("{{user}}:"):
-                turns.append(("user", [line[len("{{user}}:") :].lstrip(" \t")]))
-            elif line.startswith("{{char}}:"):
-                turns.append(("char", [line[len("{{char}}:") :].lstrip(" \t")]))
+            speaker_match = _EXAMPLE_SPEAKER_RE.match(line)
+            if speaker_match is not None:
+                turns.append(
+                    (
+                        speaker_match.group(1).lower(),
+                        [line[speaker_match.end() :].lstrip(" \t")],
+                    )
+                )
             elif turns:
                 turns[-1][1].append(line)
             else:
@@ -867,9 +879,13 @@ def _normalize_lore_entry(
         return _skip("extensions must be an object")
 
     # Optional V3 use_regex must be boolean when present; ordinary keys stay literal.
-    if "use_regex" in raw_entry and raw_entry["use_regex"] is not None:
-        if not isinstance(raw_entry["use_regex"], bool):
-            return _skip("use_regex must be a boolean")
+    raw_use_regex = raw_entry.get("use_regex")
+    if raw_use_regex is None:
+        use_regex = False
+    elif isinstance(raw_use_regex, bool):
+        use_regex = raw_use_regex
+    else:
+        return _skip("use_regex must be a boolean")
 
     # Required keys and optional secondary_keys.
     if "keys" not in raw_entry:
@@ -1073,6 +1089,12 @@ def _normalize_lore_entry(
         if err is not None:
             return _skip(err)
 
+    # Make literal compatibility visible when use_regex is true with regex metacharacters.
+    if use_regex and any(
+        ch in _REGEX_META_CHARS for key in (*keys, *secondary_keys) for ch in key
+    ):
+        warnings.add(f"Lore entry {source_index}: use_regex key treated as literal.")
+
     # Warn when accepted entry's rendered size with framing exceeds 960 bytes.
     if len(content.encode("utf-8")) + LORE_ENTRY_FRAMING_BYTES > LORE_RUNTIME_BUDGET_BYTES:
         warnings.add(
@@ -1155,7 +1177,7 @@ def _warn_unsupported_macros(
             continue
         for match in _MACRO_RE.finditer(text):
             placeholder = match.group(0)
-            if placeholder in _SUPPORTED_MACROS:
+            if placeholder.isascii() and placeholder.lower() in _SUPPORTED_MACROS:
                 continue
             key = (field_label, placeholder)
             if key in seen:
@@ -1201,9 +1223,10 @@ def _extract_spec_and_data(
                 )
             match = _V3_VERSION_RE.fullmatch(version)
             if match is None:
+                preview = version if len(version) <= 64 else f"{version[:61]}..."
                 raise CharacterCardValidationError(
                     "unsupported_spec_version",
-                    f"Unparseable chara_card_v3 spec_version: {version!r}.",
+                    f"Unparseable chara_card_v3 spec_version: {preview!r}.",
                 )
             major = int(match.group(1))
             minor = int(match.group(2))
@@ -1247,17 +1270,19 @@ def _extract_spec_and_data(
     return (SOURCE_SPEC_V1, parsed)
 
 
-def normalize_character_card(
-    raw_bytes: bytes,
-    *,
-    normalizer_version: int = NORMALIZER_VERSION,
-) -> NormalizedCard:
+def _has_dropped_v3_value(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, dict)):
+        return len(value) > 0
+    return True
+
+
+def normalize_character_card(raw_bytes: bytes) -> NormalizedCard:
     """Parse, validate, and normalize a PNG or JSON character card upload."""
-    if isinstance(normalizer_version, bool) or not isinstance(normalizer_version, int) or normalizer_version < 1:
-        raise CharacterCardValidationError(
-            "invalid_normalizer_version",
-            "normalizer_version must be an integer >= 1.",
-        )
+    normalizer_version = NORMALIZER_VERSION
     if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
         raise CharacterCardParseError("invalid_input", "Upload payload must be bytes.")
     data = bytes(raw_bytes)
@@ -1345,6 +1370,16 @@ def normalize_character_card(
             if source_spec == SOURCE_SPEC_V3
             else ""
         )
+        if source_spec == SOURCE_SPEC_V3:
+            dropped_v3 = [
+                field
+                for field in _DROPPED_V3_FIELDS
+                if _has_dropped_v3_value(card_data.get(field))
+            ]
+            if len(dropped_v3) == 1:
+                warnings.add(f"Unsupported V3 field dropped: {dropped_v3[0]}.")
+            elif dropped_v3:
+                warnings.add(f"Unsupported V3 fields dropped: {', '.join(dropped_v3)}.")
         lore_entries = _normalize_character_book(card_data.get("character_book"), warnings)
     else:
         system_prompt = ""
@@ -1435,59 +1470,13 @@ def normalize_character_card(
     )
 
 
-def _has_default_character_column(conn: sqlite3.Connection) -> bool:
-    rows = conn.execute("PRAGMA table_info(chat_settings)").fetchall()
-    return any(str(row["name"]) == "default_character_id" for row in rows)
-
-
-def _has_channel_overrides_table(conn: sqlite3.Connection) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'channel_chat_overrides'"
-    ).fetchone()
-    return row is not None
-
-
 def count_card_assignments(conn: sqlite3.Connection, card_id: int) -> int:
-    """Count active global default and channel override assignments for ``card_id``."""
-    total = 0
-    if _has_default_character_column(conn):
-        row = conn.execute(
-            "SELECT COUNT(*) FROM chat_settings WHERE default_character_id = ?",
-            (card_id,),
-        ).fetchone()
-        if row is not None:
-            total += int(row[0])
-    if _has_channel_overrides_table(conn):
-        row = conn.execute(
-            "SELECT COUNT(*) FROM channel_chat_overrides WHERE character_id = ?",
-            (card_id,),
-        ).fetchone()
-        if row is not None:
-            total += int(row[0])
-    return total
+    """Return the active assignment count for ``card_id``.
 
-
-def _assignment_counts_map(conn: sqlite3.Connection) -> dict[int, int]:
-    counts: dict[int, int] = {}
-    if _has_default_character_column(conn):
-        for row in conn.execute(
-            "SELECT default_character_id, COUNT(*) AS cnt "
-            "FROM chat_settings "
-            "WHERE default_character_id IS NOT NULL "
-            "GROUP BY default_character_id"
-        ).fetchall():
-            cid = int(row["default_character_id"])
-            counts[cid] = counts.get(cid, 0) + int(row["cnt"])
-    if _has_channel_overrides_table(conn):
-        for row in conn.execute(
-            "SELECT character_id, COUNT(*) AS cnt "
-            "FROM channel_chat_overrides "
-            "WHERE character_id IS NOT NULL "
-            "GROUP BY character_id"
-        ).fetchall():
-            cid = int(row["character_id"])
-            counts[cid] = counts.get(cid, 0) + int(row["cnt"])
-    return counts
+    No assignment tables reference ``character_cards`` in the current schema.
+    """
+    _ = (conn, card_id)
+    return 0
 
 
 def import_character_card(
@@ -1496,7 +1485,6 @@ def import_character_card(
     *,
     actor: str | None = None,
     now: datetime | None = None,
-    normalizer_version: int = NORMALIZER_VERSION,
 ) -> CharacterCardImportResult:
     """Parse, normalize, and store an immutable character card row.
 
@@ -1504,7 +1492,7 @@ def import_character_card(
     Leaves ``chat_settings.revision`` unchanged.
     """
     clean_actor = _normalize_actor(actor) if actor is not None else None
-    normalized = normalize_character_card(raw_bytes, normalizer_version=normalizer_version)
+    normalized = normalize_character_card(raw_bytes)
     created_at = _utc_iso(now)
 
     with transaction(conn):
@@ -1574,7 +1562,6 @@ def import_character_card(
 
 def list_character_cards(conn: sqlite3.Connection) -> list[CharacterCardSummary]:
     """Return all imported character cards ordered newest first with assignment counts."""
-    counts = _assignment_counts_map(conn)
     rows = conn.execute(
         "SELECT id, name, source_spec, normalizer_version, import_hash, created_at "
         "FROM character_cards "
@@ -1588,7 +1575,7 @@ def list_character_cards(conn: sqlite3.Connection) -> list[CharacterCardSummary]
             normalizer_version=int(row["normalizer_version"]),
             import_hash=str(row["import_hash"]),
             created_at=str(row["created_at"]),
-            assignment_count=counts.get(int(row["id"]), 0),
+            assignment_count=count_card_assignments(conn, int(row["id"])),
         )
         for row in rows
     ]
@@ -1628,8 +1615,8 @@ def delete_character_card(
     """Delete an unassigned character card atomically.
 
     Raises ``CharacterCardNotFoundError`` if the row does not exist and
-    ``CharacterCardConflictError`` if the card is referenced by settings,
-    channel overrides, or any foreign key constraint.
+    ``CharacterCardConflictError`` if the card is referenced by an assignment
+    or any foreign key constraint.
     """
     clean_actor = _normalize_actor(actor) if actor is not None else None
     deleted_at = _utc_iso(now)

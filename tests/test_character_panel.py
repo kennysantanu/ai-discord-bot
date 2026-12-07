@@ -655,14 +655,11 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         # Import two cards.
         r1 = await self._import_upload(_json_bytes(_v1_card(name="Delete Me")))
         self.assertEqual(r1.status_code, 303)
-        r2 = await self._import_upload(_json_bytes(_v1_card(name="Keep Assigned")))
+        r2 = await self._import_upload(_json_bytes(_v1_card(name="Keep FK Referenced")))
         self.assertEqual(r2.status_code, 303)
-        r3 = await self._import_upload(_json_bytes(_v1_card(name="Keep FK Referenced")))
-        self.assertEqual(r3.status_code, 303)
 
         by_name = {c.name: c.id for c in list_character_cards(self.conn)}
         delete_id = by_name["Delete Me"]
-        assigned_id = by_name["Keep Assigned"]
         fk_id = by_name["Keep FK Referenced"]
 
         # Unassigned delete succeeds -> 303 /characters?notice=deleted.
@@ -688,38 +685,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(r_del.status_code, 404)
 
-        # Conflict path 1: referenced by channel_chat_overrides assignment table.
-        with transaction(self.conn):
-            self.conn.execute(
-                "CREATE TABLE channel_chat_overrides ("
-                "  guild_id TEXT NOT NULL,"
-                "  channel_id TEXT NOT NULL,"
-                "  character_id INTEGER REFERENCES character_cards(id) ON DELETE RESTRICT,"
-                "  PRIMARY KEY (guild_id, channel_id)"
-                ")"
-            )
-            self.conn.execute(
-                "INSERT INTO channel_chat_overrides (guild_id, channel_id, character_id) "
-                "VALUES ('7', '100', ?)",
-                (assigned_id,),
-            )
-
-        # List and detail reflect the assignment count.
-        detail_assigned = await self.client.get(f"/characters/{assigned_id}")
-        self.assertEqual(detail_assigned.status_code, 200)
-        self.assertIn("referenced by 1 assignment(s)", detail_assigned.text)
-
-        conflict = await self.client.post(
-            f"/characters/{assigned_id}/delete",
-            data={"csrf_token": self.csrf},
-            follow_redirects=False,
-        )
-        self.assertEqual(conflict.status_code, 409)
-        self.assertIn("Cannot delete this character card", conflict.text)
-        self.assertIn("1 assignment(s)", conflict.text)
-        self.assertIsNotNone(get_character_card(self.conn, assigned_id))
-
-        # Conflict path 2: foreign-key RESTRICT constraint on another table.
+        # Conflict path: foreign-key RESTRICT constraint blocks delete with 409.
         with transaction(self.conn):
             self.conn.execute(
                 "CREATE TABLE test_card_fk_guard ("
@@ -739,6 +705,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(fk_conflict.status_code, 409)
         self.assertIn("Cannot delete this character card", fk_conflict.text)
+        self.assertIn("1 assignment(s)", fk_conflict.text)
         self.assertIsNotNone(get_character_card(self.conn, fk_id))
 
     async def test_no_provider_probe_or_chat_settings_write_during_import_or_delete(self) -> None:
