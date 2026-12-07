@@ -1,0 +1,130 @@
+{% extends "base.html" %}
+{% block title %}Channels | Bot Admin{% endblock %}
+{% block page_title %}Channels{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div class="page-header-text">
+    <h1>Channels</h1>
+    {% if guild_id %}
+    <p class="page-subtitle muted">Server <code>{{ guild_id }}</code> &middot; {{ allowed_count }} of {{ total_channels }} visible channel{{ "" if total_channels == 1 else "s" }} allowed. Threads inherit from their parent channel.</p>
+    {% endif %}
+  </div>
+</div>
+
+{% if error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+{% if allowed_count == 0 %}
+<div class="alert alert-warn" role="status">
+  No channels are selected. The bot will not respond anywhere in the server until at least one channel is allowed.
+</div>
+{% endif %}
+
+{% if not guild_id %}
+<div class="empty-state">
+  <p>Waiting for the bot to report its server.</p>
+  <p class="muted">Channels appear automatically once the bot connects to Discord and publishes its channel catalog.</p>
+</div>
+{% elif not categories %}
+<div class="empty-state">
+  <p>No channels have been published yet.</p>
+  <p class="muted">Visible server channels will appear here once the bot finishes connecting to Discord.</p>
+</div>
+{% else %}
+  {% for group in categories %}
+  <section class="channel-category">
+    <h2>{{ group.category_name }}</h2>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="{{ group.category_name }} channels">
+      <table>
+        <thead>
+          <tr>
+            <th>Channel</th>
+            <th>Type</th>
+            <th>Status</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for ch in group.channels %}
+          <tr>
+            <td data-label="Channel">
+              <strong>{{ ch.name }}</strong>
+              <span class="muted"><code>{{ ch.channel_id }}</code></span>
+            </td>
+            <td data-label="Type"><span class="badge badge-disabled">{{ ch.kind }}</span></td>
+            <td data-label="Status">
+              {% if ch.allowed %}
+              <span class="badge badge-ok">allowed</span>
+              {% else %}
+              <span class="badge badge-disabled">denied</span>
+              {% endif %}
+            </td>
+            <td data-label="Action">
+              {% if ch.allowed %}
+              <form method="post" action="/channels/remove">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="guild_id" value="{{ guild_id }}">
+                <input type="hidden" name="channel_id" value="{{ ch.channel_id }}">
+                <button type="submit" class="btn btn-secondary">Remove</button>
+              </form>
+              {% else %}
+              <form method="post" action="/channels/allow">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="guild_id" value="{{ guild_id }}">
+                <input type="hidden" name="channel_id" value="{{ ch.channel_id }}">
+                <button type="submit" class="btn btn-primary">Allow</button>
+              </form>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endfor %}
+{% endif %}
+
+{% if unavailable %}
+<section class="channel-category">
+  <h2>Unavailable channels</h2>
+  <p class="muted">These selections no longer match a visible channel in the current server catalog and can be removed.</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Unavailable channels">
+    <table>
+      <thead>
+        <tr>
+          <th>Channel ID</th>
+          <th>Details</th>
+          <th>Added</th>
+          <th>Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in unavailable %}
+        <tr>
+          <td data-label="Channel ID"><code>{{ item.channel_id }}</code></td>
+          <td data-label="Details">
+            {% if item.other_guild %}
+            Other server (<code>{{ item.guild_id }}</code>)
+            {% else %}
+            Deleted or hidden from bot
+            {% endif %}
+          </td>
+          <td data-label="Added">{{ item.added_at }}</td>
+          <td data-label="Action">
+            <form method="post" action="/channels/remove">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="guild_id" value="{{ item.guild_id }}">
+              <input type="hidden" name="channel_id" value="{{ item.channel_id }}">
+              <button type="submit" class="btn btn-secondary">Remove</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+{% endblock %}

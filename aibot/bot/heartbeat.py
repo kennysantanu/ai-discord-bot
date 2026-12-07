@@ -8,6 +8,7 @@ import sqlite3
 from typing import Any
 
 from aibot import __version__
+from aibot.bot.channels import publish_guild_channels
 from aibot.bot.reconcile import _get_bot_guild_id
 from aibot.core.db import transaction
 from aibot.core.logging import get_logger
@@ -100,6 +101,12 @@ async def heartbeat_loop(
                         gateway_connected=True,
                     )
                     wrote_disconnected = False
+                    try:
+                        publish_guild_channels(conn, bot)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("channel catalog publish failed")
                 elif not wrote_disconnected:
                     write_heartbeat(
                         conn,
