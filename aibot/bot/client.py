@@ -46,8 +46,6 @@ async def purge_global_commands(
 
     async def _run() -> int:
         try:
-            if bot.application_id is None:
-                raise RuntimeError("missing application_id")
             existing = await bot.http.get_global_commands(bot.application_id)
         except Exception as exc:
             reason = f"read_failed: {type(exc).__name__}: {exc}"
