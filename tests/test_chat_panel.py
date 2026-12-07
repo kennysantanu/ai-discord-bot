@@ -538,6 +538,248 @@ class TestChatPanel(_ChatPanelFixture):
         finally:
             await bot.close()
 
+    def _seed_guild_catalog_and_allow(self, channel_id="10", name="general"):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO bot_status "
+            "(id, started_at, last_beat_at, guild_id, command_count, version, gateway_connected) "
+            "VALUES (1, '2026-12-07T00:00:00+00:00', '2026-12-07T00:00:00+00:00', '7', 0, '1.0', 1)"
+        )
+        self.conn.execute(
+            "INSERT OR REPLACE INTO guild_channels "
+            "(guild_id, channel_id, name, kind, category_id, category_name, updated_at) "
+            "VALUES ('7', ?, ?, 'text', '1', 'Community', '2026-12-07T00:00:00+00:00')",
+            (channel_id, name),
+        )
+        self.conn.execute(
+            "INSERT OR IGNORE INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+            "VALUES ('7', ?, '2026-12-07T00:00:00+00:00', 'test')",
+            (channel_id,),
+        )
+
+    def _import_card(self, name="Archivist"):
+        from aibot.core.character_cards import import_character_card
+
+        payload = json.dumps(
+            {
+                "name": name,
+                "description": f"{name} description.",
+                "personality": "Concise.",
+                "scenario": "Library.",
+                "first_mes": "Hello.",
+                "mes_example": "",
+            }
+        ).encode("utf-8")
+        return import_character_card(self.conn, payload, actor="test").card_id
+
+    async def test_profiles_controls_render_save_independent_of_provider_zero_probes_csrf_and_audit(self):
+        from aibot.core.chat_settings import load_channel_chat_override
+
+        self._seed_guild_catalog_and_allow("10", "general")
+        self._seed_guild_catalog_and_allow("20", "lounge")
+        card_a = self._import_card("Archivist")
+        card_b = self._import_card("Navigator")
+
+        # Remove key file and leave provider blank/unconfigured and unhealthy: profile saves must still work with zero probes.
+        self.key_file.unlink()
+        self.provider.probe.side_effect = ChatProviderError("upstream_status")
+
+        page = await self.client.get("/chat")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Default assistant", page.text)
+        self.assertIn("Model context size", page.text)
+        self.assertIn("estimate", page.text.lower())
+        self.assertIn("Built-in assistant", page.text)
+        self.assertIn("Inherit", page.text)
+        self.assertIn("#general", page.text)
+        self.assertIn("#lounge", page.text)
+        self.assertIn("Archivist", page.text)
+        self.assertIn("Navigator", page.text)
+        self.assertIn("Threads inherit their parent channel", page.text)
+        self.assertNotIn("arky", page.text.lower())
+
+        # Bad CSRF rejected with 403 and no change.
+        bad_csrf = await self.client.post(
+            "/chat/profiles",
+            data={
+                "csrf_token": "wrong",
+                "revision": "0",
+                "default_character_id": str(card_a),
+                "context_tokens": "8192",
+            },
+        )
+        self.assertEqual(bad_csrf.status_code, 403)
+        self.assertEqual(load_chat_settings_row(self.conn).revision, 0)
+
+        # Valid save updates default card, context_tokens, and channel overrides with zero probes.
+        saved = await self.client.post(
+            "/chat/profiles",
+            data={
+                "csrf_token": self.csrf,
+                "revision": "0",
+                "guild_id": "7",
+                "default_character_id": str(card_a),
+                "context_tokens": "8192",
+                "channel_override:10": str(card_b),
+                "channel_override:20": "builtin",
+            },
+        )
+        self.assertEqual(saved.status_code, 303, saved.text)
+        self.provider.probe.assert_not_awaited()
+
+        row = load_chat_settings_row(self.conn)
+        self.assertEqual(row.revision, 1)
+        self.assertEqual(row.default_character_id, card_a)
+        self.assertEqual(row.context_tokens, 8192)
+        self.assertIsNone(row.base_url)
+        self.assertIsNone(row.model)
+
+        ov10 = load_channel_chat_override(self.conn, guild_id="7", channel_id="10")
+        ov20 = load_channel_chat_override(self.conn, guild_id="7", channel_id="20")
+        assert ov10 is not None and ov20 is not None
+        self.assertEqual(ov10.character_id, card_b)
+        self.assertIsNone(ov20.character_id)
+
+        audit = self.conn.execute(
+            "SELECT change_json FROM audit_log WHERE action = 'chat.profiles.update'"
+        ).fetchone()
+        assert audit is not None
+        self.assertEqual(
+            json.loads(audit["change_json"]),
+            {
+                "context_tokens": 8192,
+                "default_character_id": card_a,
+                "override_count": 2,
+                "overrides_submitted": 2,
+                "revision": 1,
+            },
+        )
+
+        # Effective selections render accurately on reload.
+        reloaded = await self.client.get("/chat")
+        self.assertEqual(reloaded.status_code, 200)
+        self.assertIn('data-effective-selection="10">Navigator<', reloaded.text)
+        self.assertIn('data-effective-selection="20">Built-in assistant<', reloaded.text)
+
+        # Stale revision -> 409; out-of-range context_tokens / unknown card / unallowed channel -> 400.
+        stale = await self.client.post(
+            "/chat/profiles",
+            data={"csrf_token": self.csrf, "revision": "0", "default_character_id": "", "context_tokens": "4096"},
+        )
+        self.assertEqual(stale.status_code, 409)
+        for bad_form in (
+            {"revision": "1", "default_character_id": "", "context_tokens": "2047"},
+            {"revision": "1", "default_character_id": "", "context_tokens": "32769"},
+            {"revision": "1", "default_character_id": "99999", "context_tokens": "4096"},
+            {"revision": "1", "default_character_id": "", "context_tokens": "4096", "channel_override:999": str(card_a)},
+        ):
+            r = await self.client.post("/chat/profiles", data={"csrf_token": self.csrf, **bad_form})
+            self.assertEqual(r.status_code, 400, bad_form)
+        self.provider.probe.assert_not_awaited()
+
+    async def test_allowlist_remove_clears_override_and_readd_starts_with_inherit(self):
+        from aibot.core.chat_settings import load_channel_chat_override
+
+        self._seed_guild_catalog_and_allow("10", "general")
+        card_a = self._import_card("Archivist")
+
+        saved = await self.client.post(
+            "/chat/profiles",
+            data={
+                "csrf_token": self.csrf,
+                "revision": "0",
+                "guild_id": "7",
+                "default_character_id": "",
+                "context_tokens": "4096",
+                "channel_override:10": str(card_a),
+            },
+        )
+        self.assertEqual(saved.status_code, 303)
+        self.assertIsNotNone(load_channel_chat_override(self.conn, guild_id="7", channel_id="10"))
+        rev_before_remove = load_chat_settings_row(self.conn).revision
+
+        # Removing from allowlist removes override and bumps chat_settings.revision in same transaction.
+        removed = await self.client.post(
+            "/channels/remove",
+            data={"csrf_token": self.csrf, "guild_id": "7", "channel_id": "10"},
+        )
+        self.assertEqual(removed.status_code, 303)
+        self.assertIsNone(load_channel_chat_override(self.conn, guild_id="7", channel_id="10"))
+        self.assertEqual(load_chat_settings_row(self.conn).revision, rev_before_remove + 1)
+
+        # Re-adding starts with Inherit and bumps revision.
+        readded = await self.client.post(
+            "/channels/allow",
+            data={"csrf_token": self.csrf, "guild_id": "7", "channel_id": "10"},
+        )
+        self.assertEqual(readded.status_code, 303)
+        self.assertIsNone(load_channel_chat_override(self.conn, guild_id="7", channel_id="10"))
+        self.assertEqual(load_chat_settings_row(self.conn).revision, rev_before_remove + 2)
+        page = await self.client.get("/chat")
+        self.assertIn('data-effective-selection="10">Built-in assistant (inherited)<', page.text)
+        self.provider.probe.assert_not_awaited()
+
+    async def test_separate_bot_and_panel_connections_suppress_inflight_reply_on_profile_change(self):
+        from aibot.core.db import connect
+        from tests.test_chat_listener import message
+
+        self._seed_guild_catalog_and_allow("10", "general")
+        card_a = self._import_card("Alpha")
+        card_b = self._import_card("Beta")
+
+        saved = await self.save_provider()
+        self.assertEqual(saved.status_code, 303)
+        self.provider.probe.reset_mock()
+
+        rev = load_chat_settings_row(self.conn).revision
+        set_a = await self.client.post(
+            "/chat/profiles",
+            data={
+                "csrf_token": self.csrf,
+                "revision": str(rev),
+                "guild_id": "7",
+                "default_character_id": str(card_a),
+                "context_tokens": "4096",
+            },
+        )
+        self.assertEqual(set_a.status_code, 303)
+        self.provider.probe.assert_not_awaited()
+
+        bot_conn = connect(self.config.db_path)
+        try:
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def delayed_complete(*_):
+                entered.set()
+                await release.wait()
+                return "stale card reply"
+
+            bot_provider = SimpleNamespace(complete=AsyncMock(side_effect=delayed_complete))
+            chat = MentionChat(self.config, bot_conn, bot_provider)
+            msg = message("<@99> hello from discord", display_name="Alex")
+            task = asyncio.create_task(chat.handle(msg, 99))
+            await entered.wait()
+
+            # Panel updates default assistant while bot awaits provider on its separate connection.
+            cur_rev = load_chat_settings_row(self.conn).revision
+            switched = await self.client.post(
+                "/chat/profiles",
+                data={
+                    "csrf_token": self.csrf,
+                    "revision": str(cur_rev),
+                    "guild_id": "7",
+                    "default_character_id": str(card_b),
+                    "context_tokens": "4096",
+                },
+            )
+            self.assertEqual(switched.status_code, 303)
+            self.provider.probe.assert_not_awaited()
+
+            release.set()
+            await task
+            msg.reply.assert_not_awaited()
+        finally:
+            bot_conn.close()
+
 
 class _ChatPageParser(HTMLParser):
     """Collects the structural facts the chat presentation tests assert on."""

@@ -16,19 +16,31 @@ try:
     HAS_CHAT_DEPS = True
 except ModuleNotFoundError:
     HAS_CHAT_DEPS = False
+from aibot.core.character_cards import import_character_card
+from aibot.core.chat_prompt import aggregate_content_bytes, estimate_tokens
+from aibot.core.chat_provider import ChatProvider, MAX_MESSAGE_BYTES
 from aibot.core.chat_settings import (
-    HAS_CRYPTOGRAPHY, ChatSettingsUpdate, KeyAction, update_chat_settings,
+    ChannelOverrideChange,
+    ChatProfilesUpdate,
+    HAS_CRYPTOGRAPHY,
+    ChatSettingsUpdate,
+    KeyAction,
+    update_chat_profiles,
+    update_chat_settings,
 )
 from aibot.core.config import Config
-from aibot.core.db import connect
+from aibot.core.db import connect, transaction
 from aibot.core.migrate import migrate
 
 
-def message(content="<@99> hello", *, user=1, channel=10, parent=None, guild=7, bot=False):
+def message(content="<@99> hello", *, user=1, channel=10, parent=None, guild=7, bot=False, display_name=None):
+    author = SimpleNamespace(id=user, bot=bot)
+    if display_name is not None:
+        author.display_name = display_name
     return SimpleNamespace(
         content=content, guild=SimpleNamespace(id=guild) if guild else None,
         channel=SimpleNamespace(id=channel, parent_id=parent),
-        author=SimpleNamespace(id=user, bot=bot), webhook_id=None,
+        author=author, webhook_id=None,
         attachments=["IGNORED_ATTACHMENT"], reference="IGNORED_HISTORY",
         reply=AsyncMock(),
     )
@@ -267,6 +279,282 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             self.assert_reply(msg, "zzz")
         finally:
             await bot.close()
+
+    def _import_card(self, name: str, **data_overrides):
+        import json
+
+        data = {
+            "name": name,
+            "description": f"Description for {name} talking to {{{{user}}}}.",
+            "personality": f"Personality of {name}.",
+            "scenario": f"Scenario for {name}.",
+            "first_mes": "Hello.",
+            "mes_example": "<START>\n{{user}}: Hi\n{{char}}: Greetings.",
+            "system_prompt": f"Guidance for {name}.",
+            "post_history_instructions": f"Reply as {name}.",
+        }
+        data.update(data_overrides)
+        payload = json.dumps(
+            {"spec": "chara_card_v2", "spec_version": "2.0", "data": data},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return import_character_card(self.conn, payload, actor="test").card_id
+
+    async def test_profile_selection_global_channel_override_builtin_and_thread_inheritance(self):
+        self.enable()
+        card_a = self._import_card("Alpha Guide")
+        card_b = self._import_card("Beta Scribe")
+
+        # Global default = card_a, channel 10 inherits.
+        rev = self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()[0]
+        update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(expected_revision=rev, default_character_id=card_a, context_tokens=4096),
+            actor="test",
+        )
+        msg_global = message("<@99> hello there", display_name="  Ali\nce\u2028  ")
+        await self.chat.handle(msg_global, 99)
+        sent = self.provider.complete.call_args.args[-1]
+        self.assertEqual(len(sent), 2)
+        self.assertIn("Assistant: Alpha Guide", sent[0].content)
+        self.assertIn("Description for Alpha Guide talking to Alice.", sent[0].content)
+        self.assertEqual(sent[1], ChatMessage("user", "hello there"))
+        self.assert_reply(msg_global, "model reply")
+
+        # Thread under channel 10 inherits global card_a while channel 10 has no override.
+        self.now += 10
+        self.provider.complete.reset_mock()
+        thread_global = message("<@99> thread hi", channel=11, parent=10, display_name="Bob")
+        await self.chat.handle(thread_global, 99)
+        self.assertIn("Assistant: Alpha Guide", self.provider.complete.call_args.args[-1][0].content)
+
+        # Denied channel 99 is still ignored even when global default card is set.
+        self.now += 10
+        self.provider.complete.reset_mock()
+        denied = message("<@99> denied", channel=99)
+        await self.chat.handle(denied, 99)
+        self.provider.complete.assert_not_awaited()
+        denied.reply.assert_not_awaited()
+
+        # Channel 10 override -> card_b; both channel 10 and thread 11 use card_b.
+        rev = self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()[0]
+        update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=rev,
+                default_character_id=card_a,
+                context_tokens=4096,
+                channel_overrides=(
+                    ChannelOverrideChange(guild_id="7", channel_id="10", inherit=False, character_id=card_b),
+                ),
+            ),
+            actor="test",
+        )
+        for target in (message("<@99> ch override"), message("<@99> thread override", channel=11, parent=10)):
+            self.now += 10
+            self.provider.complete.reset_mock()
+            await self.chat.handle(target, 99)
+            sys_prompt = self.provider.complete.call_args.args[-1][0].content
+            self.assertIn("Assistant: Beta Scribe", sys_prompt)
+            self.assertNotIn("Alpha Guide", sys_prompt)
+
+        # Channel 10 override -> explicit Built-in assistant over global card_a.
+        rev = self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()[0]
+        update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=rev,
+                default_character_id=card_a,
+                context_tokens=4096,
+                channel_overrides=(
+                    ChannelOverrideChange(guild_id="7", channel_id="10", inherit=False, character_id=None),
+                ),
+            ),
+            actor="test",
+        )
+        for target in (message("<@99> builtin ch"), message("<@99> builtin thread", channel=11, parent=10)):
+            self.now += 10
+            self.provider.complete.reset_mock()
+            await self.chat.handle(target, 99)
+            sent = self.provider.complete.call_args.args[-1]
+            self.assertEqual(sent[0], ChatMessage("system", SYSTEM_INSTRUCTION))
+            self.assertNotIn("Alpha Guide", sent[0].content)
+
+    async def test_missing_and_corrupt_card_fall_back_to_builtin_and_log_profile_unavailable(self):
+        self.enable()
+        card_id = self._import_card("Secret Persona", description="SECRET_CARD_CONTENT")
+        rev = self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()[0]
+        update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(expected_revision=rev, default_character_id=card_id, context_tokens=4096),
+            actor="test",
+        )
+
+        # Case 1: Corrupt definition_json on stored card row.
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE character_cards SET definition_json = '{broken' WHERE id = ?",
+                (card_id,),
+            )
+        msg1 = message("<@99> hello")
+        with self.assertLogs("aibot.bot.chat", level="WARNING") as logs1:
+            await self.chat.handle(msg1, 99)
+        self.assertEqual([r.category for r in logs1.records], ["profile_unavailable"])
+        self.assertNotIn("SECRET_CARD_CONTENT", "".join(logs1.output))
+        sent1 = self.provider.complete.call_args.args[-1]
+        self.assertEqual(sent1, [ChatMessage("system", SYSTEM_INSTRUCTION), ChatMessage("user", "hello")])
+        self.assert_reply(msg1, "model reply")
+
+        # Case 2: Missing card row (simulate dangling FK reference from external write).
+        self.now += 10
+        self.provider.complete.reset_mock()
+        self.conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            with transaction(self.conn):
+                self.conn.execute("UPDATE chat_settings SET default_character_id = 99999 WHERE id = 1")
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON")
+        msg2 = message("<@99> hello again")
+        with self.assertLogs("aibot.bot.chat", level="WARNING") as logs2:
+            await self.chat.handle(msg2, 99)
+        self.assertEqual([r.category for r in logs2.records], ["profile_unavailable"])
+        sent2 = self.provider.complete.call_args.args[-1]
+        self.assertEqual(sent2, [ChatMessage("system", SYSTEM_INSTRUCTION), ChatMessage("user", "hello again")])
+        self.assert_reply(msg2, "model reply")
+
+    async def test_selection_change_during_inference_from_separate_connection_suppresses_reply(self):
+        self.enable()
+        card_a = self._import_card("First Card")
+        card_b = self._import_card("Second Card")
+        rev = self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()[0]
+        update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(expected_revision=rev, default_character_id=card_a, context_tokens=4096),
+            actor="test",
+        )
+
+        panel_conn = connect(self.config.db_path)
+        try:
+            for change_kind in ("global_default", "channel_override"):
+                with self.subTest(change_kind=change_kind):
+                    self.now += 10
+                    entered, release = asyncio.Event(), asyncio.Event()
+
+                    async def delayed(*_):
+                        entered.set()
+                        await release.wait()
+                        return "stale reply"
+
+                    self.provider.complete.side_effect = delayed
+                    msg = message("<@99> question")
+                    task = asyncio.create_task(self.chat.handle(msg, 99))
+                    await entered.wait()
+
+                    cur_rev = panel_conn.execute(
+                        "SELECT revision FROM chat_settings WHERE id = 1"
+                    ).fetchone()[0]
+                    if change_kind == "global_default":
+                        update_chat_profiles(
+                            panel_conn,
+                            ChatProfilesUpdate(
+                                expected_revision=cur_rev,
+                                default_character_id=card_b,
+                                context_tokens=4096,
+                            ),
+                            actor="panel",
+                        )
+                    else:
+                        update_chat_profiles(
+                            panel_conn,
+                            ChatProfilesUpdate(
+                                expected_revision=cur_rev,
+                                default_character_id=card_b,
+                                context_tokens=4096,
+                                channel_overrides=(
+                                    ChannelOverrideChange(
+                                        guild_id="7",
+                                        channel_id="10",
+                                        inherit=False,
+                                        character_id=None,
+                                    ),
+                                ),
+                            ),
+                            actor="panel",
+                        )
+
+                    release.set()
+                    await task
+                    msg.reply.assert_not_awaited()
+        finally:
+            panel_conn.close()
+
+    async def test_large_card_over_24_kib_with_fake_upstream_at_min_default_max_context(self):
+        import json
+
+        self.enable()
+        huge_card = self._import_card(
+            "Colossus",
+            system_prompt="G" * 10000,
+            description="D" * 10000,
+            personality="P" * 10000,
+            scenario="S" * 10000,
+            post_history_instructions="R" * 8000,
+            mes_example="<START>\n{{user}}: Ping\n{{char}}: " + ("E" * 4000),
+        )
+        calls = []
+
+        class _FakeResponse:
+            status = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            @property
+            def content(self):
+                return self
+
+            async def iter_chunked(self, _):
+                yield json.dumps({"choices": [{"message": {"content": "bounded ok"}}]}).encode()
+
+        def fake_post(_session, url, **kwargs):
+            calls.append((url, kwargs))
+            return _FakeResponse()
+
+        provider = ChatProvider(self.config)
+        chat = MentionChat(self.config, self.conn, provider, cooldowns=self.cooldowns)
+        try:
+            with patch("aibot.core.chat_provider.aiohttp.ClientSession.post", fake_post):
+                for ctx in (2048, 4096, 32768):
+                    with self.subTest(context_tokens=ctx):
+                        self.now += 10
+                        calls.clear()
+                        rev = self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()[0]
+                        update_chat_profiles(
+                            self.conn,
+                            ChatProfilesUpdate(
+                                expected_revision=rev,
+                                default_character_id=huge_card,
+                                context_tokens=ctx,
+                            ),
+                            actor="test",
+                        )
+                        msg = message("<@99> Tell me about the archive.")
+                        await chat.handle(msg, 99)
+                        self.assertEqual(len(calls), 1)
+                        payload_msgs = calls[0][1]["json"]["messages"]
+                        self.assertEqual(len(payload_msgs), 2)
+                        self.assertEqual([m["role"] for m in payload_msgs], ["system", "user"])
+                        self.assertEqual([set(m.keys()) for m in payload_msgs], [{"role", "content"}, {"role", "content"}])
+                        typed = [ChatMessage(m["role"], m["content"]) for m in payload_msgs]
+                        self.assertLessEqual(aggregate_content_bytes(typed), MAX_MESSAGE_BYTES)
+                        self.assertLessEqual(estimate_tokens(typed), ctx - 1024)
+                        self.assert_reply(msg, "bounded ok")
+        finally:
+            await provider.close()
 
 
 if __name__ == "__main__":

@@ -20,8 +20,10 @@ import sqlite3
 from typing import Any
 from urllib.parse import urlsplit
 
+from aibot.core.channels import channel_allowed
+from aibot.core.character_cards import CharacterCardRecord
 from aibot.core.config import Secret
-from aibot.core.db import transaction
+from aibot.core.db import read_transaction, transaction
 from aibot.core.logging import get_logger
 
 try:
@@ -37,6 +39,9 @@ logger = get_logger(__name__)
 
 CHAT_SETTINGS_ROW_ID = 1
 DEFAULT_FALLBACK_REPLY = "zzz"
+DEFAULT_CONTEXT_TOKENS = 4096
+MIN_CONTEXT_TOKENS = 2048
+MAX_CONTEXT_TOKENS = 32768
 MAX_FALLBACK_REPLY_CHARS = 2000
 MAX_BASE_URL_CHARS = 2048
 MAX_MODEL_CHARS = 256
@@ -127,6 +132,8 @@ class ChatSettingsRow:
     model: str | None
     api_key_ciphertext: str | None = field(default=None, repr=False)
     updated_at: str = ""
+    default_character_id: int | None = None
+    context_tokens: int = DEFAULT_CONTEXT_TOKENS
 
     @property
     def has_api_key(self) -> bool:
@@ -156,6 +163,8 @@ class ChatSettingsView:
     key_diagnostic: str
     key_file_ready: bool
     updated_at: str
+    default_character_id: int | None = None
+    context_tokens: int = DEFAULT_CONTEXT_TOKENS
 
     @property
     def has_api_key(self) -> bool:
@@ -174,6 +183,53 @@ class ChatRuntimeConfig:
     model: str | None
     api_key: Secret | None = field(default=None, repr=False)
     updated_at: str = ""
+    default_character_id: int | None = None
+    context_tokens: int = DEFAULT_CONTEXT_TOKENS
+
+
+@dataclass(frozen=True)
+class ChannelOverrideSnapshot:
+    """Captured row from ``channel_chat_overrides``.
+
+    Presence of this record means an explicit override row exists:
+    - ``character_id is None`` selects the Built-in assistant.
+    - ``character_id is int`` selects that character card.
+    Absence (``None``) means Inherit from ``chat_settings.default_character_id``.
+    """
+
+    guild_id: str
+    channel_id: str
+    character_id: int | None
+
+
+@dataclass(frozen=True)
+class ChannelOverrideChange:
+    """Desired per-channel override update for an allowed channel."""
+
+    guild_id: str
+    channel_id: str
+    inherit: bool = True
+    character_id: int | None = None
+
+
+@dataclass(frozen=True)
+class ChatProfilesUpdate:
+    """Candidate assistant profile, context size, and channel override update."""
+
+    expected_revision: int
+    default_character_id: int | None
+    context_tokens: int
+    channel_overrides: tuple[ChannelOverrideChange, ...] = ()
+
+
+@dataclass(frozen=True)
+class MentionSnapshot:
+    """Coherent read snapshot for one eligible direct mention."""
+
+    settings: ChatSettingsRow
+    override: ChannelOverrideSnapshot | None
+    card: CharacterCardRecord | None
+    is_thread: bool
 
 
 @dataclass(frozen=True)
@@ -728,6 +784,9 @@ def decrypt_api_key(
 
 
 def _row_from_sqlite(row: sqlite3.Row) -> ChatSettingsRow:
+    keys = row.keys()
+    raw_default = row["default_character_id"] if "default_character_id" in keys else None
+    raw_context = row["context_tokens"] if "context_tokens" in keys else DEFAULT_CONTEXT_TOKENS
     return ChatSettingsRow(
         revision=int(row["revision"]),
         enabled=bool(row["enabled"]),
@@ -740,6 +799,8 @@ def _row_from_sqlite(row: sqlite3.Row) -> ChatSettingsRow:
             else None
         ),
         updated_at=str(row["updated_at"]),
+        default_character_id=int(raw_default) if raw_default is not None else None,
+        context_tokens=int(raw_context) if raw_context is not None else DEFAULT_CONTEXT_TOKENS,
     )
 
 
@@ -758,7 +819,7 @@ def load_chat_settings_row(conn: sqlite3.Connection) -> ChatSettingsRow:
     """Read the singleton ``chat_settings`` row without touching any key file."""
     row = conn.execute(
         "SELECT revision, enabled, fallback_reply, base_url, model, "
-        "api_key_ciphertext, updated_at "
+        "api_key_ciphertext, updated_at, default_character_id, context_tokens "
         "FROM chat_settings WHERE id = ?",
         (CHAT_SETTINGS_ROW_ID,),
     ).fetchone()
@@ -815,6 +876,8 @@ def load_chat_settings_view(
         key_diagnostic=key_diagnostic,
         key_file_ready=key_file_ready,
         updated_at=row.updated_at,
+        default_character_id=row.default_character_id,
+        context_tokens=row.context_tokens,
     )
 
 
@@ -835,6 +898,8 @@ def load_runtime_chat_settings(
             model=row.model,
             api_key=None,
             updated_at=row.updated_at,
+            default_character_id=row.default_character_id,
+            context_tokens=row.context_tokens,
         )
 
     if row.base_url is None or row.model is None:
@@ -865,6 +930,8 @@ def load_runtime_chat_settings(
         model=canon_model,
         api_key=api_key,
         updated_at=row.updated_at,
+        default_character_id=row.default_character_id,
+        context_tokens=row.context_tokens,
     )
 
 
@@ -1065,15 +1132,7 @@ def commit_chat_settings_update(
                 json.dumps(audit_change, sort_keys=True),
             ),
         )
-        return ChatSettingsRow(
-            revision=new_revision,
-            enabled=prepared.enabled,
-            fallback_reply=prepared.fallback_reply,
-            base_url=prepared.base_url,
-            model=prepared.model,
-            api_key_ciphertext=prepared.api_key_ciphertext,
-            updated_at=updated_at,
-        )
+        return load_chat_settings_row(conn)
 
 
 def update_chat_settings(
@@ -1151,3 +1210,353 @@ def disable_chat_settings(
             ),
         )
         return updated_row
+
+
+def _normalize_context_tokens(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ChatSettingsValidationError(
+            "invalid_context_tokens",
+            f"Context tokens must be an integer between {MIN_CONTEXT_TOKENS} and {MAX_CONTEXT_TOKENS}.",
+        )
+    if not (MIN_CONTEXT_TOKENS <= raw <= MAX_CONTEXT_TOKENS):
+        raise ChatSettingsValidationError(
+            "invalid_context_tokens",
+            f"Context tokens must be between {MIN_CONTEXT_TOKENS} and {MAX_CONTEXT_TOKENS}.",
+        )
+    return raw
+
+
+def _normalize_optional_card_id(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise ChatSettingsValidationError(
+            "invalid_character_id",
+            "Character card ID must be a positive integer or None.",
+        )
+    return raw
+
+
+def _normalize_text_id(raw: int | str | None) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return str(raw)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        return stripped if stripped else None
+    return None
+
+
+def load_channel_chat_override(
+    conn: sqlite3.Connection,
+    *,
+    guild_id: int | str,
+    channel_id: int | str,
+) -> ChannelOverrideSnapshot | None:
+    """Read a channel override row, returning ``None`` when the channel inherits the default."""
+    norm_guild = _normalize_text_id(guild_id)
+    norm_channel = _normalize_text_id(channel_id)
+    if norm_guild is None or norm_channel is None:
+        return None
+    row = conn.execute(
+        "SELECT guild_id, channel_id, character_id "
+        "FROM channel_chat_overrides WHERE guild_id = ? AND channel_id = ?",
+        (norm_guild, norm_channel),
+    ).fetchone()
+    if row is None:
+        return None
+    raw_cid = row["character_id"]
+    return ChannelOverrideSnapshot(
+        guild_id=str(row["guild_id"]),
+        channel_id=str(row["channel_id"]),
+        character_id=int(raw_cid) if raw_cid is not None else None,
+    )
+
+
+def list_channel_chat_overrides(
+    conn: sqlite3.Connection,
+    *,
+    guild_id: int | str | None = None,
+) -> list[ChannelOverrideSnapshot]:
+    """List explicit per-channel assistant overrides ordered by guild and channel."""
+    if guild_id is not None:
+        norm_guild = _normalize_text_id(guild_id)
+        if norm_guild is None:
+            return []
+        rows = conn.execute(
+            "SELECT guild_id, channel_id, character_id "
+            "FROM channel_chat_overrides WHERE guild_id = ? "
+            "ORDER BY channel_id",
+            (norm_guild,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT guild_id, channel_id, character_id "
+            "FROM channel_chat_overrides ORDER BY guild_id, channel_id"
+        ).fetchall()
+    return [
+        ChannelOverrideSnapshot(
+            guild_id=str(row["guild_id"]),
+            channel_id=str(row["channel_id"]),
+            character_id=int(row["character_id"]) if row["character_id"] is not None else None,
+        )
+        for row in rows
+    ]
+
+
+def update_chat_profiles(
+    conn: sqlite3.Connection,
+    update: ChatProfilesUpdate,
+    *,
+    actor: str,
+    now: datetime | None = None,
+    require_catalog: bool = False,
+) -> ChatSettingsRow:
+    """Atomically update default assistant, context_tokens, and channel overrides via revision CAS.
+
+    Never reads the encryption key file, validates provider fields, or probes the provider.
+    """
+    if isinstance(update.expected_revision, bool) or not isinstance(update.expected_revision, int) or update.expected_revision < 0:
+        raise ChatSettingsValidationError(
+            "invalid_revision",
+            "Expected revision must be a non-negative integer.",
+        )
+    default_character_id = _normalize_optional_card_id(update.default_character_id)
+    context_tokens = _normalize_context_tokens(update.context_tokens)
+    clean_actor = _normalize_actor(actor)
+    updated_at = _utc_iso(now)
+
+    normalized_overrides: list[ChannelOverrideChange] = []
+    seen_channels: set[tuple[str, str]] = set()
+    for change in update.channel_overrides:
+        if not isinstance(change, ChannelOverrideChange):
+            raise ChatSettingsValidationError(
+                "invalid_override",
+                "Channel override entry is invalid.",
+            )
+        norm_guild = _normalize_text_id(change.guild_id)
+        norm_channel = _normalize_text_id(change.channel_id)
+        if norm_guild is None or norm_channel is None:
+            raise ChatSettingsValidationError(
+                "invalid_override",
+                "Channel override guild_id and channel_id must be non-empty.",
+            )
+        if not isinstance(change.inherit, bool):
+            raise ChatSettingsValidationError(
+                "invalid_override",
+                "Channel override inherit flag must be a boolean.",
+            )
+        card_id = None if change.inherit else _normalize_optional_card_id(change.character_id)
+        key = (norm_guild, norm_channel)
+        if key in seen_channels:
+            raise ChatSettingsValidationError(
+                "duplicate_override",
+                "Duplicate channel override in update.",
+            )
+        seen_channels.add(key)
+        normalized_overrides.append(
+            ChannelOverrideChange(
+                guild_id=norm_guild,
+                channel_id=norm_channel,
+                inherit=change.inherit,
+                character_id=card_id,
+            )
+        )
+
+    with transaction(conn):
+        current = load_chat_settings_row(conn)
+        if current.revision != update.expected_revision:
+            raise ChatSettingsConflictError(
+                expected_revision=update.expected_revision,
+                actual_revision=current.revision,
+            )
+
+        referenced_card_ids: set[int] = set()
+        if default_character_id is not None:
+            referenced_card_ids.add(default_character_id)
+        for change in normalized_overrides:
+            if not change.inherit and change.character_id is not None:
+                referenced_card_ids.add(change.character_id)
+
+        for card_id in sorted(referenced_card_ids):
+            exists = conn.execute(
+                "SELECT 1 FROM character_cards WHERE id = ?",
+                (card_id,),
+            ).fetchone()
+            if exists is None:
+                raise ChatSettingsValidationError(
+                    "invalid_character_id",
+                    f"Character card {card_id} does not exist.",
+                )
+
+        for change in normalized_overrides:
+            allowed = conn.execute(
+                "SELECT 1 FROM channel_allowlist WHERE guild_id = ? AND channel_id = ?",
+                (change.guild_id, change.channel_id),
+            ).fetchone()
+            if allowed is None:
+                raise ChatSettingsValidationError(
+                    "channel_not_allowed",
+                    "Channel overrides require an allowed channel.",
+                )
+            if require_catalog:
+                catalogued = conn.execute(
+                    "SELECT 1 FROM guild_channels WHERE guild_id = ? AND channel_id = ?",
+                    (change.guild_id, change.channel_id),
+                ).fetchone()
+                if catalogued is None:
+                    raise ChatSettingsValidationError(
+                        "channel_not_catalogued",
+                        "Channel overrides require a catalogued channel.",
+                    )
+
+        cursor = conn.execute(
+            "UPDATE chat_settings "
+            "SET revision = revision + 1, "
+            "    default_character_id = ?, "
+            "    context_tokens = ?, "
+            "    updated_at = ? "
+            "WHERE id = ? AND revision = ?",
+            (
+                default_character_id,
+                context_tokens,
+                updated_at,
+                CHAT_SETTINGS_ROW_ID,
+                update.expected_revision,
+            ),
+        )
+        if cursor.rowcount == 0:
+            row = conn.execute(
+                "SELECT revision FROM chat_settings WHERE id = ?",
+                (CHAT_SETTINGS_ROW_ID,),
+            ).fetchone()
+            if row is None:
+                raise ChatSettingsMissingError()
+            raise ChatSettingsConflictError(
+                expected_revision=update.expected_revision,
+                actual_revision=int(row["revision"]),
+            )
+
+        for change in normalized_overrides:
+            if change.inherit:
+                conn.execute(
+                    "DELETE FROM channel_chat_overrides WHERE guild_id = ? AND channel_id = ?",
+                    (change.guild_id, change.channel_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO channel_chat_overrides (guild_id, channel_id, character_id) "
+                    "VALUES (?, ?, ?) "
+                    "ON CONFLICT(guild_id, channel_id) DO UPDATE SET character_id = excluded.character_id",
+                    (change.guild_id, change.channel_id, change.character_id),
+                )
+
+        updated_row = load_chat_settings_row(conn)
+        override_total = conn.execute(
+            "SELECT COUNT(*) FROM channel_chat_overrides"
+        ).fetchone()[0]
+        audit_change = {
+            "context_tokens": updated_row.context_tokens,
+            "default_character_id": updated_row.default_character_id,
+            "override_count": int(override_total),
+            "overrides_submitted": len(normalized_overrides),
+            "revision": updated_row.revision,
+        }
+        conn.execute(
+            "INSERT INTO audit_log (at, actor, action, target, change_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                updated_at,
+                clean_actor,
+                "chat.profiles.update",
+                "chat_settings",
+                json.dumps(audit_change, sort_keys=True),
+            ),
+        )
+        return updated_row
+
+
+def _load_card_snapshot_uncounted(
+    conn: sqlite3.Connection,
+    card_id: int,
+) -> CharacterCardRecord | None:
+    row = conn.execute(
+        "SELECT id, name, source_spec, normalizer_version, definition_json, import_hash, created_at "
+        "FROM character_cards WHERE id = ?",
+        (card_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    definition_json = str(row["definition_json"])
+    try:
+        definition = json.loads(definition_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(definition, dict):
+        return None
+    return CharacterCardRecord(
+        id=int(row["id"]),
+        name=str(row["name"]),
+        source_spec=str(row["source_spec"]),
+        normalizer_version=int(row["normalizer_version"]),
+        definition=definition,
+        definition_json=definition_json,
+        import_hash=str(row["import_hash"]),
+        created_at=str(row["created_at"]),
+        assignment_count=0,
+    )
+
+
+def capture_mention_snapshot(
+    conn: sqlite3.Connection,
+    *,
+    guild_id: int | str | None,
+    channel_id: int | str | None,
+    parent_id: int | str | None = None,
+) -> MentionSnapshot | None:
+    """Read eligibility, settings, applicable override, and selected card in one deferred snapshot.
+
+    Checks allowlist eligibility first inside the deferred transaction. Returns ``None``
+    when the channel/thread is not eligible. Ends the read transaction before returning.
+    """
+    norm_guild = _normalize_text_id(guild_id)
+    norm_channel = _normalize_text_id(channel_id)
+    norm_parent = _normalize_text_id(parent_id)
+    if norm_guild is None or norm_channel is None:
+        return None
+
+    is_thread = norm_parent is not None and norm_parent != norm_channel
+    override_channel_id = norm_parent if is_thread else norm_channel
+
+    with read_transaction(conn):
+        if not channel_allowed(
+            conn,
+            guild_id=norm_guild,
+            channel_id=norm_channel,
+            parent_id=norm_parent,
+        ):
+            return None
+
+        settings = load_chat_settings_row(conn)
+        override = load_channel_chat_override(
+            conn,
+            guild_id=norm_guild,
+            channel_id=override_channel_id,
+        )
+        selected_card_id = (
+            override.character_id
+            if override is not None
+            else settings.default_character_id
+        )
+        card = (
+            _load_card_snapshot_uncounted(conn, selected_card_id)
+            if selected_card_id is not None
+            else None
+        )
+        return MentionSnapshot(
+            settings=settings,
+            override=override,
+            card=card,
+            is_thread=is_thread,
+        )

@@ -47,6 +47,11 @@ PROBE_MESSAGES: tuple[ChatMessage, ...] = (
 )
 
 
+def utf8_byte_length(text: str) -> int:
+    """Return the exact UTF-8 byte length of ``text``."""
+    return len(text.encode("utf-8"))
+
+
 def build_mention_messages(text: str) -> list[ChatMessage]:
     """Build the legacy mention payload capped at 4,000 Unicode code points."""
     return [
@@ -76,7 +81,7 @@ def _serialize_messages(messages: Sequence[ChatMessage]) -> list[dict[str, str]]
         if not isinstance(message.content, str) or not message.content.strip():
             raise ChatProviderError("invalid_request")
         try:
-            total_bytes += len(message.content.encode("utf-8"))
+            total_bytes += utf8_byte_length(message.content)
         except UnicodeEncodeError:
             raise ChatProviderError("invalid_request") from None
         if total_bytes > MAX_MESSAGE_BYTES:

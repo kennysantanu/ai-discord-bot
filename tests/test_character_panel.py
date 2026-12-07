@@ -745,6 +745,79 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         ).fetchone()[0]
         self.assertEqual(after_chat_audits, before_chat_audits)
 
+    async def test_character_list_and_detail_show_real_assignment_counts_and_block_delete(self) -> None:
+        from aibot.core.chat_settings import (
+            ChannelOverrideChange,
+            ChatProfilesUpdate,
+            update_chat_profiles,
+        )
+
+        r1 = await self._import_upload(_json_bytes(_v1_card(name="Assigned Card")))
+        self.assertEqual(r1.status_code, 303)
+        card = list_character_cards(self.conn)[0]
+
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('7', '10', '2026-12-07T00:00:00+00:00', 'test')"
+            )
+        update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=0,
+                default_character_id=card.id,
+                context_tokens=4096,
+                channel_overrides=(
+                    ChannelOverrideChange(
+                        guild_id="7", channel_id="10", inherit=False, character_id=card.id
+                    ),
+                ),
+            ),
+            actor="test",
+        )
+
+        list_page = await self.client.get("/characters")
+        self.assertEqual(list_page.status_code, 200)
+        self.assertIn('<td data-label="Assignments">2</td>', list_page.text)
+
+        detail_page = await self.client.get(f"/characters/{card.id}")
+        self.assertEqual(detail_page.status_code, 200)
+        self.assertIn("2 assignment(s)", detail_page.text)
+
+        # Attempting to delete returns 409 conflict and preserves the card.
+        conflict = await self.client.post(
+            f"/characters/{card.id}/delete",
+            data={"csrf_token": self.csrf},
+            follow_redirects=False,
+        )
+        self.assertEqual(conflict.status_code, 409)
+        self.assertIn("2 assignment(s)", conflict.text)
+        self.assertIsNotNone(get_character_card(self.conn, card.id))
+
+        # Unassign global + channel override -> count drops to 0 and delete succeeds.
+        update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=1,
+                default_character_id=None,
+                context_tokens=4096,
+                channel_overrides=(
+                    ChannelOverrideChange(guild_id="7", channel_id="10", inherit=True),
+                ),
+            ),
+            actor="test",
+        )
+        list_after = await self.client.get("/characters")
+        self.assertIn('<td data-label="Assignments">0</td>', list_after.text)
+        deleted = await self.client.post(
+            f"/characters/{card.id}/delete",
+            data={"csrf_token": self.csrf},
+            follow_redirects=False,
+        )
+        self.assertEqual(deleted.status_code, 303)
+        self.assertIsNone(get_character_card(self.conn, card.id))
+        self.provider.probe.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1473,10 +1473,20 @@ def normalize_character_card(raw_bytes: bytes) -> NormalizedCard:
 def count_card_assignments(conn: sqlite3.Connection, card_id: int) -> int:
     """Return the active assignment count for ``card_id``.
 
-    No assignment tables reference ``character_cards`` in the current schema.
+    Counts global default references in ``chat_settings.default_character_id`` and
+    per-channel override references in ``channel_chat_overrides.character_id``.
     """
-    _ = (conn, card_id)
-    return 0
+    default_row = conn.execute(
+        "SELECT COUNT(*) FROM chat_settings WHERE default_character_id = ?",
+        (card_id,),
+    ).fetchone()
+    override_row = conn.execute(
+        "SELECT COUNT(*) FROM channel_chat_overrides WHERE character_id = ?",
+        (card_id,),
+    ).fetchone()
+    default_count = int(default_row[0]) if default_row is not None else 0
+    override_count = int(override_row[0]) if override_row is not None else 0
+    return default_count + override_count
 
 
 def import_character_card(

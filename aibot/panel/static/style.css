@@ -1313,6 +1313,8 @@ button[aria-disabled="true"],
 .chat-settings input[type="url"],
 .chat-settings input[type="text"],
 .chat-settings input[type="password"],
+.chat-settings input[type="number"],
+.chat-settings select,
 .chat-settings textarea {
   display: block;
   width: 100%;
@@ -1337,6 +1339,7 @@ button[aria-disabled="true"],
 }
 
 .chat-settings input:focus-visible,
+.chat-settings select:focus-visible,
 .chat-settings textarea:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
@@ -1488,6 +1491,37 @@ button[aria-disabled="true"],
 }
 
 .chat-settings .chat-save .form-actions {
+  margin-top: var(--space-16);
+}
+
+.chat-settings .chat-profiles-form {
+  margin: var(--space-16) 0 0;
+}
+
+.chat-settings .chat-channel-assignments {
+  margin-top: var(--space-20);
+}
+
+.chat-settings .chat-subheading {
+  margin: 0 0 var(--space-8);
+  font-size: var(--text-body);
+  line-height: 1.4;
+}
+
+.chat-settings .chat-channel-assignments .table-wrap {
+  margin-top: var(--space-12);
+}
+
+.chat-settings .chat-channel-meta {
+  font-size: var(--text-label);
+}
+
+.chat-settings .chat-channel-empty {
+  margin-top: var(--space-12);
+  font-size: var(--text-meta);
+}
+
+.chat-settings .chat-profiles-form .form-actions {
   margin-top: var(--space-16);
 }
 

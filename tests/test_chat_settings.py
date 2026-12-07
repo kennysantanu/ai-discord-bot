@@ -12,11 +12,22 @@ import tempfile
 import unittest
 
 import aibot.core.chat_settings as chat_settings_mod
+from aibot.core.character_cards import (
+    CharacterCardConflictError,
+    count_card_assignments,
+    delete_character_card,
+    import_character_card,
+)
 from aibot.core.chat_settings import (
+    DEFAULT_CONTEXT_TOKENS,
     DEFAULT_FALLBACK_REPLY,
     HAS_CRYPTOGRAPHY,
+    MAX_CONTEXT_TOKENS,
+    MIN_CONTEXT_TOKENS,
+    ChannelOverrideChange,
     ChatKeyOriginMismatchError,
     ChatKeyUnreadableError,
+    ChatProfilesUpdate,
     ChatSettingsConflictError,
     ChatSettingsMissingError,
     ChatSettingsUpdate,
@@ -25,14 +36,18 @@ from aibot.core.chat_settings import (
     StoredKeyStatus,
     canonical_origin,
     canonicalize_base_url,
+    capture_mention_snapshot,
     commit_chat_settings_update,
     decrypt_api_key,
     disable_chat_settings,
     get_chat_settings_revision,
+    list_channel_chat_overrides,
+    load_channel_chat_override,
     load_chat_settings_row,
     load_chat_settings_view,
     load_runtime_chat_settings,
     prepare_chat_settings_update,
+    update_chat_profiles,
     update_chat_settings,
 )
 from aibot.core.config import Secret
@@ -105,8 +120,8 @@ class TestChatSettingsStorage(unittest.TestCase):
                 uconn.execute(
                     "INSERT INTO config (key, value_json) VALUES ('keep_me', '\"yes\"')"
                 )
-            self.assertEqual(migrate(uconn), [6, 7])
-            self.assertEqual(current_version(uconn), 7)
+            self.assertEqual(migrate(uconn), [6, 7, 8])
+            self.assertEqual(current_version(uconn), 8)
 
             kept = uconn.execute(
                 "SELECT value_json FROM config WHERE key = 'keep_me'"
@@ -621,6 +636,165 @@ class TestChatSettingsStorage(unittest.TestCase):
         self.assertEqual(cleared_view.key_status, StoredKeyStatus.NONE)
         self.assertEqual(cleared_view.key_diagnostic, "no_key_stored")
         self.assertFalse(cleared_view.has_api_key)
+
+    def _import_card(self, name: str) -> int:
+        payload = json.dumps(
+            {
+                "name": name,
+                "description": f"{name} description.",
+                "personality": "Concise.",
+                "scenario": "Testing.",
+                "first_mes": "Hi.",
+                "mes_example": "",
+            }
+        ).encode("utf-8")
+        return import_character_card(self.conn, payload, actor="test").card_id
+
+    def test_chat_profiles_update_overrides_counts_conflicts_and_cascade(self) -> None:
+        row = load_chat_settings_row(self.conn)
+        self.assertIsNone(row.default_character_id)
+        self.assertEqual(row.context_tokens, DEFAULT_CONTEXT_TOKENS)
+
+        card_a = self._import_card("Archivist")
+        card_b = self._import_card("Navigator")
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('7', '10', '2026-12-07T00:00:00+00:00', 'test')"
+            )
+            self.conn.execute(
+                "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('7', '20', '2026-12-07T00:00:00+00:00', 'test')"
+            )
+
+        # Assign card_a globally and in channel 10, Built-in override in channel 20.
+        updated = update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=0,
+                default_character_id=card_a,
+                context_tokens=MIN_CONTEXT_TOKENS,
+                channel_overrides=(
+                    ChannelOverrideChange(guild_id="7", channel_id="10", inherit=False, character_id=card_a),
+                    ChannelOverrideChange(guild_id="7", channel_id="20", inherit=False, character_id=None),
+                ),
+            ),
+            actor="panel-admin",
+        )
+        self.assertEqual(updated.revision, 1)
+        self.assertEqual(updated.default_character_id, card_a)
+        self.assertEqual(updated.context_tokens, MIN_CONTEXT_TOKENS)
+        self.assertEqual(count_card_assignments(self.conn, card_a), 2)
+        self.assertEqual(count_card_assignments(self.conn, card_b), 0)
+
+        # Assigned card cannot be deleted.
+        with self.assertRaises(CharacterCardConflictError) as cm:
+            delete_character_card(self.conn, card_a, actor="panel-admin")
+        self.assertEqual(cm.exception.assignment_count, 2)
+
+        # Channel overrides snapshot matches stored state.
+        ov10 = load_channel_chat_override(self.conn, guild_id="7", channel_id="10")
+        ov20 = load_channel_chat_override(self.conn, guild_id="7", channel_id="20")
+        assert ov10 is not None and ov20 is not None
+        self.assertEqual(ov10.character_id, card_a)
+        self.assertIsNone(ov20.character_id)
+        self.assertEqual(len(list_channel_chat_overrides(self.conn, guild_id="7")), 2)
+
+        # Audit metadata excludes card text.
+        audit = self.conn.execute(
+            "SELECT change_json FROM audit_log WHERE action = 'chat.profiles.update'"
+        ).fetchone()
+        assert audit is not None
+        change = json.loads(audit["change_json"])
+        self.assertEqual(
+            change,
+            {
+                "context_tokens": MIN_CONTEXT_TOKENS,
+                "default_character_id": card_a,
+                "override_count": 2,
+                "overrides_submitted": 2,
+                "revision": 1,
+            },
+        )
+
+        # CAS conflict rejected without mutation.
+        with self.assertRaises(ChatSettingsConflictError):
+            update_chat_profiles(
+                self.conn,
+                ChatProfilesUpdate(expected_revision=0, default_character_id=None, context_tokens=4096),
+                actor="panel-admin",
+            )
+
+        # Invalid context_tokens, unknown card, or unallowed channel rejected.
+        for bad_update in (
+            ChatProfilesUpdate(expected_revision=1, default_character_id=None, context_tokens=2047),
+            ChatProfilesUpdate(expected_revision=1, default_character_id=None, context_tokens=32769),
+            ChatProfilesUpdate(expected_revision=1, default_character_id=999999, context_tokens=4096),
+            ChatProfilesUpdate(
+                expected_revision=1,
+                default_character_id=None,
+                context_tokens=4096,
+                channel_overrides=(
+                    ChannelOverrideChange(guild_id="7", channel_id="999", inherit=False, character_id=card_b),
+                ),
+            ),
+        ):
+            with self.assertRaises(ChatSettingsValidationError):
+                update_chat_profiles(self.conn, bad_update, actor="panel-admin")
+
+        # Removing channel 10 from allowlist cascades its override; re-adding starts with Inherit.
+        with transaction(self.conn):
+            self.conn.execute("DELETE FROM channel_allowlist WHERE guild_id = '7' AND channel_id = '10'")
+        self.assertIsNone(load_channel_chat_override(self.conn, guild_id="7", channel_id="10"))
+        self.assertEqual(count_card_assignments(self.conn, card_a), 1)
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('7', '10', '2026-12-07T00:01:00+00:00', 'test')"
+            )
+        self.assertIsNone(load_channel_chat_override(self.conn, guild_id="7", channel_id="10"))
+
+        # Unassigning global default brings count to 0 and enables deletion.
+        cleared_default = update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=1,
+                default_character_id=None,
+                context_tokens=MAX_CONTEXT_TOKENS,
+                channel_overrides=(
+                    ChannelOverrideChange(guild_id="7", channel_id="20", inherit=True),
+                ),
+            ),
+            actor="panel-admin",
+        )
+        self.assertEqual(cleared_default.revision, 2)
+        self.assertEqual(cleared_default.context_tokens, MAX_CONTEXT_TOKENS)
+        self.assertEqual(count_card_assignments(self.conn, card_a), 0)
+        delete_character_card(self.conn, card_a, actor="panel-admin")
+
+        # capture_mention_snapshot checks allowlist first and reads thread parent override.
+        update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=2,
+                default_character_id=None,
+                context_tokens=4096,
+                channel_overrides=(
+                    ChannelOverrideChange(guild_id="7", channel_id="10", inherit=False, character_id=card_b),
+                ),
+            ),
+            actor="panel-admin",
+        )
+        self.assertIsNone(capture_mention_snapshot(self.conn, guild_id=7, channel_id=999))
+        thread_snap = capture_mention_snapshot(self.conn, guild_id=7, channel_id=11, parent_id=10)
+        assert thread_snap is not None
+        self.assertTrue(thread_snap.is_thread)
+        self.assertIsNotNone(thread_snap.override)
+        assert thread_snap.override is not None
+        self.assertEqual(thread_snap.override.channel_id, "10")
+        self.assertEqual(thread_snap.override.character_id, card_b)
+        assert thread_snap.card is not None
+        self.assertEqual(thread_snap.card.id, card_b)
 
 
 if __name__ == "__main__":

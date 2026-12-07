@@ -38,8 +38,8 @@ class TestMigrate(unittest.TestCase):
         self.assertEqual(current_version(self.conn), 0)
 
         applied = migrate(self.conn)
-        self.assertEqual(applied, [1, 2, 3, 4, 5, 6, 7])
-        self.assertEqual(current_version(self.conn), 7)
+        self.assertEqual(applied, [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual(current_version(self.conn), 8)
 
         tables = {
             row["name"]
@@ -65,6 +65,7 @@ class TestMigrate(unittest.TestCase):
                 "channel_allowlist",
                 "chat_settings",
                 "character_cards",
+                "channel_chat_overrides",
             },
         )
 
@@ -87,7 +88,7 @@ class TestMigrate(unittest.TestCase):
     def test_checksum_change_raises_migration_error(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
 
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8])
 
         sql_file = mig_dir / "001_foundation.sql"
         sql_file.write_text(sql_file.read_text(encoding="utf-8") + "\n-- tampered\n", encoding="utf-8")
@@ -98,19 +99,19 @@ class TestMigrate(unittest.TestCase):
     def test_failing_migration_leaves_no_partial_version(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
 
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8])
 
-        bad_file = mig_dir / "008_broken.sql"
+        bad_file = mig_dir / "009_broken.sql"
         bad_file.write_text(
             "CREATE TABLE partial_table (id INTEGER PRIMARY KEY);\n"
             "THIS IS NOT VALID SQL;\n",
             encoding="utf-8",
         )
 
-        with self.assertRaisesRegex(MigrationError, "migration 8"):
+        with self.assertRaisesRegex(MigrationError, "migration 9"):
             migrate(self.conn, mig_dir)
 
-        self.assertEqual(current_version(self.conn), 7)
+        self.assertEqual(current_version(self.conn), 8)
         partial = self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partial_table'"
         ).fetchone()
@@ -118,32 +119,32 @@ class TestMigrate(unittest.TestCase):
 
     def test_deleted_applied_migration_raises(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
-        (mig_dir / "008_extra.sql").write_text(
+        (mig_dir / "009_extra.sql").write_text(
             "CREATE TABLE extra (id INTEGER PRIMARY KEY);\n",
             encoding="utf-8",
         )
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9])
 
-        # Delete earlier applied migration while version 8 remains on disk.
+        # Delete earlier applied migration while version 9 remains on disk.
         (mig_dir / "001_foundation.sql").unlink()
         with self.assertRaisesRegex(MigrationError, "no corresponding file"):
             migrate(self.conn, mig_dir)
 
     def test_database_version_ahead_of_disk_raises(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
-        (mig_dir / "008_extra.sql").write_text(
+        (mig_dir / "009_extra.sql").write_text(
             "CREATE TABLE extra (id INTEGER PRIMARY KEY);\n",
             encoding="utf-8",
         )
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9])
 
-        (mig_dir / "008_extra.sql").unlink()
+        (mig_dir / "009_extra.sql").unlink()
         with self.assertRaisesRegex(MigrationError, "ahead of migrations on disk"):
             migrate(self.conn, mig_dir)
 
     def test_renamed_applied_migration_raises(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8])
 
         (mig_dir / "001_foundation.sql").rename(mig_dir / "001_renamed.sql")
         with self.assertRaisesRegex(MigrationError, "name mismatch"):
@@ -161,7 +162,7 @@ class TestMigrate(unittest.TestCase):
         for keyword, sql in cases:
             with self.subTest(keyword=keyword):
                 mig_dir = _copy_packaged_migrations(self.tmp / f"mig_{keyword.lower()}")
-                (mig_dir / "008_tx.sql").write_text(sql, encoding="utf-8")
+                (mig_dir / "009_tx.sql").write_text(sql, encoding="utf-8")
                 conn = connect(self.tmp / f"tx_{keyword.lower()}.db")
                 try:
                     with self.assertRaisesRegex(MigrationError, keyword):
@@ -172,14 +173,14 @@ class TestMigrate(unittest.TestCase):
 
     def test_quoted_literal_containing_commit_is_accepted_and_applied(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "mig_literal_commit")
-        (mig_dir / "008_literal_commit.sql").write_text(
+        (mig_dir / "009_literal_commit.sql").write_text(
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);\n"
             "INSERT INTO notes (body) VALUES ('hello; COMMIT; world');\n",
             encoding="utf-8",
         )
 
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8])
-        self.assertEqual(current_version(self.conn), 8)
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(current_version(self.conn), 9)
         row = self.conn.execute("SELECT body FROM notes").fetchone()
         self.assertIsNotNone(row)
         self.assertEqual(row["body"], "hello; COMMIT; world")
@@ -204,7 +205,7 @@ class TestMigrate(unittest.TestCase):
 
     def test_non_utf8_migration_raises_migration_error(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "mig_bad_utf8")
-        (mig_dir / "008_invalid_utf8.sql").write_bytes(b"\xff\xfeCREATE TABLE x (id INT);\n")
+        (mig_dir / "009_invalid_utf8.sql").write_bytes(b"\xff\xfeCREATE TABLE x (id INT);\n")
 
         with self.assertRaisesRegex(MigrationError, "UTF-8"):
             migrate(self.conn, mig_dir)
@@ -225,12 +226,90 @@ class TestMigrate(unittest.TestCase):
             futures = [pool.submit(worker), pool.submit(worker)]
             results = sorted(f.result() for f in futures)
 
-        self.assertEqual(results, [[], [1, 2, 3, 4, 5, 6, 7]])
+        self.assertEqual(results, [[], [1, 2, 3, 4, 5, 6, 7, 8]])
         verify_conn = connect(db_path)
         try:
-            self.assertEqual(current_version(verify_conn), 7)
+            self.assertEqual(current_version(verify_conn), 8)
         finally:
             verify_conn.close()
+
+    def test_upgrade_from_version_7_adds_chat_profiles_and_preserves_data(self) -> None:
+        mig_007_dir = self.tmp / "mig_007"
+        mig_007_dir.mkdir()
+        with default_migrations_dir() as pkg_dir:
+            for name in (
+                "001_foundation.sql",
+                "002_bot_status.sql",
+                "003_panel.sql",
+                "004_admin_credentials.sql",
+                "005_channels.sql",
+                "006_chat_settings.sql",
+                "007_character_cards.sql",
+            ):
+                shutil.copy2(pkg_dir / name, mig_007_dir / name)
+
+        uconn = connect(self.tmp / "upgrade_007.db")
+        try:
+            self.assertEqual(migrate(uconn, mig_007_dir), [1, 2, 3, 4, 5, 6, 7])
+            self.assertEqual(current_version(uconn), 7)
+            with transaction(uconn):
+                uconn.execute(
+                    "UPDATE chat_settings SET enabled = 1, fallback_reply = 'keep', "
+                    "base_url = 'https://provider.example/v1', model = 'm1', revision = 4 WHERE id = 1"
+                )
+                uconn.execute(
+                    "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                    "VALUES ('7', '10', '2026-12-07T00:00:00+00:00', 'test')"
+                )
+                uconn.execute(
+                    "INSERT INTO character_cards "
+                    "(name, source_spec, normalizer_version, definition_json, import_hash, created_at) "
+                    "VALUES ('Archivist', 'chara_card_v2', 1, '{}', 'hash007', '2026-12-07T00:00:00+00:00')"
+                )
+
+            self.assertEqual(migrate(uconn), [8])
+            self.assertEqual(current_version(uconn), 8)
+
+            row = uconn.execute(
+                "SELECT enabled, fallback_reply, base_url, model, revision, "
+                "default_character_id, context_tokens FROM chat_settings WHERE id = 1"
+            ).fetchone()
+            assert row is not None
+            self.assertEqual(row["enabled"], 1)
+            self.assertEqual(row["fallback_reply"], "keep")
+            self.assertEqual(row["base_url"], "https://provider.example/v1")
+            self.assertEqual(row["model"], "m1")
+            self.assertEqual(row["revision"], 4)
+            self.assertIsNone(row["default_character_id"])
+            self.assertEqual(row["context_tokens"], 4096)
+
+            # Constraints: context_tokens range, FK restrict on cards, FK cascade on allowlist.
+            card_id = int(
+                uconn.execute("SELECT id FROM character_cards WHERE import_hash = 'hash007'").fetchone()["id"]
+            )
+            with transaction(uconn):
+                uconn.execute(
+                    "INSERT INTO channel_chat_overrides (guild_id, channel_id, character_id) "
+                    "VALUES ('7', '10', ?)",
+                    (card_id,),
+                )
+            with self.assertRaises(Exception):
+                with transaction(uconn):
+                    uconn.execute("DELETE FROM character_cards WHERE id = ?", (card_id,))
+            with self.assertRaises(Exception):
+                with transaction(uconn):
+                    uconn.execute("UPDATE chat_settings SET context_tokens = 2047 WHERE id = 1")
+            with self.assertRaises(Exception):
+                with transaction(uconn):
+                    uconn.execute("UPDATE chat_settings SET context_tokens = 32769 WHERE id = 1")
+
+            # Deleting from channel_allowlist cascades to channel_chat_overrides.
+            with transaction(uconn):
+                uconn.execute("DELETE FROM channel_allowlist WHERE guild_id = '7' AND channel_id = '10'")
+            remaining = uconn.execute("SELECT COUNT(*) FROM channel_chat_overrides").fetchone()[0]
+            self.assertEqual(remaining, 0)
+        finally:
+            uconn.close()
 
 
 if __name__ == "__main__":

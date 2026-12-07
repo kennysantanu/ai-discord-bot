@@ -1547,8 +1547,8 @@ class TestCharacterCardsMigration(unittest.TestCase):
         conn = connect(self.tmp / "empty.db")
         try:
             applied = migrate(conn)
-            self.assertEqual(applied, [1, 2, 3, 4, 5, 6, 7])
-            self.assertEqual(current_version(conn), 7)
+            self.assertEqual(applied, [1, 2, 3, 4, 5, 6, 7, 8])
+            self.assertEqual(current_version(conn), 8)
 
             cols = [
                 (str(r["name"]), str(r["type"]), int(r["notnull"]), int(r["pk"]))
@@ -1612,28 +1612,32 @@ class TestCharacterCardsMigration(unittest.TestCase):
                     "UPDATE chat_settings SET fallback_reply = 'custom-fallback', revision = 3 WHERE id = 1"
                 )
 
-            self.assertEqual(migrate(conn), [7])
-            self.assertEqual(current_version(conn), 7)
+            self.assertEqual(migrate(conn), [7, 8])
+            self.assertEqual(current_version(conn), 8)
 
             settings_row = conn.execute(
-                "SELECT fallback_reply, revision FROM chat_settings WHERE id = 1"
+                "SELECT fallback_reply, revision, default_character_id, context_tokens "
+                "FROM chat_settings WHERE id = 1"
             ).fetchone()
             assert settings_row is not None
             self.assertEqual(settings_row["fallback_reply"], "custom-fallback")
             self.assertEqual(settings_row["revision"], 3)
+            self.assertIsNone(settings_row["default_character_id"])
+            self.assertEqual(settings_row["context_tokens"], 4096)
 
-            # Verify no PR 3/4 columns were added prematurely.
+            # Verify PR 3 columns exist and PR 4 context_messages is not added prematurely.
             cs_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(chat_settings)").fetchall()}
-            self.assertNotIn("default_character_id", cs_cols)
+            self.assertIn("default_character_id", cs_cols)
+            self.assertIn("context_tokens", cs_cols)
             self.assertNotIn("context_messages", cs_cols)
 
-            # New table is ready for imports and all 7 migration checksums are recorded.
+            # New table is ready for imports and all 8 migration checksums are recorded.
             res = import_character_card(conn, _json_bytes(_v1_card(name="Post-Upgrade Card")))
             self.assertFalse(res.duplicate)
             checksum_count = conn.execute(
                 "SELECT COUNT(*) FROM schema_migrations WHERE length(checksum) = 64"
             ).fetchone()[0]
-            self.assertEqual(checksum_count, 7)
+            self.assertEqual(checksum_count, 8)
         finally:
             conn.close()
 
