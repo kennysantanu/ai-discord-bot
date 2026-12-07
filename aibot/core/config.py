@@ -1,4 +1,4 @@
-"""Typed configuration loading for aibot v2."""
+"""Typed configuration loading."""
 
 from __future__ import annotations
 

@@ -1,7 +1,7 @@
 # Operations
 
 How to deploy and run the bot. Local compose commands assume the repository
-root and a `stack.env.v2` file created from `stack.env.v2.example`.
+root and a `stack.env` file created from `stack.env.example`.
 
 ## Environment
 
@@ -35,7 +35,7 @@ If a start cannot clear the scope, it logs a warning and continues. Run the
 same step by hand when you need it:
 
 ```sh
-docker compose -f docker-compose.v2.yml --env-file stack.env.v2 run --rm bot \
+docker compose -f docker-compose.yml --env-file stack.env run --rm bot \
   python -m aibot commands clear-global --yes
 ```
 
@@ -79,17 +79,17 @@ reads it too. Keep `127.0.0.1` as the host bind address so the panel stays
 private.
 
 ```sh
-AIBOT_PANEL_PUBLISH_PORT=9080 docker compose -f docker-compose.v2.yml \
-  --env-file stack.env.v2 up -d
+AIBOT_PANEL_PUBLISH_PORT=9080 docker compose -f docker-compose.yml \
+  --env-file stack.env up -d
 ```
 
 ## Portainer stack
 
 1. Open **Stacks -> Add stack** and choose **Repository**.
 2. Repository `kennysantanu/ai-discord-bot`, branch `develop`, compose path
-   `docker-compose.v2.yml`. A private repository needs Git credentials.
+   `docker-compose.yml`. A private repository needs Git credentials.
 3. In **Environment variables**, use **Load variables from .env file** with
-   `stack.env.v2.example`, then fill in `DISCORD_TOKEN` and `AIBOT_GUILD_ID`.
+   `stack.env.example`, then fill in `DISCORD_TOKEN` and `AIBOT_GUILD_ID`.
    Optional values: `DEADLOCK_API_KEY`, `AIBOT_SESSION_SECRET`,
    `AIBOT_PANEL_PORT`, `AIBOT_PANEL_PUBLISH_PORT`.
 4. Deploy, then open the panel and finish first-run setup at `/setup`. Portainer

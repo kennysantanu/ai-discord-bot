@@ -37,7 +37,7 @@ def _discord_error_classes() -> tuple[
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="aibot", description="aibot v2 CLI")
+    parser = argparse.ArgumentParser(prog="aibot", description="aibot CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("migrate", help="Apply database migrations and seed features")
@@ -53,7 +53,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     clear_global_parser = commands_subparsers.add_parser(
         "clear-global",
-        help="Clear all global Discord application commands (one-time v1->v2 cutover)",
+        help="Clear all global Discord application commands",
     )
     clear_global_parser.add_argument(
         "--yes",

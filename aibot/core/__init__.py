@@ -1,1 +1,1 @@
-"""Core runtime modules for aibot v2."""
+"""Core runtime modules."""
