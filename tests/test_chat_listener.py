@@ -1204,6 +1204,96 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         finally:
             await provider.close()
 
+    async def test_lore_activated_by_other_author_ambient_message_and_respects_limits(self):
+        import json
+
+        from aibot.core.chat_prompt import AFTER_LORE_SECTION_HEADER, BEFORE_LORE_SECTION_HEADER
+
+        self.enable()
+        card_payload = json.dumps(
+            {
+                "spec": "chara_card_v2",
+                "spec_version": "2.0",
+                "data": {
+                    "name": "Observatory Guide",
+                    "description": "Keeper of star charts for {{user}}.",
+                    "personality": "Dry and precise.",
+                    "scenario": "Rooftop dome at night.",
+                    "first_mes": "Ready.",
+                    "mes_example": "<START>\n{{user}}: Any news?\n{{char}}: Clear skies.",
+                    "system_prompt": "Stay concise as {{char}}.",
+                    "post_history_instructions": "Close briefly for {{user}}.",
+                    "character_book": {
+                        "entries": [
+                            {
+                                "keys": ["equinox"],
+                                "content": "BEFORE_SECRET_LORE equinox calendar for {{user}}.",
+                                "enabled": True,
+                                "position": "before_char",
+                                "insertion_order": 20,
+                                "extensions": {"scan_depth": 2},
+                            },
+                            {
+                                "keys": ["astrolabe"],
+                                "content": "AFTER_SECRET_LORE brass astrolabe belongs to {{char}}.",
+                                "enabled": True,
+                                "position": "after_char",
+                                "insertion_order": 10,
+                                "extensions": {"scan_depth": 2},
+                            },
+                        ]
+                    },
+                },
+            }
+        ).encode("utf-8")
+        card_id = import_character_card(self.conn, card_payload, actor="test").card_id
+        self._set_context_messages(5, default_card=card_id)
+
+        # Other author (Bob, id=2) mentions "astrolabe"; current author (Alice, id=1) mentions "equinox".
+        history_items = [
+            self._ambient("Where did we leave the astrolabe?", author_id=2, display_name="Bob"),
+        ]
+        msg, _ = self._context_message(
+            "<@99> Check the equinox table.",
+            user=1,
+            display_name="Alice",
+            history_items=history_items,
+        )
+        with self.assertLogs("aibot.bot.chat", level="DEBUG") as logs:
+            await self.chat.handle(msg, 99)
+
+        self.provider.complete.assert_awaited_once()
+        sent = self.provider.complete.call_args.args[-1]
+        self.assertEqual([m.role for m in sent], ["system", "user"])
+        self.assertEqual(sent[1].content, "Alice: Check the equinox table.")
+
+        sys_text = sent[0].content
+        self.assertIn("BEFORE_SECRET_LORE equinox calendar for Alice.", sys_text)
+        self.assertIn("AFTER_SECRET_LORE brass astrolabe belongs to Observatory Guide.", sys_text)
+
+        # Canonical section order.
+        order_markers = [
+            "System guidance:\n",
+            f"{BEFORE_LORE_SECTION_HEADER}\n",
+            "Description:\n",
+            "Personality:\n",
+            "Scenario:\n",
+            f"{AFTER_LORE_SECTION_HEADER}\n",
+            "Example dialogue:\n",
+            f"{TRANSCRIPT_SECTION_HEADER}\n",
+            "Reply guidance:\n",
+        ]
+        positions = [sys_text.index(marker) for marker in order_markers]
+        self.assertEqual(positions, sorted(positions))
+
+        # Both request limits hold and logs never include lore content.
+        self.assertLessEqual(aggregate_content_bytes(sent), MAX_MESSAGE_BYTES)
+        self.assertLessEqual(estimate_tokens(sent), 4096 - 1024)
+        log_dump = repr([r.__dict__ for r in logs.records])
+        self.assertNotIn("BEFORE_SECRET_LORE", log_dump)
+        self.assertNotIn("AFTER_SECRET_LORE", log_dump)
+        self.assert_reply(msg, "model reply")
+
 
 if __name__ == "__main__":
     unittest.main()

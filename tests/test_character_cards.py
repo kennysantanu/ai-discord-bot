@@ -1630,6 +1630,206 @@ class TestCharacterCardsMigration(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_pr2_pinned_fixture_upgrades_and_activates_without_reimport(self) -> None:
+        from aibot.core.chat_prompt import (
+            AFTER_LORE_SECTION_HEADER,
+            BEFORE_LORE_SECTION_HEADER,
+            TranscriptRecord,
+            assemble_prompt,
+            resolve_profile,
+        )
+        from aibot.core.chat_provider import MAX_MESSAGE_BYTES
+        from aibot.core.chat_settings import (
+            ChatProfilesUpdate,
+            capture_mention_snapshot,
+            update_chat_profiles,
+        )
+
+        # Build the exact PR 2 schema (migrations 1..7 only).
+        mig_007_dir = self.tmp / "mig_007"
+        mig_007_dir.mkdir()
+        with default_migrations_dir() as pkg_dir:
+            for name in (
+                "001_foundation.sql",
+                "002_bot_status.sql",
+                "003_panel.sql",
+                "004_admin_credentials.sql",
+                "005_channels.sql",
+                "006_chat_settings.sql",
+                "007_character_cards.sql",
+            ):
+                shutil.copy2(pkg_dir / name, mig_007_dir / name)
+
+        # Exact PR 2 pinned lore fixture from test_pinned_normalizer_v1_lore_shape_and_defaults.
+        pinned_fixture = _v3_card(
+            {
+                "name": "Pinned Lore Fixture",
+                "character_book": {
+                    "entries": [
+                        {
+                            "keys": ["  Dr. Watson ", "C++"],
+                            "content": "Uses literal punctuation keys.\r\nSecond line.",
+                            "enabled": True,
+                            "use_regex": True,
+                            "position": "after_char",
+                            "insertion_order": 100.0,
+                            "extensions": {
+                                "position": 0,
+                                "exclude_recursion": True,
+                                "prevent_recursion": True,
+                                "depth": 4,
+                                "role": 0,
+                                "group": "",
+                                "group_weight": 100,
+                                "triggers": [],
+                                "sticky": 0,
+                                "cooldown": 0,
+                                "delay": 0,
+                                "delay_until_recursion": False,
+                                "vectorized": False,
+                                "ignoreBudget": False,
+                                "match_persona_description": False,
+                            },
+                        },
+                        {
+                            "keys": [],
+                            "secondary_keys": ["lantern", "beacon"],
+                            "content": "Constant observatory note.",
+                            "enabled": True,
+                            "constant": True,
+                            "selective": False,
+                            "position": "before_char",
+                            "insertion_order": 50,
+                            "extensions": {
+                                "selectiveLogic": 1,
+                                "case_sensitive": True,
+                                "match_whole_words": True,
+                                "scan_depth": 0,
+                                "useProbability": False,
+                                "probability": 35.0,
+                                "position": 1,
+                            },
+                        },
+                        {
+                            "keys": ["eclipse"],
+                            "secondary_keys": ["cloud"],
+                            "content": "Disabled solar table.",
+                            "enabled": False,
+                            "selective": True,
+                            "position": "before_char",
+                            "insertion_order": 50,
+                            "extensions": {
+                                "selectiveLogic": 2,
+                                "scan_depth": 8,
+                                "useProbability": True,
+                                "probability": 100,
+                            },
+                        },
+                        {
+                            "keys": ["comet"],
+                            "secondary_keys": ["tail"],
+                            "content": "Comet catalog entry.",
+                            "enabled": True,
+                            "selective": True,
+                            "insertion_order": 12.5,
+                            "extensions": {
+                                "selectiveLogic": 3,
+                                "scan_depth": None,
+                                "case_sensitive": None,
+                                "match_whole_words": None,
+                                "useProbability": None,
+                                "probability": None,
+                            },
+                        },
+                        {
+                            "keys": ["astrolabe"],
+                            "content": "Brass rings measure altitude.",
+                            "enabled": True,
+                            "position": "after_char",
+                            "insertion_order": 10,
+                            "extensions": {"selectiveLogic": 0},
+                        },
+                    ]
+                },
+            }
+        )
+
+        conn = connect(self.tmp / "upgrade_007.db")
+        try:
+            self.assertEqual(migrate(conn, mig_007_dir), [1, 2, 3, 4, 5, 6, 7])
+            self.assertEqual(current_version(conn), 7)
+
+            imported = import_character_card(conn, _json_bytes(pinned_fixture), actor="test")
+            self.assertFalse(imported.duplicate)
+            self.assertEqual(imported.normalizer_version, 1)
+            original_id = imported.card_id
+            original_hash = imported.import_hash
+
+            # Upgrade from PR 2 schema to latest schema (migrations 8 and 9).
+            self.assertEqual(migrate(conn), [8, 9])
+            self.assertEqual(current_version(conn), 9)
+
+            with transaction(conn):
+                conn.execute(
+                    "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                    "VALUES ('7', '10', '2026-12-07T00:00:00+00:00', 'test')"
+                )
+
+            # Assign the already-stored card without re-importing.
+            update_chat_profiles(
+                conn,
+                ChatProfilesUpdate(
+                    expected_revision=0,
+                    default_character_id=original_id,
+                    context_tokens=4096,
+                    context_messages=5,
+                ),
+                actor="test",
+            )
+            self.assertEqual(len(list_character_cards(conn)), 1)
+
+            snapshot = capture_mention_snapshot(conn, guild_id=7, channel_id=10, parent_id=None)
+            assert snapshot is not None and snapshot.card is not None
+            self.assertEqual(snapshot.card.id, original_id)
+            self.assertEqual(snapshot.card.import_hash, original_hash)
+            self.assertEqual(snapshot.card.normalizer_version, 1)
+
+            profile = resolve_profile(snapshot.settings, snapshot.override, snapshot.card)
+            self.assertFalse(profile.is_builtin)
+
+            # Trigger entry 0 (Dr. Watson, before_char), entry 1 (constant, after_char order 50),
+            # entry 3 (comet + tail AND_ALL across current+ambient, after_char order 12.5),
+            # entry 4 (astrolabe, after_char order 10); entry 2 (eclipse) is disabled -> omitted.
+            assembled = assemble_prompt(
+                profile=profile,
+                user_text="Ask Dr. Watson about the comet and astrolabe during the eclipse.",
+                author_name="Alice",
+                context_tokens=snapshot.settings.context_tokens,
+                context_messages=snapshot.settings.context_messages,
+                history_records=(
+                    TranscriptRecord(source="member", speaker="Bob", text="Its tail was bright."),
+                ),
+            )
+            self.assertEqual([m.role for m in assembled.messages], ["system", "user"])
+            sys_text = assembled.messages[0].content
+            self.assertIn(
+                f"{BEFORE_LORE_SECTION_HEADER}\nUses literal punctuation keys.\nSecond line.",
+                sys_text,
+            )
+            self.assertIn(
+                f"{AFTER_LORE_SECTION_HEADER}\n"
+                "Brass rings measure altitude.\n\n"
+                "Comet catalog entry.\n\n"
+                "Constant observatory note.",
+                sys_text,
+            )
+            self.assertNotIn("Disabled solar table.", sys_text)
+            self.assertEqual(assembled.admitted_lore, 4)
+            self.assertLessEqual(assembled.total_bytes, MAX_MESSAGE_BYTES)
+            self.assertLessEqual(assembled.estimated_tokens, 4096 - 1024)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

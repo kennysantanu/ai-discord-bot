@@ -226,10 +226,11 @@
       <div class="character-badge-row">
         <span class="badge {{ 'badge-ok' if entry.enabled else 'badge-disabled' }}">{{ 'enabled' if entry.enabled else 'disabled' }}</span>
         {% if entry.constant %}<span class="badge badge-warn">constant</span>{% endif %}
-        {% if entry.selective %}<span class="badge badge-disabled">selective: {{ entry.selective_logic }}</span>{% endif %}
+        {% if entry.selective %}<span class="badge badge-disabled">selective: {{ entry.selective_logic }}</span>{% elif entry["secondary_keys"] %}<span class="badge badge-disabled">selective: off</span>{% endif %}
         <span class="badge badge-disabled">position: {{ entry.position }}</span>
         <span class="badge badge-disabled">order: {{ entry.insertion_order }}</span>
         <span class="badge badge-disabled">scan depth: {{ entry.scan_depth }}</span>
+        <span class="badge badge-disabled">{% if entry.use_probability %}probability: {{ entry.probability }}%{% else %}probability: off ({{ entry.probability }}%){% endif %}</span>
         {% if entry.case_sensitive %}<span class="badge badge-disabled">case sensitive</span>{% endif %}
         {% if entry.match_whole_words %}<span class="badge badge-disabled">whole words</span>{% endif %}
       </div>

@@ -516,6 +516,9 @@ class MentionChat:
                             "omitted_fields": list(assembled.omitted_fields),
                             "admitted_examples": assembled.admitted_examples,
                             "skipped_examples": assembled.skipped_examples,
+                            "admitted_lore": assembled.admitted_lore,
+                            "skipped_lore": assembled.skipped_lore,
+                            "lore_bytes": assembled.lore_bytes,
                             "user_truncated": assembled.user_truncated,
                         },
                     )
