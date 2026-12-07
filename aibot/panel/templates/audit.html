@@ -4,8 +4,48 @@
 {% block content %}
 <div class="page-header">
   <div class="page-header-text">
-    <h1>Audit Log (last 100)</h1>
+    <h1>Audit Log (last {{ window_limit }})</h1>
   </div>
+</div>
+
+<form method="get" action="/audit" class="card filter-form" role="search" aria-label="Filter audit events">
+  <div class="filter-fields">
+    <div class="filter-field">
+      <label for="filter-action">Action</label>
+      <input type="text" id="filter-action" name="action" value="{{ action_filter }}" placeholder="e.g. feature.set">
+    </div>
+    <div class="filter-field">
+      <label for="filter-target">Target</label>
+      <input type="text" id="filter-target" name="target" value="{{ target_filter }}" placeholder="e.g. deadlock">
+    </div>
+    <div class="filter-actions">
+      <button type="submit" class="btn btn-primary">Search</button>
+      <a href="/audit" class="btn btn-secondary">Clear</a>
+    </div>
+  </div>
+</form>
+
+{% if load_error %}
+<div class="alert alert-error" role="alert">
+  <p>Audit log temporarily unavailable.</p>
+  <p><a href="{{ retry_url }}" class="btn btn-secondary">Retry</a></p>
+</div>
+{% else %}
+<div class="audit-toolbar">
+  <p class="audit-summary muted">Showing {{ show_start }}-{{ show_end }} of {{ filtered_count }} within the last {{ window_limit }} events</p>
+  <nav class="pagination" aria-label="Audit pagination">
+    {% if prev_url %}
+      <a href="{{ prev_url }}" class="btn btn-secondary">Prev</a>
+    {% else %}
+      <span class="btn btn-secondary" aria-disabled="true">Prev</span>
+    {% endif %}
+    <span class="pagination-status muted">Page {{ page }} of {{ total_pages }}</span>
+    {% if next_url %}
+      <a href="{{ next_url }}" class="btn btn-secondary">Next</a>
+    {% else %}
+      <span class="btn btn-secondary" aria-disabled="true">Next</span>
+    {% endif %}
+  </nav>
 </div>
 
 {% if rows %}
@@ -29,7 +69,12 @@
         <td data-label="Actor">{{ row.actor }}</td>
         <td data-label="Action"><code>{{ row.action }}</code></td>
         <td data-label="Target"><code>{{ row.target }}</code></td>
-        <td data-label="Change"><pre>{{ row.change_json }}</pre></td>
+        <td data-label="Change">
+          <details class="change-details">
+            <summary>View change<span class="visually-hidden"> for event {{ row.id }}</span></summary>
+            <pre>{{ row.change_json }}</pre>
+          </details>
+        </td>
       </tr>
       {% endfor %}
     </tbody>
@@ -37,7 +82,15 @@
 </div>
 {% else %}
 <div class="empty-state">
-  <p class="muted">No audit entries yet.</p>
+  {% if total_recent == 0 %}
+    <p class="muted">No audit events yet.</p>
+  {% elif has_filters %}
+    <p class="muted">No events match these filters.</p>
+    <p><a href="/audit" class="btn btn-secondary">Clear</a></p>
+  {% else %}
+    <p class="muted">No audit events yet.</p>
+  {% endif %}
 </div>
+{% endif %}
 {% endif %}
 {% endblock %}

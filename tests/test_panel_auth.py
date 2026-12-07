@@ -249,6 +249,81 @@ class TestSessionsCsrfAndThrottling(unittest.TestCase):
         )
         self.assertEqual(pruned, 1)
 
+    def test_validate_session_touch_false_skips_write_and_enforces_expiry(self) -> None:
+        token = create_session(self.conn, self.secret, now=self.t0)
+        initial_seen = self.conn.execute(
+            "SELECT last_seen_at FROM admin_sessions"
+        ).fetchone()["last_seen_at"]
+
+        sql_statements: list[str] = []
+        self.conn.set_trace_callback(sql_statements.append)
+        try:
+            # Polls with touch=False past SESSION_TOUCH_INTERVAL must not UPDATE last_seen_at.
+            for mins in (2, 30, 60, 119):
+                self.assertTrue(
+                    validate_session(
+                        self.conn,
+                        self.secret,
+                        token,
+                        now=self.t0 + timedelta(minutes=mins),
+                        touch=False,
+                    )
+                )
+            update_stmts = [s for s in sql_statements if "UPDATE" in s.upper()]
+            self.assertEqual(update_stmts, [])
+            seen_after_polls = self.conn.execute(
+                "SELECT last_seen_at FROM admin_sessions"
+            ).fetchone()["last_seen_at"]
+            self.assertEqual(seen_after_polls, initial_seen)
+        finally:
+            self.conn.set_trace_callback(None)
+
+        # Idle expiry still enforced when touch=False.
+        self.assertFalse(
+            validate_session(
+                self.conn,
+                self.secret,
+                token,
+                now=self.t0 + SESSION_IDLE_TTL,
+                touch=False,
+            )
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
+            0,
+        )
+
+        # Touching before idle expiry extends idle deadline; absolute expiry still enforced with touch=False.
+        token2 = create_session(self.conn, self.secret, now=self.t0)
+        for hour in range(1, 12):
+            self.assertTrue(
+                validate_session(
+                    self.conn,
+                    self.secret,
+                    token2,
+                    now=self.t0 + timedelta(hours=hour),
+                    touch=True,
+                )
+            )
+        self.assertTrue(
+            validate_session(
+                self.conn,
+                self.secret,
+                token2,
+                now=self.t0 + SESSION_TTL - timedelta(seconds=1),
+                touch=False,
+            )
+        )
+        self.assertFalse(
+            validate_session(
+                self.conn,
+                self.secret,
+                token2,
+                now=self.t0 + SESSION_TTL,
+                touch=False,
+            )
+        )
+
     def test_cookie_name_by_env(self) -> None:
         self.assertEqual(session_cookie_name("prod"), PROD_SESSION_COOKIE_NAME)
         self.assertEqual(session_cookie_name("prod"), "__Host-aibot_session")
