@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import html
 from html.parser import HTMLParser
 import io
 import json
@@ -45,6 +46,7 @@ from aibot.panel.auth import (
     PANEL_ACTOR,
     PROD_SESSION_COOKIE_NAME,
     SESSION_COOKIE_NAME,
+    SESSION_IDLE_TTL,
     SESSION_SECRET_CONFIG_KEY,
     SETUP_COOKIE_NAME,
     create_credential,
@@ -1213,9 +1215,14 @@ class TestPanelApp(unittest.TestCase):
 
         dash = self.client.get("/")
         self.assertEqual(dash.status_code, 200)
-        self.assertIn('<meta http-equiv="refresh" content="10">', dash.text)
+        self.assertNotIn('http-equiv="refresh"', dash.text.lower())
+        self.assertIn('id="status-refresh"', dash.text)
+        self.assertIn('id="status-updated"', dash.text)
+        self.assertIn("Updated ", dash.text)
         self.assertIn("badge-stale", dash.text)
         self.assertIn("stale", dash.text)
+        self.assertIn("987654321", dash.text)
+        self.assertIn("2.0.0", dash.text)
 
         # Fresh heartbeat clears stale badge.
         fresh_beat = (self.clock.current - timedelta(seconds=10)).isoformat()
@@ -1228,6 +1235,476 @@ class TestPanelApp(unittest.TestCase):
         self.assertFalse(api_fresh["heartbeat_stale"])
         dash_fresh = self.client.get("/")
         self.assertNotIn("badge-stale", dash_fresh.text)
+
+    def test_dashboard_live_targets_no_meta_refresh_and_js_contract(self) -> None:
+        self._login()
+
+        # Verify no page emits a meta refresh tag.
+        for path in ("/", "/features", "/persona", "/audit"):
+            with self.subTest(meta_refresh_check=path):
+                page = self.client.get(path)
+                self.assertEqual(page.status_code, 200)
+                self.assertNotIn('http-equiv="refresh"', page.text.lower())
+
+        dash = self.client.get("/")
+        self.assertEqual(dash.status_code, 200)
+
+        required_ids = [
+            "dashboard-live",
+            "status-heartbeat-age",
+            "status-heartbeat-badge",
+            "status-last-beat",
+            "status-gateway-badge",
+            "status-guild",
+            "status-command-count",
+            "status-last-reconcile",
+            "status-version",
+            "status-uptime",
+            "status-features-applied",
+            "status-features-pending",
+            "status-features-disabled",
+            "status-features-failed",
+            "status-updated",
+            "status-announce",
+            "status-refresh",
+        ]
+        for elem_id in required_ids:
+            with self.subTest(dashboard_id=elem_id):
+                self.assertIn(f'id="{elem_id}"', dash.text)
+
+        # Dedicated live region exists for state changes while the per-second Updated line stays outside any live region.
+        self.assertRegex(
+            dash.text,
+            r'<div[^>]+id="status-announce"[^>]+role="status"[^>]+aria-live="polite"',
+        )
+
+        class _LiveRegionChecker(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.live_depth = 0
+                self.updated_inside_live = False
+                self.updated_has_live_attr = False
+                self.announce_found = False
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                attr_map = dict(attrs)
+                is_live = bool(attr_map.get("aria-live") or attr_map.get("role") == "status")
+                if attr_map.get("id") == "status-announce" and attr_map.get("role") == "status" and attr_map.get("aria-live") == "polite":
+                    self.announce_found = True
+                if attr_map.get("id") == "status-updated":
+                    if self.live_depth > 0:
+                        self.updated_inside_live = True
+                    if is_live:
+                        self.updated_has_live_attr = True
+                if is_live:
+                    self.live_depth += 1
+
+            def handle_endtag(self, tag: str) -> None:
+                if self.live_depth > 0 and tag in ("div", "span", "p", "section"):
+                    self.live_depth -= 1
+
+        live_checker = _LiveRegionChecker()
+        live_checker.feed(dash.text)
+        self.assertTrue(live_checker.announce_found)
+        self.assertFalse(live_checker.updated_inside_live)
+        self.assertFalse(live_checker.updated_has_live_attr)
+
+        # Refresh control is a real link to "/" for no-JS fallback.
+        self.assertRegex(dash.text, r'<a[^>]+id="status-refresh"[^>]+href="/"')
+
+        # Server-side fallback values render cleanly when bot_status is absent.
+        self.assertIn("no heartbeat recorded", dash.text)
+        self.assertIn("Guild: not set", dash.text)
+        self.assertIn("Last reconcile: not yet", dash.text)
+        self.assertIn("Uptime: unknown", dash.text)
+
+        # app.js references every dashboard target id, never writes innerHTML, never uses
+        # location.assign or aria-busy, announces state transitions, bumps requestSeq when hidden,
+        # and sets X-Panel-Poll only for automatic (non-manual) polls.
+        app_js = self.client.get("/static/app.js")
+        self.assertEqual(app_js.status_code, 200)
+        for elem_id in required_ids:
+            with self.subTest(app_js_id=elem_id):
+                self.assertIn(f'"{elem_id}"', app_js.text)
+        self.assertNotIn("innerHTML", app_js.text)
+        self.assertNotIn("location.assign", app_js.text)
+        self.assertNotIn("aria-busy", app_js.text)
+        self.assertIn("Status updates paused, retrying", app_js.text)
+        self.assertIn("Status updates resumed", app_js.text)
+        self.assertIn("Session expired. ", app_js.text)
+        self.assertIn('"/login"', app_js.text)
+        self.assertRegex(
+            app_js.text,
+            r'if\s*\(\s*!isManual\s*\)\s*\{\s*headers\["X-Panel-Poll"\]\s*=\s*"1";\s*\}',
+        )
+        self.assertEqual(app_js.text.count("X-Panel-Poll"), 1)
+        self.assertRegex(
+            app_js.text,
+            r'refreshBtn\.addEventListener\("click"[\s\S]*?fetchStatus\(true\)',
+        )
+        self.assertRegex(
+            app_js.text,
+            r'if\s*\(\s*document\.hidden\s*\)\s*\{[\s\S]*?requestSeq\s*\+=\s*1;[\s\S]*?inFlight\s*=\s*false;',
+        )
+
+    def test_api_status_401_when_signed_out_and_poll_idle_expiry(self) -> None:
+        # Signed out (never logged in): /api/status returns 401 JSON with or without poll header.
+        for headers in ({}, {"X-Panel-Poll": "1"}):
+            with self.subTest(unauth_headers=headers):
+                resp = self.client.get("/api/status", headers=headers, follow_redirects=False)
+                self.assertEqual(resp.status_code, 401)
+                self.assertEqual(resp.json(), {"detail": "unauthorized"})
+
+        # Login then logout: /api/status returns 401 JSON again.
+        csrf = self._login()
+        self.assertEqual(self.client.get("/api/status").status_code, 200)
+        logout_resp = self.client.post(
+            "/logout",
+            data={"csrf_token": csrf},
+            follow_redirects=False,
+        )
+        self.assertEqual(logout_resp.status_code, 303)
+        for headers in ({}, {"X-Panel-Poll": "1"}):
+            with self.subTest(signed_out_headers=headers):
+                resp = self.client.get("/api/status", headers=headers, follow_redirects=False)
+                self.assertEqual(resp.status_code, 401)
+                self.assertEqual(resp.json(), {"detail": "unauthorized"})
+
+        # Polling with X-Panel-Poll: 1 for longer than idle timeout expires the session.
+        self._login()
+        initial_seen = self.conn.execute(
+            "SELECT last_seen_at FROM admin_sessions"
+        ).fetchone()["last_seen_at"]
+        for step_minutes in (30, 30, 30, 29):
+            self.clock.advance(minutes=step_minutes)
+            poll = self.client.get("/api/status", headers={"X-Panel-Poll": "1"})
+            self.assertEqual(poll.status_code, 200)
+            current_seen = self.conn.execute(
+                "SELECT last_seen_at FROM admin_sessions"
+            ).fetchone()["last_seen_at"]
+            self.assertEqual(current_seen, initial_seen)
+
+        # At 120 minutes (SESSION_IDLE_TTL) of poll-only traffic, the session expires.
+        self.clock.advance(minutes=1)
+        expired_poll = self.client.get("/api/status", headers={"X-Panel-Poll": "1"})
+        self.assertEqual(expired_poll.status_code, 401)
+        self.assertEqual(expired_poll.json(), {"detail": "unauthorized"})
+
+        # A manual fetch (no X-Panel-Poll header) before idle expiry keeps the session alive.
+        self._login()
+        fresh_seen = self.conn.execute(
+            "SELECT last_seen_at FROM admin_sessions"
+        ).fetchone()["last_seen_at"]
+        self.clock.advance(minutes=60)
+        self.assertEqual(
+            self.client.get("/api/status", headers={"X-Panel-Poll": "1"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT last_seen_at FROM admin_sessions").fetchone()["last_seen_at"],
+            fresh_seen,
+        )
+
+        # Manual fetch at +90m refreshes last_seen_at.
+        self.clock.advance(minutes=30)
+        manual = self.client.get("/api/status")
+        self.assertEqual(manual.status_code, 200)
+        refreshed_seen = self.conn.execute(
+            "SELECT last_seen_at FROM admin_sessions"
+        ).fetchone()["last_seen_at"]
+        self.assertNotEqual(refreshed_seen, fresh_seen)
+
+        # At +150m (past original 2h window, 60m after manual fetch), polls still succeed.
+        self.clock.advance(minutes=60)
+        self.assertEqual(
+            self.client.get("/api/status", headers={"X-Panel-Poll": "1"}).status_code,
+            200,
+        )
+
+        # At +210m (2h after the manual fetch), poll-only traffic expires the session.
+        self.clock.advance(minutes=60)
+        final_poll = self.client.get("/api/status", headers={"X-Panel-Poll": "1"})
+        self.assertEqual(final_poll.status_code, 401)
+        self.assertEqual(SESSION_IDLE_TTL, timedelta(hours=2))
+
+    def test_audit_filters_wildcards_empty_states_details_and_escaping(self) -> None:
+        # Unauthenticated requests with query params still redirect to /login.
+        unauth = self.client.get("/audit?action=feature.set&page=2", follow_redirects=False)
+        self.assertEqual(unauth.status_code, 303)
+        self.assertEqual(unauth.headers["location"], "/login")
+
+        self._login()
+
+        # Empty table renders "no audit events yet" even when filters are supplied.
+        for empty_params in ({}, {"action": "feature.set", "target": "deadlock"}):
+            with self.subTest(empty_params=empty_params):
+                empty_resp = self.client.get("/audit", params=empty_params)
+                self.assertEqual(empty_resp.status_code, 200)
+                self.assertIn("Showing 0-0 of 0 within the last 100 events", empty_resp.text)
+                self.assertIn("no audit events yet", empty_resp.text.lower())
+                self.assertNotIn("no events match these filters", empty_resp.text.lower())
+
+        seed_rows = [
+            ("2026-12-06T10:00:00+00:00", "admin", "feature.set", "deadlock", '{"desired":true}'),
+            ("2026-12-06T10:01:00+00:00", "admin", "feature.set", "welcome", '{"desired":false}'),
+            ("2026-12-06T10:02:00+00:00", "admin", "persona.save", "persona", '{"name":"Arky"}'),
+            ("2026-12-06T10:03:00+00:00", "admin", "rate_100%", "pct%target", '{"rate":100}'),
+            ("2026-12-06T10:04:00+00:00", "admin", "under_score", "a_b_target", '{"kind":"underscore"}'),
+            ("2026-12-06T10:05:00+00:00", "admin", "underXscore", "aXb_target", '{"kind":"letter"}'),
+            (
+                "2026-12-06T10:06:00+00:00",
+                "admin",
+                "xss.<script>alert(1)</script>",
+                "tgt<b>bold</b>",
+                '{"raw":"<script>evil()</script>"}',
+            ),
+        ]
+        with transaction(self.conn):
+            self.conn.executemany(
+                "INSERT INTO audit_log (at, actor, action, target, change_json) VALUES (?, ?, ?, ?, ?)",
+                seed_rows,
+            )
+
+        # GET /audit needs no CSRF token and puts change_json inside <details> with hidden event context.
+        all_resp = self.client.get("/audit")
+        self.assertEqual(all_resp.status_code, 200)
+        self.assertIn("Showing 1-7 of 7 within the last 100 events", all_resp.text)
+        self.assertRegex(
+            all_resp.text,
+            r'<details[^>]*>\s*<summary>View change<span class="visually-hidden"> for event \d+</span></summary>\s*<pre>',
+        )
+        # All HTML-sensitive values are escaped.
+        self.assertNotIn("<script>alert(1)</script>", all_resp.text)
+        self.assertNotIn("<script>evil()</script>", all_resp.text)
+        self.assertNotIn("tgt<b>bold</b>", all_resp.text)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", all_resp.text)
+
+        # Filter values containing '"' and '<' round-trip escaped in the form inputs.
+        escaped_filter = self.client.get(
+            "/audit",
+            params={"action": '"foo<bar>', "target": 'baz"<qux>'},
+        )
+        self.assertEqual(escaped_filter.status_code, 200)
+        self.assertNotIn('"foo<bar>', escaped_filter.text)
+        self.assertNotIn('baz"<qux>', escaped_filter.text)
+        self.assertIn('name="action" value="&#34;foo&lt;bar&gt;"', escaped_filter.text)
+        self.assertIn('name="target" value="baz&#34;&lt;qux&gt;"', escaped_filter.text)
+
+        # Filter by action (case-insensitive).
+        by_action = self.client.get("/audit", params={"action": "FEATURE.SET"})
+        self.assertEqual(by_action.status_code, 200)
+        self.assertIn("Showing 1-2 of 2 within the last 100 events", by_action.text)
+        self.assertIn("<code>deadlock</code>", by_action.text)
+        self.assertIn("<code>welcome</code>", by_action.text)
+        self.assertNotIn("<code>persona.save</code>", by_action.text)
+
+        # Filter by target (case-insensitive).
+        by_target = self.client.get("/audit", params={"target": "DeAdLoCk"})
+        self.assertEqual(by_target.status_code, 200)
+        self.assertIn("Showing 1-1 of 1 within the last 100 events", by_target.text)
+        self.assertIn("<code>deadlock</code>", by_target.text)
+        self.assertNotIn("<code>welcome</code>", by_target.text)
+
+        # Combined action + target filter.
+        combined = self.client.get("/audit", params={"action": "feature", "target": "wel"})
+        self.assertEqual(combined.status_code, 200)
+        self.assertIn("Showing 1-1 of 1 within the last 100 events", combined.text)
+        self.assertIn("<code>welcome</code>", combined.text)
+        self.assertNotIn("<code>deadlock</code>", combined.text)
+
+        # No-match filter renders filtered empty state with Clear link.
+        no_match = self.client.get("/audit", params={"action": "does.not.exist"})
+        self.assertEqual(no_match.status_code, 200)
+        self.assertIn("Showing 0-0 of 0 within the last 100 events", no_match.text)
+        self.assertIn("no events match these filters", no_match.text.lower())
+        self.assertIn('href="/audit"', no_match.text)
+
+        # Wildcard '%' is treated literally, matching only rows containing '%'.
+        pct = self.client.get("/audit", params={"action": "%"})
+        self.assertEqual(pct.status_code, 200)
+        self.assertIn("Showing 1-1 of 1 within the last 100 events", pct.text)
+        self.assertIn("<code>rate_100%</code>", pct.text)
+        self.assertNotIn("<code>feature.set</code>", pct.text)
+
+        # Wildcard '_' is treated literally, not matching 'underXscore'.
+        underscore = self.client.get("/audit", params={"action": "under_score"})
+        self.assertEqual(underscore.status_code, 200)
+        self.assertIn("Showing 1-1 of 1 within the last 100 events", underscore.text)
+        self.assertIn("<code>under_score</code>", underscore.text)
+        self.assertNotIn("<code>underXscore</code>", underscore.text)
+
+    def test_audit_pagination_clamping_window_and_filter_links(self) -> None:
+        self._login()
+
+        # Seed 100 rows: rows 1..60 have action='alpha.event'/target='svc-a', rows 61..100 have action='beta.event'/target='svc-b'.
+        rows = []
+        for idx in range(1, 101):
+            action = "alpha.event" if idx <= 60 else "beta.event"
+            target = "svc-a" if idx <= 60 else "svc-b"
+            rows.append(
+                (
+                    f"2026-12-06T12:00:{idx % 60:02d}+00:00",
+                    "admin",
+                    action,
+                    target,
+                    json.dumps({"seq": idx}),
+                )
+            )
+        with transaction(self.conn):
+            self.conn.executemany(
+                "INSERT INTO audit_log (at, actor, action, target, change_json) VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
+
+        # 100 rows -> 4 pages of 25 ordered by id DESC.
+        p1 = self.client.get("/audit")
+        self.assertEqual(p1.status_code, 200)
+        self.assertIn("Showing 1-25 of 100 within the last 100 events", p1.text)
+        self.assertIn("Page 1 of 4", p1.text)
+        self.assertIn("{&#34;seq&#34;: 100}", p1.text)
+        self.assertIn("{&#34;seq&#34;: 76}", p1.text)
+        self.assertNotIn("{&#34;seq&#34;: 75}", p1.text)
+
+        # Page 2 shows rows 26-50 (seq 75 down to 51).
+        p2 = self.client.get("/audit", params={"page": "2"})
+        self.assertEqual(p2.status_code, 200)
+        self.assertIn("Showing 26-50 of 100 within the last 100 events", p2.text)
+        self.assertIn("Page 2 of 4", p2.text)
+        self.assertIn("{&#34;seq&#34;: 75}", p2.text)
+        self.assertIn("{&#34;seq&#34;: 51}", p2.text)
+        self.assertNotIn("{&#34;seq&#34;: 76}", p2.text)
+        self.assertNotIn("{&#34;seq&#34;: 50}", p2.text)
+
+        # Page 0 clamps to page 1.
+        p0 = self.client.get("/audit", params={"page": "0"})
+        self.assertEqual(p0.status_code, 200)
+        self.assertIn("Showing 1-25 of 100 within the last 100 events", p0.text)
+        self.assertIn("Page 1 of 4", p0.text)
+
+        # Page 999 clamps to last page (4).
+        p999 = self.client.get("/audit", params={"page": "999"})
+        self.assertEqual(p999.status_code, 200)
+        self.assertIn("Showing 76-100 of 100 within the last 100 events", p999.text)
+        self.assertIn("Page 4 of 4", p999.text)
+        self.assertIn("{&#34;seq&#34;: 25}", p999.text)
+        self.assertIn("{&#34;seq&#34;: 1}", p999.text)
+
+        # Non-numeric, negative, and very long (>4300 digit) page values fall back / clamp cleanly.
+        for bad_page in ("abc", "1.5", "", "NaN", "-1", "-999", "9" * 5000, "-" + "9" * 5000):
+            with self.subTest(bad_page=bad_page[:20]):
+                pbad = self.client.get("/audit", params={"page": bad_page})
+                self.assertEqual(pbad.status_code, 200)
+                self.assertIn("Page 1 of 4", pbad.text)
+                self.assertIn("Showing 1-25 of 100 within the last 100 events", pbad.text)
+
+        # Very large valid numeric page value clamps to the last page.
+        huge_page = self.client.get("/audit", params={"page": "9" * 100})
+        self.assertEqual(huge_page.status_code, 200)
+        self.assertIn("Page 4 of 4", huge_page.text)
+        self.assertIn("Showing 76-100 of 100 within the last 100 events", huge_page.text)
+
+        # Filtered pagination: 60 alpha.event rows -> 3 pages, Prev/Next preserve action and target.
+        fp2 = self.client.get(
+            "/audit",
+            params={"action": "alpha.event", "target": "svc-a", "page": "2"},
+        )
+        self.assertEqual(fp2.status_code, 200)
+        self.assertIn("Showing 26-50 of 60 within the last 100 events", fp2.text)
+        self.assertIn("Page 2 of 3", fp2.text)
+        self.assertIn('href="/audit?action=alpha.event&amp;target=svc-a&amp;page=1"', fp2.text)
+        self.assertIn('href="/audit?action=alpha.event&amp;target=svc-a&amp;page=3"', fp2.text)
+
+        # Adding 10 newer rows pushes the oldest 10 rows outside the 100-row window.
+        with transaction(self.conn):
+            self.conn.executemany(
+                "INSERT INTO audit_log (at, actor, action, target, change_json) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        "2026-12-06T12:05:00+00:00",
+                        "admin",
+                        "gamma.event",
+                        "svc-g",
+                        json.dumps({"seq": 100 + i}),
+                    )
+                    for i in range(1, 11)
+                ],
+            )
+        windowed = self.client.get("/audit", params={"action": "alpha.event"})
+        self.assertEqual(windowed.status_code, 200)
+        # Rows 1..10 (alpha.event) fell outside the newest 100 rows, leaving 50 alpha.event rows.
+        self.assertIn("Showing 1-25 of 50 within the last 100 events", windowed.text)
+        self.assertIn("Page 1 of 2", windowed.text)
+
+        # Special query characters '&' and '#' survive pagination links intact.
+        with transaction(self.conn):
+            self.conn.executemany(
+                "INSERT INTO audit_log (at, actor, action, target, change_json) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        "2026-12-06T12:06:00+00:00",
+                        "admin",
+                        "feat&a#1",
+                        "tgt&b#2",
+                        json.dumps({"special_seq": i}),
+                    )
+                    for i in range(1, 31)
+                ],
+            )
+        sp1 = self.client.get("/audit", params={"action": "feat&a#1", "target": "tgt&b#2"})
+        self.assertEqual(sp1.status_code, 200)
+        self.assertIn("Showing 1-25 of 30 within the last 100 events", sp1.text)
+        self.assertIn("Page 1 of 2", sp1.text)
+        next_match = re.search(r'<a href="([^"]+)" class="btn btn-secondary">Next</a>', sp1.text)
+        self.assertIsNotNone(next_match)
+        assert next_match is not None
+        next_href = html.unescape(next_match.group(1))
+        self.assertIn("%26", next_href)
+        self.assertIn("%23", next_href)
+        self.assertNotIn("#", next_href)
+
+        sp2 = self.client.get(next_href)
+        self.assertEqual(sp2.status_code, 200)
+        self.assertIn("Showing 26-30 of 30 within the last 100 events", sp2.text)
+        self.assertIn("Page 2 of 2", sp2.text)
+        self.assertIn('name="action" value="feat&amp;a#1"', sp2.text)
+        self.assertIn('name="target" value="tgt&amp;b#2"', sp2.text)
+        prev_match = re.search(r'<a href="([^"]+)" class="btn btn-secondary">Prev</a>', sp2.text)
+        self.assertIsNotNone(prev_match)
+        assert prev_match is not None
+        prev_href = html.unescape(prev_match.group(1))
+        self.assertNotIn("#", prev_href)
+        sp1_back = self.client.get(prev_href)
+        self.assertEqual(sp1_back.status_code, 200)
+        self.assertIn("Page 1 of 2", sp1_back.text)
+
+    def test_audit_busy_db_returns_503_with_retry_link(self) -> None:
+        import aibot.panel.app as app_mod
+
+        self._login()
+        with mock.patch.object(
+            app_mod,
+            "_query_audit_page",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            plain = self.client.get("/audit")
+            self.assertEqual(plain.status_code, 503)
+            self.assertIn("Audit log temporarily unavailable", plain.text)
+            self.assertIn('href="/audit"', plain.text)
+            self.assertIn(">Retry</a>", plain.text)
+            self.assertNotIn("Traceback", plain.text)
+
+            filtered = self.client.get(
+                "/audit",
+                params={"action": "feature.set", "target": "deadlock", "page": "2"},
+            )
+            self.assertEqual(filtered.status_code, 503)
+            self.assertIn("Audit log temporarily unavailable", filtered.text)
+            self.assertIn(
+                'href="/audit?action=feature.set&amp;target=deadlock&amp;page=2"',
+                filtered.text,
+            )
+            self.assertIn(">Retry</a>", filtered.text)
+            self.assertNotIn("Traceback", filtered.text)
 
     def test_healthz_read_only_200_and_503_when_missing_or_behind(self) -> None:
         resp = self.client.get("/healthz")

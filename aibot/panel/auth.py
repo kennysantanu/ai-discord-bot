@@ -520,8 +520,13 @@ def validate_session(
     token: str | None,
     *,
     now: datetime | None = None,
+    touch: bool = True,
 ) -> bool:
-    """Validate a session token against absolute and idle expiry, throttling ``last_seen_at`` writes."""
+    """Validate a session token against absolute and idle expiry, throttling ``last_seen_at`` writes.
+
+    When ``touch=False``, skip updating ``last_seen_at`` while still enforcing absolute
+    and idle expiry against the stored timestamps.
+    """
     if not token or not isinstance(token, str):
         return False
 
@@ -545,7 +550,7 @@ def validate_session(
         return False
 
     assert last_seen is not None
-    if current - last_seen >= SESSION_TOUCH_INTERVAL:
+    if touch and current - last_seen >= SESSION_TOUCH_INTERVAL:
         with transaction(conn):
             conn.execute(
                 "UPDATE admin_sessions SET last_seen_at = ? WHERE token_hash = ?",

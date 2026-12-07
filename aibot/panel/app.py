@@ -16,6 +16,7 @@ import sqlite3
 import threading
 import time
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
@@ -73,6 +74,8 @@ APP_JS_PATH = PANEL_DIR / "static" / "app.js"
 PANEL_BUSY_TIMEOUT_MS = 1000
 MAX_BODY_BYTES = 512 * 1024
 HEARTBEAT_STALE_SECONDS = 90.0
+AUDIT_WINDOW_LIMIT = 100
+AUDIT_PAGE_SIZE = 25
 
 MAX_PERSONA_NAME_BYTES = 64
 MAX_PERSONA_PROMPT_BYTES = 20000
@@ -146,6 +149,124 @@ def _format_uptime(seconds: float | None) -> str:
     return " ".join(parts)
 
 
+def _format_heartbeat_age(seconds: float | None) -> str:
+    if seconds is None:
+        return "none"
+    return f"{_format_uptime(seconds)} ago"
+
+
+def _escape_like(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+
+
+def _parse_page_param(raw: str | None) -> int:
+    if raw is None:
+        return 1
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return 1
+
+
+def _audit_page_url(page_num: int, action: str, target: str) -> str:
+    params: list[tuple[str, str]] = []
+    if action:
+        params.append(("action", action))
+    if target:
+        params.append(("target", target))
+    params.append(("page", str(page_num)))
+    return f"/audit?{urlencode(params)}"
+
+
+def _query_audit_page(
+    conn: sqlite3.Connection,
+    *,
+    action: str,
+    target: str,
+    requested_page: int,
+) -> dict[str, Any]:
+    where_clauses: list[str] = []
+    filter_params: list[Any] = []
+    if action:
+        where_clauses.append("LOWER(action) LIKE LOWER(?) ESCAPE '\\'")
+        filter_params.append(f"%{_escape_like(action)}%")
+    if target:
+        where_clauses.append("LOWER(target) LIKE LOWER(?) ESCAPE '\\'")
+        filter_params.append(f"%{_escape_like(target)}%")
+
+    where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    cte_sql = (
+        "WITH recent AS ("
+        "SELECT id, at, actor, action, target, change_json "
+        "FROM audit_log ORDER BY id DESC LIMIT ?"
+        ") "
+    )
+
+    total_recent = int(
+        conn.execute(cte_sql + "SELECT COUNT(*) FROM recent", (AUDIT_WINDOW_LIMIT,)).fetchone()[0]
+    )
+    filtered_count = int(
+        conn.execute(
+            cte_sql + "SELECT COUNT(*) FROM recent" + where_sql,
+            (AUDIT_WINDOW_LIMIT, *filter_params),
+        ).fetchone()[0]
+    )
+
+    total_pages = max(1, (filtered_count + AUDIT_PAGE_SIZE - 1) // AUDIT_PAGE_SIZE)
+    page = max(1, min(requested_page, total_pages))
+    offset = (page - 1) * AUDIT_PAGE_SIZE
+
+    rows = conn.execute(
+        cte_sql
+        + "SELECT id, at, actor, action, target, change_json FROM recent"
+        + where_sql
+        + " ORDER BY id DESC LIMIT ? OFFSET ?",
+        (AUDIT_WINDOW_LIMIT, *filter_params, AUDIT_PAGE_SIZE, offset),
+    ).fetchall()
+
+    entries = [
+        {
+            "id": int(r["id"]),
+            "at": r["at"],
+            "actor": r["actor"],
+            "action": r["action"],
+            "target": r["target"],
+            "change_json": r["change_json"],
+        }
+        for r in rows
+    ]
+
+    if entries:
+        show_start = offset + 1
+        show_end = offset + len(entries)
+    else:
+        show_start = 0
+        show_end = 0
+
+    prev_url = _audit_page_url(page - 1, action, target) if page > 1 else None
+    next_url = _audit_page_url(page + 1, action, target) if page < total_pages else None
+
+    return {
+        "rows": entries,
+        "action_filter": action,
+        "target_filter": target,
+        "has_filters": bool(action or target),
+        "total_recent": total_recent,
+        "filtered_count": filtered_count,
+        "page": page,
+        "total_pages": total_pages,
+        "show_start": show_start,
+        "show_end": show_end,
+        "window_limit": AUDIT_WINDOW_LIMIT,
+        "prev_url": prev_url,
+        "next_url": next_url,
+    }
+
+
 def _parse_cookies(scope: dict[str, Any]) -> dict[str, str]:
     cookies: dict[str, str] = {}
     for raw_name, raw_value in scope.get("headers", ()):
@@ -158,6 +279,13 @@ def _parse_cookies(scope: dict[str, Any]) -> dict[str, str]:
             for key, morsel in jar.items():
                 cookies[key] = morsel.value
     return cookies
+
+
+def _is_poll_request(scope: dict[str, Any]) -> bool:
+    for raw_name, raw_value in scope.get("headers", ()):
+        if raw_name.lower() == b"x-panel-poll" and raw_value.strip() == b"1":
+            return True
+    return False
 
 
 def _build_status_payload(
@@ -534,9 +662,16 @@ class _AuthMiddleware:
         cookies = _parse_cookies(scope)
         token = cookies.get(self.cookie_name)
         now = self.now_fn()
+        touch_session = not _is_poll_request(scope)
         try:
             with self.db_lock:
-                valid = validate_session(self.conn, self.session_secret, token, now=now)
+                valid = validate_session(
+                    self.conn,
+                    self.session_secret,
+                    token,
+                    now=now,
+                    touch=touch_session,
+                )
         except sqlite3.OperationalError:
             if path.startswith("/api/"):
                 err_resp = JSONResponse(
@@ -651,12 +786,10 @@ def create_app(
         request: Request,
         *,
         authenticated: bool = True,
-        auto_refresh: bool = False,
         **extra: Any,
     ) -> dict[str, Any]:
         ctx: dict[str, Any] = {
             "authenticated": authenticated,
-            "auto_refresh": auto_refresh,
             "csrf_token": getattr(request.state, "csrf_token", ""),
         }
         ctx.update(extra)
@@ -1031,9 +1164,10 @@ def create_app(
             "dashboard.html",
             _template_ctx(
                 request,
-                auto_refresh=True,
                 status=status,
+                heartbeat_age_display=_format_heartbeat_age(status["heartbeat_age_seconds"]),
                 uptime_display=_format_uptime(status["uptime_seconds"]),
+                updated_display=now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
                 needs_setup=setup_needed,
             ),
         )
@@ -1289,26 +1423,51 @@ def create_app(
 
     @app.get("/audit")
     async def audit_get(request: Request) -> Response:
-        with db_lock:
-            rows = active_conn.execute(
-                "SELECT id, at, actor, action, target, change_json "
-                "FROM audit_log ORDER BY id DESC LIMIT 100"
-            ).fetchall()
-            audit_entries = [
-                {
-                    "id": int(r["id"]),
-                    "at": r["at"],
-                    "actor": r["actor"],
-                    "action": r["action"],
-                    "target": r["target"],
-                    "change_json": r["change_json"],
-                }
-                for r in rows
-            ]
+        action_filter = request.query_params.get("action", "").strip()
+        target_filter = request.query_params.get("target", "").strip()
+        requested_page = _parse_page_param(request.query_params.get("page"))
+        try:
+            with db_lock:
+                audit_ctx = _query_audit_page(
+                    active_conn,
+                    action=action_filter,
+                    target=target_filter,
+                    requested_page=requested_page,
+                )
+        except sqlite3.OperationalError:
+            retry_page = max(1, min(requested_page, AUDIT_WINDOW_LIMIT))
+            retry_url = (
+                _audit_page_url(retry_page, action_filter, target_filter)
+                if (action_filter or target_filter or retry_page > 1)
+                else "/audit"
+            )
+            return templates.TemplateResponse(
+                request,
+                "audit.html",
+                _template_ctx(
+                    request,
+                    load_error=True,
+                    retry_url=retry_url,
+                    rows=[],
+                    action_filter=action_filter,
+                    target_filter=target_filter,
+                    has_filters=bool(action_filter or target_filter),
+                    total_recent=0,
+                    filtered_count=0,
+                    page=1,
+                    total_pages=1,
+                    show_start=0,
+                    show_end=0,
+                    window_limit=AUDIT_WINDOW_LIMIT,
+                    prev_url=None,
+                    next_url=None,
+                ),
+                status_code=503,
+            )
         return templates.TemplateResponse(
             request,
             "audit.html",
-            _template_ctx(request, rows=audit_entries),
+            _template_ctx(request, load_error=False, retry_url="/audit", **audit_ctx),
         )
 
     return app

@@ -2,11 +2,17 @@
 {% block title %}Dashboard | Bot Admin{% endblock %}
 {% block page_title %}Dashboard{% endblock %}
 {% block content %}
+<div id="dashboard-live" data-dashboard-live data-status-url="/api/status">
 <div class="page-header">
   <div class="page-header-text">
     <h1>Dashboard</h1>
   </div>
+  <div class="page-header-actions">
+    <span id="status-updated" class="status-updated">Updated {{ updated_display }}</span>
+    <a id="status-refresh" href="/" class="btn btn-secondary">Refresh</a>
+  </div>
 </div>
+<div id="status-announce" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
 
 {% if needs_setup %}
 <div class="alert alert-warn" role="alert">
@@ -18,42 +24,38 @@
   <div class="card">
     <div class="metric-label">Heartbeat</div>
     <div class="metric-value">
-      {% if status.heartbeat_age_seconds is not none %}
-        {{ status.heartbeat_age_seconds }}s ago
-      {% else %}
-        none
-      {% endif %}
+      <span id="status-heartbeat-age">{{ heartbeat_age_display }}</span>
       {% if status.heartbeat_stale %}
-        <span class="badge badge-stale">stale</span>
+        <span id="status-heartbeat-badge" class="badge badge-stale">stale</span>
       {% else %}
-        <span class="badge badge-ok">healthy</span>
+        <span id="status-heartbeat-badge" class="badge badge-ok">healthy</span>
       {% endif %}
     </div>
-    <div class="help">{{ status.last_beat_at or "no heartbeat recorded" }}</div>
+    <div id="status-last-beat" class="help">{{ status.last_beat_at or "no heartbeat recorded" }}</div>
   </div>
 
   <div class="card">
     <div class="metric-label">Gateway</div>
     <div class="metric-value">
       {% if status.gateway_connected %}
-        <span class="badge badge-ok">connected</span>
+        <span id="status-gateway-badge" class="badge badge-ok">connected</span>
       {% else %}
-        <span class="badge badge-disabled">disconnected</span>
+        <span id="status-gateway-badge" class="badge badge-disabled">disconnected</span>
       {% endif %}
     </div>
-    <div class="help">Guild: {{ status.guild_id or "not set" }}</div>
+    <div id="status-guild" class="help">Guild: {{ status.guild_id or "not set" }}</div>
   </div>
 
   <div class="card">
     <div class="metric-label">Commands</div>
-    <div class="metric-value">{{ status.command_count }}</div>
-    <div class="help">Last reconcile: {{ status.last_reconcile_at or "not yet" }}</div>
+    <div id="status-command-count" class="metric-value">{{ status.command_count }}</div>
+    <div id="status-last-reconcile" class="help">Last reconcile: {{ status.last_reconcile_at or "not yet" }}</div>
   </div>
 
   <div class="card">
     <div class="metric-label">Version &amp; Uptime</div>
-    <div class="metric-value">{{ status.version or "unknown" }}</div>
-    <div class="help">Uptime: {{ uptime_display }}</div>
+    <div id="status-version" class="metric-value">{{ status.version or "unknown" }}</div>
+    <div id="status-uptime" class="help">Uptime: {{ uptime_display }}</div>
   </div>
 </div>
 
@@ -61,20 +63,21 @@
 <div class="metric-grid">
   <div class="card">
     <div class="metric-label">Applied</div>
-    <div class="metric-value">{{ status.feature_counts.applied }}</div>
+    <div id="status-features-applied" class="metric-value">{{ status.feature_counts.applied }}</div>
   </div>
   <div class="card">
     <div class="metric-label">Pending</div>
-    <div class="metric-value">{{ status.feature_counts.pending }}</div>
+    <div id="status-features-pending" class="metric-value">{{ status.feature_counts.pending }}</div>
   </div>
   <div class="card">
     <div class="metric-label">Disabled</div>
-    <div class="metric-value">{{ status.feature_counts.disabled }}</div>
+    <div id="status-features-disabled" class="metric-value">{{ status.feature_counts.disabled }}</div>
   </div>
   <div class="card">
     <div class="metric-label">Failed</div>
-    <div class="metric-value">{{ status.feature_counts.failed }}</div>
+    <div id="status-features-failed" class="metric-value">{{ status.feature_counts.failed }}</div>
   </div>
+</div>
 </div>
 
 <h2>Recent Audit Events</h2>
