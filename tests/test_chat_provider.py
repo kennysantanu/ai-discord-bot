@@ -19,8 +19,8 @@ try:
     from aiohttp import web
     from aiohttp.abc import AbstractResolver
     from aibot.core.chat_provider import (
-        ChatProvider, ChatProviderError, MAX_RESPONSE_BYTES, PROBE_PROMPT, SYSTEM_INSTRUCTION,
-        _ValidatedResolver,
+        ChatMessage, ChatProvider, ChatProviderError, MAX_MESSAGE_BYTES, MAX_RESPONSE_BYTES,
+        PROBE_PROMPT, SYSTEM_INSTRUCTION, _ValidatedResolver, build_mention_messages,
     )
     HAS_AIOHTTP = True
 except ModuleNotFoundError:
@@ -44,6 +44,10 @@ class ControlledResolver(AbstractResolver):
 
     async def close(self) -> None:
         pass
+
+
+def _msg(text: str = "hi") -> list[ChatMessage]:
+    return [ChatMessage("user", text)]
 
 
 @unittest.skipUnless(HAS_AIOHTTP, "aiohttp is not installed")
@@ -111,7 +115,9 @@ class TestChatProvider(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_connector_uses_validated_address_and_fixed_request_shape(self) -> None:
         with mock.patch.dict("os.environ", {"HTTP_PROXY": "http://unreachable.invalid:1"}):
-            result = await self.provider.complete(self.base, "test-model", None, "current text")
+            result = await self.provider.complete(
+                self.base, "test-model", None, build_mention_messages("current text"),
+            )
         self.assertEqual(result, "hello @everyone <@123>")
         self.assertEqual(self.resolver.calls, [("arky.test", self.port)])
         self.assertEqual(len(self.requests), 1)
@@ -174,9 +180,9 @@ class TestChatProvider(unittest.IsolatedAsyncioTestCase):
             try:
                 with mock.patch.object(aiohttp.TCPConnector, "_get_ssl_context", return_value=client_tls):
                     with mock.patch.object(aiohttp.TCPConnector, "_wrap_create_connection", connect_owned_fixture):
-                        self.assertEqual(await provider.complete("https://arky.test:8443/v1", "m", None, "hi"), "tls ok")
+                        self.assertEqual(await provider.complete("https://arky.test:8443/v1", "m", None, _msg()), "tls ok")
                         with self.assertRaises(ChatProviderError):
-                            await provider.complete("https://wrong.test:8443/v1", "m", None, "hi")
+                            await provider.complete("https://wrong.test:8443/v1", "m", None, _msg())
                 self.assertEqual(len(self.requests), 1)
                 self.assertTrue(client_tls.check_hostname)
                 self.assertEqual(client_tls.verify_mode, ssl.CERT_REQUIRED)
@@ -187,20 +193,28 @@ class TestChatProvider(unittest.IsolatedAsyncioTestCase):
     async def test_probe_uses_same_transport_and_fixed_nonprivate_prompt(self) -> None:
         await self.provider.probe(self.base, "probe-model", None)
         self.assertEqual(len(self.requests), 1)
-        self.assertEqual(self.requests[0]["json"]["messages"][1], {"role": "user", "content": PROBE_PROMPT})
+        self.assertEqual(self.requests[0]["json"], {
+            "model": "probe-model",
+            "messages": [
+                {"role": "system", "content": SYSTEM_INSTRUCTION},
+                {"role": "user", "content": PROBE_PROMPT},
+            ],
+            "stream": False,
+            "max_tokens": 512,
+        })
 
     async def test_every_call_resolves_again_and_rebinding_is_rejected(self) -> None:
-        await self.provider.complete(self.base, "m", None, "first")
+        await self.provider.complete(self.base, "m", None, _msg("first"))
         self.resolver.addresses = ("127.0.0.2",)
         with self.assertRaises(ChatProviderError):
-            await self.provider.complete(self.base, "m", None, "second")
+            await self.provider.complete(self.base, "m", None, _msg("second"))
         self.assertEqual(len(self.resolver.calls), 2)
         self.assertEqual(len(self.requests), 1)
 
     async def test_mixed_local_dns_answers_fail_before_any_connection(self) -> None:
         self.resolver.addresses = ("127.0.0.1", "127.0.0.2")
         with self.assertRaises(ChatProviderError):
-            await self.provider.complete(self.base, "m", None, "hello")
+            await self.provider.complete(self.base, "m", None, _msg("hello"))
         self.assertEqual(self.requests, [])
 
     async def test_local_http_requires_exact_origin_and_rejects_all_credentials(self) -> None:
@@ -213,7 +227,7 @@ class TestChatProvider(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(url=url, has_key=key is not None):
                 with self.assertRaises(ChatProviderError) as cm:
-                    await self.provider.complete(url, "m", key, "hello")
+                    await self.provider.complete(url, "m", key, _msg("hello"))
                 self.assertNotIn("CANDIDATE_KEY", str(cm.exception))
         self.assertEqual(self.resolver.calls, [])
         self.assertEqual(self.requests, [])
@@ -227,7 +241,7 @@ class TestChatProvider(unittest.IsolatedAsyncioTestCase):
         provider = ChatProvider(config, resolver=self.resolver)
         try:
             with self.assertRaises(ChatProviderError):
-                await provider.complete(literal_origin + "/v1", "m", None, "hi")
+                await provider.complete(literal_origin + "/v1", "m", None, _msg())
             self.assertEqual(self.requests, [])
             self.assertEqual(self.resolver.calls, [])
         finally:
@@ -241,7 +255,7 @@ class TestChatProvider(unittest.IsolatedAsyncioTestCase):
         )
         provider = ChatProvider(config, resolver=self.resolver)
         try:
-            self.assertEqual(await provider.complete(literal_origin + "/v1", "m", None, "hi"), "hello @everyone <@123>")
+            self.assertEqual(await provider.complete(literal_origin + "/v1", "m", None, _msg()), "hello @everyone <@123>")
             self.assertEqual(len(self.requests), 1)
             self.assertEqual(self.resolver.calls, [])
         finally:
@@ -255,20 +269,20 @@ class TestChatProvider(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(host=host):
                 with self.assertRaises(ChatProviderError):
-                    await self.provider.complete(f"https://{host}/v1", "m", Secret("CANDIDATE_KEY"), "hi")
+                    await self.provider.complete(f"https://{host}/v1", "m", Secret("CANDIDATE_KEY"), _msg())
         self.assertEqual(self.requests, [])
         self.assertEqual(self.resolver.calls, [])
 
     async def test_public_https_mixed_dns_rejected_before_connect(self) -> None:
         self.resolver.addresses = ("8.8.8.8", "127.0.0.1")
         with self.assertRaises(ChatProviderError):
-            await self.provider.complete(f"https://arky.test:{self.port}/v1", "m", Secret("CANDIDATE_KEY"), "hi")
+            await self.provider.complete(f"https://arky.test:{self.port}/v1", "m", Secret("CANDIDATE_KEY"), _msg())
         self.assertEqual(self.resolver.calls, [("arky.test", self.port)])
         self.assertEqual(self.requests, [])
 
     async def test_public_https_cannot_reuse_local_private_exception(self) -> None:
         with self.assertRaises(ChatProviderError):
-            await self.provider.complete(self.base.replace("http:", "https:"), "m", Secret("CANDIDATE_KEY"), "hi")
+            await self.provider.complete(self.base.replace("http:", "https:"), "m", Secret("CANDIDATE_KEY"), _msg())
         self.assertEqual(self.requests, [])
 
     async def test_url_syntax_rejected_without_network(self) -> None:
@@ -279,7 +293,7 @@ class TestChatProvider(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(url=url):
                 with self.assertRaises(ChatProviderError):
-                    await self.provider.complete(url, "m", None, "hi")
+                    await self.provider.complete(url, "m", None, _msg())
         self.assertEqual(self.resolver.calls, [])
 
     async def test_redirect_is_not_followed_and_status_body_is_not_disclosed(self) -> None:
@@ -287,7 +301,7 @@ class TestChatProvider(unittest.IsolatedAsyncioTestCase):
             self.mode = mode
             with self.subTest(mode=mode):
                 with self.assertRaises(ChatProviderError) as cm:
-                    await self.provider.complete(self.base, "m", None, "PRIVATE_PROMPT")
+                    await self.provider.complete(self.base, "m", None, _msg("PRIVATE_PROMPT"))
                 self.assertEqual(cm.exception.category, "upstream_status")
                 self.assertEqual(str(cm.exception), "Chat provider is unavailable.")
         self.assertEqual(len(self.requests), 2)
@@ -302,19 +316,19 @@ class TestChatProvider(unittest.IsolatedAsyncioTestCase):
             self.mode = mode
             with self.subTest(mode=mode):
                 with self.assertRaises(ChatProviderError) as cm:
-                    await self.provider.complete(self.base, "m", None, "hi")
+                    await self.provider.complete(self.base, "m", None, _msg())
                 self.assertEqual(cm.exception.category, category)
         self.mode = "long_output"
-        self.assertEqual(await self.provider.complete(self.base, "m", None, "hi"), "x" * 2000)
+        self.assertEqual(await self.provider.complete(self.base, "m", None, _msg()), "x" * 2000)
 
     async def test_deadline_and_capacity_are_bounded_without_retry(self) -> None:
         provider = ChatProvider(self.config, resolver=self.resolver, deadline=0.05, max_inflight=1)
         self.mode = "block"
-        task = asyncio.create_task(provider.complete(self.base, "m", None, "first"))
+        task = asyncio.create_task(provider.complete(self.base, "m", None, _msg("first")))
         try:
             await self.started.wait()
             with self.assertRaises(ChatProviderError) as capacity:
-                await provider.complete(self.base, "m", None, "second")
+                await provider.complete(self.base, "m", None, _msg("second"))
             self.assertEqual(capacity.exception.category, "capacity")
             with self.assertRaises(ChatProviderError) as timeout:
                 await task
@@ -322,21 +336,33 @@ class TestChatProvider(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.requests), 1)
             self.release.set()
             self.mode = "ok"
-            self.assertEqual(await provider.complete(self.base, "m", None, "third"), "hello @everyone <@123>")
+            self.assertEqual(await provider.complete(self.base, "m", None, _msg("third")), "hello @everyone <@123>")
             self.assertEqual(len(self.requests), 2)
         finally:
             self.release.set()
             await provider.close()
 
     async def test_bad_request_never_reaches_upstream_and_closed_transport_fails(self) -> None:
-        for model, text in (("", "hi"), ("m", ""), ("m", "x" * 4001), ("m\n", "hi")):
-            with self.assertRaises(ChatProviderError) as cm:
-                await self.provider.complete(self.base, model, None, text)
-            self.assertEqual(cm.exception.category, "invalid_request")
+        invalid_cases = (
+            ("", _msg()),
+            ("m\n", _msg()),
+            ("m", []),
+            ("m", ()),
+            ("m", "hi"),
+            ("m", [ChatMessage("tool", "hi")]),
+            ("m", [ChatMessage("user", "")]),
+            ("m", [ChatMessage("user", "   \n\t")]),
+            ("m", [ChatMessage("user", "x" * (MAX_MESSAGE_BYTES + 1))]),
+        )
+        for model, messages in invalid_cases:
+            with self.subTest(model=model, messages=messages):
+                with self.assertRaises(ChatProviderError) as cm:
+                    await self.provider.complete(self.base, model, None, messages)
+                self.assertEqual(cm.exception.category, "invalid_request")
         self.assertEqual(self.requests, [])
         await self.provider.close()
         with self.assertRaises(ChatProviderError) as cm:
-            await self.provider.complete(self.base, "m", None, "hi")
+            await self.provider.complete(self.base, "m", None, _msg())
         self.assertEqual(cm.exception.category, "transport_closed")
 
 
@@ -365,7 +391,7 @@ class TestChatProviderWithoutSockets(unittest.IsolatedAsyncioTestCase):
             for url in urls:
                 with self.subTest(url=url):
                     with self.assertRaises(ChatProviderError):
-                        await self.provider.complete(url, "m", Secret("CANDIDATE_KEY"), "hi")
+                        await self.provider.complete(url, "m", Secret("CANDIDATE_KEY"), _msg())
             connector.assert_not_called()
         self.assertEqual(self.resolver.calls, [])
 
@@ -381,8 +407,25 @@ class TestChatProviderWithoutSockets(unittest.IsolatedAsyncioTestCase):
             for url, key in cases:
                 with self.subTest(url=url):
                     with self.assertRaises(ChatProviderError) as cm:
-                        await self.provider.complete(url, "m", key, "hi")
+                        await self.provider.complete(url, "m", key, _msg())
                     self.assertNotIn("CANDIDATE_KEY", str(cm.exception))
+            connector.assert_not_called()
+
+    async def test_invalid_messages_rejected_before_connector(self) -> None:
+        cases = (
+            [],
+            (),
+            "hi",
+            [ChatMessage("tool", "hi")],
+            [ChatMessage("user", "   ")],
+            [ChatMessage("user", "x" * (MAX_MESSAGE_BYTES + 1))],
+        )
+        with mock.patch("aiohttp.TCPConnector") as connector:
+            for messages in cases:
+                with self.subTest(messages=messages):
+                    with self.assertRaises(ChatProviderError) as cm:
+                        await self.provider.complete("https://arky.test/v1", "m", None, messages)
+                    self.assertEqual(cm.exception.category, "invalid_request")
             connector.assert_not_called()
 
     async def test_real_connector_receives_validated_public_addresses_and_verified_sni(self) -> None:
@@ -395,7 +438,7 @@ class TestChatProviderWithoutSockets(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(aiohttp.TCPConnector, "_wrap_create_connection", intercept):
             with self.assertRaises(ChatProviderError) as cm:
-                await self.provider.complete("https://arky.test:8443/v1", "m", Secret("CANDIDATE_KEY"), "hi")
+                await self.provider.complete("https://arky.test:8443/v1", "m", Secret("CANDIDATE_KEY"), _msg())
         self.assertEqual(cm.exception.category, "transport_error")
         self.assertEqual(self.resolver.calls, [("arky.test", 8443)])
         self.assertEqual(len(seen), 1)
@@ -410,7 +453,7 @@ class TestChatProviderWithoutSockets(unittest.IsolatedAsyncioTestCase):
         self.resolver.addresses = ("8.8.8.8", "127.0.0.1")
         with mock.patch.object(aiohttp.TCPConnector, "_wrap_create_connection", new_callable=mock.AsyncMock) as connect:
             with self.assertRaises(ChatProviderError):
-                await self.provider.complete("https://arky.test/v1", "m", Secret("CANDIDATE_KEY"), "hi")
+                await self.provider.complete("https://arky.test/v1", "m", Secret("CANDIDATE_KEY"), _msg())
             connect.assert_not_called()
         self.assertEqual(self.resolver.calls, [("arky.test", 443)])
 
@@ -424,7 +467,7 @@ class TestChatProviderWithoutSockets(unittest.IsolatedAsyncioTestCase):
             with self.subTest(url=url, addresses=addresses):
                 with mock.patch.object(aiohttp.TCPConnector, "_wrap_create_connection", new_callable=mock.AsyncMock) as connect:
                     with self.assertRaises(ChatProviderError):
-                        await self.provider.complete(url, "m", None, "hi")
+                        await self.provider.complete(url, "m", None, _msg())
                     connect.assert_not_called()
 
     async def test_real_connector_revalidates_dns_each_call(self) -> None:
@@ -436,10 +479,10 @@ class TestChatProviderWithoutSockets(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(aiohttp.TCPConnector, "_wrap_create_connection", intercept):
             with self.assertRaises(ChatProviderError):
-                await self.provider.complete("http://arky.test:7777/v1", "m", None, "hi")
+                await self.provider.complete("http://arky.test:7777/v1", "m", None, _msg())
             self.resolver.addresses = ("127.0.0.2",)
             with self.assertRaises(ChatProviderError):
-                await self.provider.complete("http://arky.test:7777/v1", "m", None, "hi")
+                await self.provider.complete("http://arky.test:7777/v1", "m", None, _msg())
         self.assertEqual(len(self.resolver.calls), 2)
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0][0][4], ("127.0.0.1", 7777))
@@ -453,7 +496,7 @@ class TestChatProviderWithoutSockets(unittest.IsolatedAsyncioTestCase):
         try:
             with mock.patch.object(aiohttp.TCPConnector, "_wrap_create_connection", new_callable=mock.AsyncMock) as connect:
                 with self.assertRaises(ChatProviderError):
-                    await provider.complete("http://127.0.0.1:7777/v1", "m", None, "hi")
+                    await provider.complete("http://127.0.0.1:7777/v1", "m", None, _msg())
                 connect.assert_not_called()
             self.assertEqual(self.resolver.calls, [])
         finally:
@@ -530,7 +573,9 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
         self.patch.stop()
 
     async def test_auth_request_probe_and_limits(self) -> None:
-        result = await self.provider.complete("HTTPS://ARKY.TEST:443/v1/", "m", Secret("CANDIDATE_KEY"), "CURRENT_TEXT")
+        result = await self.provider.complete(
+            "HTTPS://ARKY.TEST:443/v1/", "m", Secret("CANDIDATE_KEY"), build_mention_messages("CURRENT_TEXT"),
+        )
         self.assertEqual(result, "hello")
         url, request = self.request_calls[0]
         self.assertEqual(url, "https://arky.test/v1/chat/completions")
@@ -543,10 +588,78 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.session_options[0]["trust_env"])
         self.assertFalse(self.session_options[0]["auto_decompress"])
         await self.provider.probe("https://arky.test/v1", "m", None)
-        self.assertEqual(self.request_calls[1][1]["json"]["messages"][1]["content"], PROBE_PROMPT)
+        self.assertEqual(self.request_calls[1][1]["json"], {
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": SYSTEM_INSTRUCTION},
+                {"role": "user", "content": PROBE_PROMPT},
+            ],
+            "stream": False,
+            "max_tokens": 512,
+        })
         self.assertNotIn("Authorization", self.request_calls[1][1]["headers"])
         self.response = _FakeResponse(json.dumps({"choices": [{"message": {"content": "x" * 5000}}]}).encode())
-        self.assertEqual(await self.provider.complete("https://arky.test/v1", "m", None, "hi"), "x" * 2000)
+        self.assertEqual(await self.provider.complete("https://arky.test/v1", "m", None, _msg()), "x" * 2000)
+
+    async def test_mention_helper_caps_ascii_and_emoji_at_4000_code_points(self) -> None:
+        for char in ("a", "😀"):
+            with self.subTest(char=char):
+                exact = build_mention_messages(char * 4000)
+                capped = build_mention_messages(char * 4005)
+                self.assertEqual(exact, capped)
+                self.assertEqual(len(exact[1].content), 4000)
+                self.assertEqual(exact[1].content, char * 4000)
+                self.assertEqual(await self.provider.complete("https://arky.test/v1", "m", None, exact), "hello")
+                self.assertEqual(self.request_calls[-1][1]["json"], {
+                    "model": "m",
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_INSTRUCTION},
+                        {"role": "user", "content": char * 4000},
+                    ],
+                    "stream": False,
+                    "max_tokens": 512,
+                })
+
+    async def test_aggregate_utf8_content_byte_limit_and_all_roles(self) -> None:
+        accepted_cases = (
+            (
+                ChatMessage("system", "s" * 10000),
+                ChatMessage("assistant", "a" * 4576),
+                ChatMessage("user", "u" * 10000),
+            ),
+            [
+                ChatMessage("system", "😀" * 1000),
+                ChatMessage("user", "😀" * 5144),
+            ],
+        )
+        for messages in accepted_cases:
+            with self.subTest(case="accepted", count=len(messages)):
+                self.assertEqual(sum(len(m.content.encode("utf-8")) for m in messages), MAX_MESSAGE_BYTES)
+                self.assertEqual(await self.provider.complete("https://arky.test/v1", "m", None, messages), "hello")
+                self.assertEqual(
+                    self.request_calls[-1][1]["json"]["messages"],
+                    [{"role": m.role, "content": m.content} for m in messages],
+                )
+        dispatched = len(self.request_calls)
+        rejected_cases = (
+            [
+                ChatMessage("system", "s" * 10000),
+                ChatMessage("assistant", "a" * 4576),
+                ChatMessage("user", "u" * 10001),
+            ],
+            [
+                ChatMessage("system", "😀" * 1000),
+                ChatMessage("user", "😀" * 5144 + "x"),
+            ],
+        )
+        for messages in rejected_cases:
+            with self.subTest(case="rejected", count=len(messages)):
+                self.assertEqual(sum(len(m.content.encode("utf-8")) for m in messages), MAX_MESSAGE_BYTES + 1)
+                with self.assertRaises(ChatProviderError) as cm:
+                    await self.provider.complete("https://arky.test/v1", "m", None, messages)
+                self.assertEqual(cm.exception.category, "invalid_request")
+                self.assertEqual(str(cm.exception), "Chat provider is unavailable.")
+        self.assertEqual(len(self.request_calls), dispatched)
 
     async def test_failed_status_redirect_body_and_shapes_are_redacted(self) -> None:
         cases = [
@@ -563,7 +676,7 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
             self.response = response
             with self.subTest(category=category):
                 with self.assertRaises(ChatProviderError) as cm:
-                    await self.provider.complete("https://arky.test/v1", "m", Secret("CANDIDATE_KEY"), "PRIVATE_PROMPT")
+                    await self.provider.complete("https://arky.test/v1", "m", Secret("CANDIDATE_KEY"), _msg("PRIVATE_PROMPT"))
                 self.assertEqual(cm.exception.category, category)
                 self.assertEqual(str(cm.exception), "Chat provider is unavailable.")
         self.assertEqual(len(self.request_calls), len(cases))
@@ -572,32 +685,54 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
         release = asyncio.Event()
         self.response.wait = release
         provider = ChatProvider(self.config, resolver=ControlledResolver(), deadline=0.03, max_inflight=1)
-        first = asyncio.create_task(provider.complete("https://arky.test/v1", "m", None, "hi"))
+        first = asyncio.create_task(provider.complete("https://arky.test/v1", "m", None, _msg()))
         try:
             await self.started.wait()
             with self.assertRaises(ChatProviderError) as cm:
-                await provider.complete("https://arky.test/v1", "m", None, "hi")
+                await provider.complete("https://arky.test/v1", "m", None, _msg())
             self.assertEqual(cm.exception.category, "capacity")
             with self.assertRaises(ChatProviderError) as cm:
                 await first
             self.assertEqual(cm.exception.category, "deadline")
             self.assertEqual(len(self.request_calls), 1)
             release.set()
-            self.assertEqual(await provider.complete("https://arky.test/v1", "m", None, "hi"), "hello")
+            self.assertEqual(await provider.complete("https://arky.test/v1", "m", None, _msg()), "hello")
             self.assertEqual(len(self.request_calls), 2)
         finally:
             release.set()
             await provider.close()
 
     async def test_invalid_requests_and_closed_transport_never_send(self) -> None:
-        for model, text, key in (("", "hi", None), ("m", "", None), ("m", "x" * 4001, None), ("m\n", "hi", None), ("m", "hi", Secret("bad\nkey"))):
-            with self.assertRaises(ChatProviderError) as cm:
-                await self.provider.complete("https://arky.test/v1", model, key, text)
-            self.assertEqual(cm.exception.category, "invalid_request")
+        invalid_cases = (
+            ("", _msg(), None),
+            ("m\n", _msg(), None),
+            ("m", _msg(), Secret("bad\nkey")),
+            ("m", [], None),
+            ("m", (), None),
+            ("m", "hi", None),
+            ("m", None, None),
+            ("m", [{"role": "user", "content": "hi"}], None),
+            ("m", [ChatMessage("tool", "hi")], None),
+            ("m", [ChatMessage("developer", "hi")], None),
+            ("m", [ChatMessage("USER", "hi")], None),
+            ("m", [ChatMessage("", "hi")], None),
+            ("m", [ChatMessage("user", "")], None),
+            ("m", [ChatMessage("user", " \n\t ")], None),
+            ("m", [ChatMessage("system", SYSTEM_INSTRUCTION), ChatMessage("user", "   ")], None),
+            ("m", [ChatMessage("user", None)], None),
+            ("m", [ChatMessage("user", "\ud800")], None),
+            ("m", [ChatMessage("user", "x" * (MAX_MESSAGE_BYTES + 1))], None),
+        )
+        for model, messages, key in invalid_cases:
+            with self.subTest(model=model, messages=messages):
+                with self.assertRaises(ChatProviderError) as cm:
+                    await self.provider.complete("https://arky.test/v1", model, key, messages)
+                self.assertEqual(cm.exception.category, "invalid_request")
+                self.assertEqual(str(cm.exception), "Chat provider is unavailable.")
         self.assertEqual(self.request_calls, [])
         await self.provider.close()
         with self.assertRaises(ChatProviderError) as cm:
-            await self.provider.complete("https://arky.test/v1", "m", None, "hi")
+            await self.provider.complete("https://arky.test/v1", "m", None, _msg())
         self.assertEqual(cm.exception.category, "transport_closed")
 
 
