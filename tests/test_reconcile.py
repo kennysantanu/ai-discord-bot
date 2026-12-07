@@ -9,6 +9,9 @@ import sqlite3
 import unittest
 
 from aibot.bot.reconcile import (
+    LOAD_FAILURE_REASON,
+    SYNC_FAILURE_REASON,
+    UNLOAD_FAILURE_REASON,
     ReconcileResult,
     default_capabilities,
     reconcile_loop,
@@ -60,6 +63,7 @@ class _FakeBot:
         self.load_calls: list[str] = []
         self.unload_calls: list[str] = []
         self.fail_on_load: dict[str, Exception] = {}
+        self.fail_on_unload: dict[str, Exception] = {}
         self.on_load_hook: Callable[[str], None] | None = None
         self.tree = _FakeTree(self)
 
@@ -74,6 +78,9 @@ class _FakeBot:
 
     async def unload_extension(self, name: str) -> None:
         self.unload_calls.append(name)
+        exc = self.fail_on_unload.get(name)
+        if exc is not None:
+            raise exc
         self.loaded_extensions.discard(name)
 
 
@@ -202,17 +209,45 @@ class TestReconcile(unittest.IsolatedAsyncioTestCase):
         set_desired(self.conn, "beta", True, actor="admin", manifests=self.manifests)
         self.bot.fail_on_load["modules.beta.cog"] = RuntimeError("broken cog")
 
-        result = await reconcile_once(self.bot, self.conn, self.manifests, self.caps)
+        with self.assertLogs("aibot.bot.reconcile", level="ERROR") as cm:
+            result = await reconcile_once(self.bot, self.conn, self.manifests, self.caps)
 
         self.assertEqual(result.applied, ())
-        self.assertEqual(result.failed, (("beta", "RuntimeError: broken cog"),))
+        self.assertEqual(result.failed, (("beta", LOAD_FAILURE_REASON),))
         self.assertIn("modules.alpha.cog", self.bot.loaded_extensions)
         self.assertNotIn("modules.beta.cog", self.bot.loaded_extensions)
 
         beta = self._state("beta")
         self.assertEqual(beta.status, "failed")
         self.assertEqual(beta.applied_revision, 0)
-        self.assertEqual(beta.reason, "RuntimeError: broken cog")
+        self.assertEqual(beta.reason, LOAD_FAILURE_REASON)
+        self.assertNotIn("RuntimeError", beta.reason or "")
+        self.assertNotIn("broken cog", beta.reason or "")
+        self.assertTrue(
+            any(getattr(rec, "error", "") == "RuntimeError: broken cog" for rec in cm.records)
+        )
+
+    async def test_unload_exception_stores_fixed_reason_and_logs_exception(self) -> None:
+        await reconcile_once(self.bot, self.conn, self.manifests, self.caps)
+        set_desired(self.conn, "alpha", False, actor="admin", manifests=self.manifests)
+        self.bot.fail_on_unload["modules.alpha.cog"] = ValueError("secret unload failure")
+
+        with self.assertLogs("aibot.bot.reconcile", level="ERROR") as cm:
+            result = await reconcile_once(self.bot, self.conn, self.manifests, self.caps)
+
+        self.assertEqual(result.applied, ())
+        self.assertEqual(result.failed, (("alpha", UNLOAD_FAILURE_REASON),))
+        alpha = self._state("alpha")
+        self.assertEqual(alpha.status, "failed")
+        self.assertEqual(alpha.reason, UNLOAD_FAILURE_REASON)
+        self.assertNotIn("ValueError", alpha.reason or "")
+        self.assertNotIn("secret unload failure", alpha.reason or "")
+        self.assertTrue(
+            any(
+                getattr(rec, "error", "") == "ValueError: secret unload failure"
+                for rec in cm.records
+            )
+        )
 
     async def test_stale_revision_is_skipped(self) -> None:
         # First apply alpha at rev 0. Second pass should do nothing.
@@ -390,15 +425,22 @@ class TestReconcile(unittest.IsolatedAsyncioTestCase):
         clock = lambda: now
 
         self.bot.tree.sync_error = RuntimeError("discord 500")
-        first = await reconcile_once(
-            self.bot, self.conn, self.manifests, self.caps, monotonic=clock
-        )
+        with self.assertLogs("aibot.bot.reconcile", level="ERROR") as cm:
+            first = await reconcile_once(
+                self.bot, self.conn, self.manifests, self.caps, monotonic=clock
+            )
 
         self.assertEqual(first.applied, ())
-        self.assertEqual(first.failed, (("alpha", "RuntimeError: discord 500"),))
+        self.assertEqual(first.failed, (("alpha", SYNC_FAILURE_REASON),))
         self.assertIn("modules.alpha.cog", self.bot.loaded_extensions)
         self.assertEqual(self.bot.tree.sync_calls, [777])
         self.assertEqual(self._state("alpha").status, "failed")
+        self.assertEqual(self._state("alpha").reason, SYNC_FAILURE_REASON)
+        self.assertNotIn("RuntimeError", self._state("alpha").reason or "")
+        self.assertNotIn("discord 500", self._state("alpha").reason or "")
+        self.assertTrue(
+            any(getattr(rec, "error", "") == "RuntimeError: discord 500" for rec in cm.records)
+        )
 
         # Advance past 1s backoff and clear sync failure: retry must sync even though loaded.
         now += 2.0
@@ -430,11 +472,13 @@ class TestReconcile(unittest.IsolatedAsyncioTestCase):
 
         result = await reconcile_once(self.bot, self.conn, self.manifests, self.caps)
 
-        self.assertEqual(result.failed, (("beta", "RuntimeError: sync boom"),))
+        self.assertEqual(result.failed, (("beta", SYNC_FAILURE_REASON),))
         beta = self._state("beta")
         self.assertEqual(beta.revision, 2)
         self.assertEqual(beta.status, "failed")
         self.assertEqual(beta.applied_revision, 1)
+        self.assertEqual(beta.reason, SYNC_FAILURE_REASON)
+        self.assertNotIn("sync boom", beta.reason or "")
 
     async def test_sync_failure_only_marks_sync_dependent_rows_failed(self) -> None:
         mixed_manifests = (
@@ -493,8 +537,8 @@ class TestReconcile(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 result.failed,
                 (
-                    ("alpha", "RuntimeError: rate limited"),
-                    ("preloaded", "RuntimeError: rate limited"),
+                    ("alpha", SYNC_FAILURE_REASON),
+                    ("preloaded", SYNC_FAILURE_REASON),
                 ),
             )
             self.assertEqual(bot.load_calls, ["modules.alpha.cog"])
@@ -506,9 +550,9 @@ class TestReconcile(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(states["meta"].applied_revision, 0)
             self.assertIsNone(states["meta"].reason)
             self.assertEqual(states["preloaded"].status, "failed")
-            self.assertEqual(states["preloaded"].reason, "RuntimeError: rate limited")
+            self.assertEqual(states["preloaded"].reason, SYNC_FAILURE_REASON)
             self.assertEqual(states["alpha"].status, "failed")
-            self.assertEqual(states["alpha"].reason, "RuntimeError: rate limited")
+            self.assertEqual(states["alpha"].reason, SYNC_FAILURE_REASON)
         finally:
             conn.close()
 
@@ -517,7 +561,7 @@ class TestReconcile(unittest.IsolatedAsyncioTestCase):
         first = await reconcile_once(self.bot, self.conn, self.manifests, self.caps)
 
         self.assertEqual(first.applied, ())
-        self.assertEqual(first.failed, (("alpha", "RuntimeError: discord 500"),))
+        self.assertEqual(first.failed, (("alpha", SYNC_FAILURE_REASON),))
         self.assertIn("modules.alpha.cog", self.bot.loaded_extensions)
         self.assertEqual(self._state("alpha").status, "failed")
         self.assertEqual(self.bot.tree.sync_calls, [777])

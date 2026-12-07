@@ -27,6 +27,10 @@ class ToggleError(ValueError):
     """Raised when a requested feature toggle violates registry or capability rules."""
 
 
+class UnknownFeatureError(ToggleError):
+    """Raised when a requested feature key does not exist in the registry or database."""
+
+
 @dataclass(frozen=True)
 class Capabilities:
     has_llm: bool
@@ -181,7 +185,7 @@ def validate_toggle(
     states = {s.key: s for s in list_features(conn)}
 
     if key not in by_key or key not in states:
-        raise ToggleError(f"unknown feature: '{key}'")
+        raise UnknownFeatureError(f"unknown feature: '{key}'")
 
     manifest = by_key[key]
 
@@ -255,7 +259,7 @@ def set_desired(
 
     by_key = {m.key: m for m in manifests}
     if key not in by_key:
-        raise ToggleError(f"unknown feature: '{key}'")
+        raise UnknownFeatureError(f"unknown feature: '{key}'")
 
     with transaction(conn):
         row = conn.execute(
@@ -263,7 +267,7 @@ def set_desired(
             (key,),
         ).fetchone()
         if row is None:
-            raise ToggleError(f"unknown feature: '{key}'")
+            raise UnknownFeatureError(f"unknown feature: '{key}'")
 
         old_desired = bool(row["desired"])
         new_desired = bool(desired)
@@ -319,7 +323,7 @@ def toggle(
     manifest_tuple = tuple(manifests)
     by_key = {m.key: m for m in manifest_tuple}
     if key not in by_key:
-        raise ToggleError(f"unknown feature: '{key}'")
+        raise UnknownFeatureError(f"unknown feature: '{key}'")
 
     with transaction(conn):
         row = conn.execute(
@@ -327,7 +331,7 @@ def toggle(
             (key,),
         ).fetchone()
         if row is None:
-            raise ToggleError(f"unknown feature: '{key}'")
+            raise UnknownFeatureError(f"unknown feature: '{key}'")
         if bool(row["desired"]) == bool(desired):
             return int(row["revision"])
 

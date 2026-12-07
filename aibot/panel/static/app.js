@@ -574,3 +574,670 @@
     fetchStatus(false);
   }
 })();
+
+(function () {
+  "use strict";
+
+  var list = document.querySelector("[data-features-list]");
+  var announceEl = document.getElementById("features-announce");
+  if (
+    !list ||
+    !announceEl ||
+    typeof window.fetch !== "function" ||
+    typeof window.AbortController !== "function" ||
+    typeof window.URLSearchParams !== "function"
+  ) {
+    return;
+  }
+
+  var cards = list.querySelectorAll("[data-feature-card]");
+  if (!cards.length) {
+    return;
+  }
+  for (var c = 0; c < cards.length; c += 1) {
+    if (
+      !cards[c].querySelector("[data-feature-form]") ||
+      !cards[c].querySelector("[data-feature-switch]") ||
+      !cards[c].querySelector('input[name="csrf_token"]')
+    ) {
+      return;
+    }
+  }
+  var ALLOWED_STATUSES = {
+    applied: true,
+    pending: true,
+    disabled: true,
+    failed: true
+  };
+  var BADGE_CLASSES = [
+    "badge-applied",
+    "badge-pending",
+    "badge-disabled",
+    "badge-failed",
+    "badge-ok",
+    "badge-warn",
+    "badge-stale"
+  ];
+
+  function announce(message) {
+    announceEl.textContent = "";
+    announceEl.textContent = message;
+  }
+
+  function setStatusBadge(el, status) {
+    if (!el) {
+      return;
+    }
+    for (var i = 0; i < BADGE_CLASSES.length; i += 1) {
+      el.classList.remove(BADGE_CLASSES[i]);
+    }
+    var safeStatus = ALLOWED_STATUSES[status] ? status : "disabled";
+    el.classList.add("badge-" + safeStatus);
+    el.textContent = status || "unknown";
+  }
+
+  function syncSwitch(card, desired) {
+    var switchEl = card.querySelector("[data-feature-switch]");
+    var switchTextEl = card.querySelector("[data-feature-switch-text]");
+    var fallbackBtn = card.querySelector("[data-feature-fallback-btn]");
+    var desiredInput = card.querySelector('input[name="desired"]');
+    if (switchEl) {
+      switchEl.checked = desired;
+    }
+    if (switchTextEl) {
+      switchTextEl.textContent = desired ? "Enabled" : "Disabled";
+    }
+    if (fallbackBtn) {
+      fallbackBtn.textContent = desired ? "Disable" : "Enable";
+    }
+    if (desiredInput) {
+      desiredInput.value = desired ? "0" : "1";
+    }
+  }
+
+  function applyFeatureState(card, data) {
+    var statusEl = card.querySelector("[data-feature-status]");
+    var desiredEl = card.querySelector("[data-feature-desired]");
+    var appliedEl = card.querySelector("[data-feature-applied]");
+    var reasonWrap = card.querySelector("[data-feature-reason]");
+    var reasonText = card.querySelector("[data-feature-reason-text]");
+
+    var desired = Boolean(data.desired);
+    syncSwitch(card, desired);
+    setStatusBadge(statusEl, typeof data.status === "string" ? data.status : "unknown");
+    if (desiredEl) {
+      desiredEl.textContent =
+        (desired ? "enabled" : "disabled") + " (rev " + Number(data.revision || 0) + ")";
+    }
+    if (appliedEl) {
+      appliedEl.textContent = "rev " + Number(data.applied_revision || 0);
+    }
+    if (reasonWrap && reasonText) {
+      reasonText.textContent = data.reason ? String(data.reason) : "";
+      reasonWrap.hidden = !data.reason;
+    }
+  }
+
+  function userError(message) {
+    var err = new Error(message);
+    err.userMessage = message;
+    return err;
+  }
+
+  function setSavingState(card, isSaving) {
+    var switchEl = card.querySelector("[data-feature-switch]");
+    var savingEl = card.querySelector("[data-feature-saving]");
+    if (switchEl) {
+      if (isSaving) {
+        switchEl.setAttribute("aria-disabled", "true");
+      } else {
+        switchEl.removeAttribute("aria-disabled");
+      }
+    }
+    if (savingEl) {
+      savingEl.hidden = !isSaving;
+    }
+    if (isSaving) {
+      card.setAttribute("aria-busy", "true");
+      card.classList.add("is-saving");
+    } else {
+      card.removeAttribute("aria-busy");
+      card.removeAttribute("data-saving-desired");
+      card.classList.remove("is-saving");
+    }
+  }
+
+  function showCardError(card, message) {
+    var errorEl = card.querySelector("[data-feature-error]");
+    if (!errorEl) {
+      return;
+    }
+    if (message) {
+      errorEl.textContent = message;
+      errorEl.hidden = false;
+    } else {
+      errorEl.textContent = "";
+      errorEl.hidden = true;
+    }
+  }
+
+  list.addEventListener("click", function (event) {
+    var target = event.target;
+    if (!target || !target.matches || !target.matches("[data-feature-switch]")) {
+      return;
+    }
+    var card = target.closest("[data-feature-card]");
+    if (
+      target.getAttribute("aria-disabled") === "true" ||
+      (card && card.getAttribute("aria-busy") === "true")
+    ) {
+      event.preventDefault();
+    }
+  });
+
+  list.addEventListener("change", function (event) {
+    var target = event.target;
+    if (!target || !target.matches || !target.matches("[data-feature-switch]")) {
+      return;
+    }
+    var card = target.closest("[data-feature-card]");
+    var form = target.closest("[data-feature-form]");
+    if (!card || !form) {
+      return;
+    }
+    if (
+      card.getAttribute("aria-busy") === "true" ||
+      target.getAttribute("aria-disabled") === "true"
+    ) {
+      if (card.hasAttribute("data-saving-desired")) {
+        target.checked = card.getAttribute("data-saving-desired") === "1";
+      }
+      return;
+    }
+
+    var newDesired = Boolean(target.checked);
+    var prevDesired = !newDesired;
+    var featureName =
+      card.getAttribute("data-feature-name") ||
+      card.getAttribute("data-feature-key") ||
+      "Feature";
+
+    var csrfInput = form.querySelector('input[name="csrf_token"]');
+    var params = new window.URLSearchParams();
+    params.set("csrf_token", csrfInput ? csrfInput.value : "");
+    params.set("desired", newDesired ? "1" : "0");
+
+    card.setAttribute("data-saving-desired", newDesired ? "1" : "0");
+    showCardError(card, "");
+    setSavingState(card, true);
+    announce("Saving " + featureName + "\u2026");
+
+    window
+      .fetch(form.getAttribute("action") || window.location.pathname, {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+          "X-Panel-Toggle": "1",
+          Accept: "application/json"
+        },
+        body: params.toString()
+      })
+      .then(function (response) {
+        var contentType = response.headers.get("content-type") || "";
+        if (response.status === 401 || (response.redirected && response.url.indexOf("/login") !== -1)) {
+          throw userError("Session expired. Sign in and try again.");
+        }
+        if (contentType.indexOf("application/json") === -1) {
+          throw userError("Could not save change. Please try again.");
+        }
+        return response.json().then(function (data) {
+          return { ok: response.ok, status: response.status, data: data };
+        });
+      })
+      .then(function (result) {
+        var data = result.data;
+        if (!data || typeof data !== "object") {
+          throw userError("Invalid server response. Please try again.");
+        }
+
+        if (result.ok) {
+          applyFeatureState(card, data);
+          showCardError(card, "");
+          setSavingState(card, false);
+          announce(
+            featureName +
+              " set to " +
+              (data.desired ? "enabled" : "disabled") +
+              " (" +
+              String(data.status || "updated") +
+              ")."
+          );
+          return;
+        }
+
+        if (typeof data.desired === "boolean" && typeof data.status === "string" && data.status !== "unknown") {
+          applyFeatureState(card, data);
+        } else {
+          syncSwitch(card, prevDesired);
+        }
+        var reasonMsg = data.error ? String(data.error) : "Toggle rejected.";
+        showCardError(card, reasonMsg);
+        setSavingState(card, false);
+        announce(featureName + " not changed: " + reasonMsg);
+      })
+      .catch(function (err) {
+        syncSwitch(card, prevDesired);
+        var msg =
+          err && err.userMessage
+            ? err.userMessage
+            : "Network error while saving. Please try again.";
+        showCardError(card, msg);
+        setSavingState(card, false);
+        announce(featureName + ": " + msg);
+      });
+  });
+
+  list.classList.add("features-enhanced");
+})();
+
+(function () {
+  "use strict";
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  var form = byId("persona-form");
+  var restoreDialog = byId("restore-dialog");
+  if (!form && !restoreDialog) {
+    return;
+  }
+
+  var encoder = typeof window.TextEncoder === "function" ? new window.TextEncoder() : null;
+
+  function utf8ByteLength(text) {
+    return encoder ? encoder.encode(text).length : window.unescape(window.encodeURIComponent(text)).length;
+  }
+
+  var isDirty = false;
+  var isSubmitting = false;
+  var isRestoreSubmitting = false;
+  var dialogConfirmBtn = byId("restore-dialog-confirm");
+  var updateCountersAndValidity = null;
+  var updateDirtyState = null;
+
+  var noticeEl = byId("persona-notice");
+  if (
+    noticeEl &&
+    noticeEl.textContent.trim() &&
+    window.history &&
+    typeof window.history.replaceState === "function" &&
+    typeof window.URL === "function"
+  ) {
+    try {
+      var cleanUrl = new window.URL(window.location.href);
+      if (cleanUrl.searchParams.has("notice")) {
+        cleanUrl.searchParams.delete("notice");
+        window.history.replaceState(
+          window.history.state,
+          "",
+          cleanUrl.pathname + cleanUrl.search + cleanUrl.hash
+        );
+      }
+    } catch (_err) {
+      // Ignore URL errors.
+    }
+  }
+
+  if (form) {
+    var nameEl = byId("name");
+    var promptEl = byId("system_prompt");
+    var examplesEl = byId("examples");
+    var saveBtn = byId("persona-save");
+    var dirtyIndicator = byId("persona-dirty-indicator");
+    var nameCounter = byId("name-counter");
+    var promptCounter = byId("system_prompt-counter");
+    var examplesCounter = byId("examples-counter");
+
+    var initialName = nameEl ? nameEl.value : "";
+    var initialPrompt = promptEl ? promptEl.value : "";
+    var initialExamples = examplesEl ? examplesEl.value : "";
+    var hasServerErrors = form.getAttribute("data-has-errors") === "1";
+
+    var touched = { name: false, system_prompt: false, examples: false };
+
+    var maxNameBytes = nameEl ? parseInt(nameEl.getAttribute("data-max-bytes"), 10) || 64 : 64;
+    var maxPromptBytes = promptEl ? parseInt(promptEl.getAttribute("data-max-bytes"), 10) || 20000 : 20000;
+    var maxExampleLines = examplesEl ? parseInt(examplesEl.getAttribute("data-max-lines"), 10) || 50 : 50;
+    var maxExampleLineBytes = examplesEl ? parseInt(examplesEl.getAttribute("data-max-line-bytes"), 10) || 500 : 500;
+
+    function setDescribedByToken(el, token, include) {
+      if (!el || !token) {
+        return;
+      }
+      var filtered = (el.getAttribute("aria-describedby") || "")
+        .split(/\s+/)
+        .filter(function (part) {
+          return part && part !== token;
+        });
+      if (include) {
+        filtered.unshift(token);
+      }
+      if (filtered.length) {
+        el.setAttribute("aria-describedby", filtered.join(" "));
+      } else {
+        el.removeAttribute("aria-describedby");
+      }
+    }
+
+    function setFieldErrorVisible(el, errorId, visible) {
+      var errEl = byId(errorId);
+      if (errEl) {
+        errEl.hidden = !visible;
+      }
+      setDescribedByToken(el, errorId, Boolean(errEl && visible));
+    }
+
+    function applyFieldState(el, counterEl, errorId, isOverLimit, hasUntouchedServerErr) {
+      if (!el) {
+        return;
+      }
+      var errEl = errorId ? byId(errorId) : null;
+      setDescribedByToken(el, errorId, Boolean(errEl && !errEl.hidden));
+      var wrap = el.closest(".field");
+      var invalid = isOverLimit || hasUntouchedServerErr;
+      if (wrap) {
+        wrap.classList.toggle("field-invalid", invalid);
+      }
+      if (counterEl) {
+        counterEl.classList.toggle("byte-counter-error", isOverLimit);
+      }
+      if (invalid) {
+        el.setAttribute("aria-invalid", "true");
+      } else {
+        el.removeAttribute("aria-invalid");
+      }
+    }
+
+    updateCountersAndValidity = function () {
+      var nameOver = false;
+      var promptOver = false;
+      var examplesOver = false;
+
+      if (nameEl && nameCounter) {
+        var nameBytes = utf8ByteLength(nameEl.value.replace(/\r\n?/g, "\n").trim());
+        nameOver = nameBytes > maxNameBytes;
+        nameCounter.textContent = nameBytes + " / " + maxNameBytes + " bytes";
+        nameCounter.hidden = false;
+        applyFieldState(nameEl, nameCounter, "name-error", nameOver, !touched.name && Boolean(byId("name-error")));
+      }
+
+      if (promptEl && promptCounter) {
+        var promptBytes = utf8ByteLength(promptEl.value.replace(/\r\n?/g, "\n"));
+        promptOver = promptBytes > maxPromptBytes;
+        promptCounter.textContent = promptBytes + " / " + maxPromptBytes + " bytes";
+        promptCounter.hidden = false;
+        applyFieldState(
+          promptEl,
+          promptCounter,
+          "system_prompt-error",
+          promptOver,
+          !touched.system_prompt && Boolean(byId("system_prompt-error"))
+        );
+      }
+
+      if (examplesEl && examplesCounter) {
+        var normalized = examplesEl.value.replace(/\r\n?/g, "\n");
+        var lines = normalized ? normalized.split("\n").filter(Boolean) : [];
+        var lineCount = lines.length;
+        var longestLineBytes = 0;
+        var firstOverLine = -1;
+        var firstOverBytes = 0;
+        for (var j = 0; j < lineCount; j += 1) {
+          var lineBytes = utf8ByteLength(lines[j]);
+          if (lineBytes > longestLineBytes) {
+            longestLineBytes = lineBytes;
+          }
+          if (firstOverLine === -1 && lineBytes > maxExampleLineBytes) {
+            firstOverLine = j + 1;
+            firstOverBytes = lineBytes;
+          }
+        }
+        examplesOver = lineCount > maxExampleLines || firstOverLine !== -1;
+        examplesCounter.textContent =
+          lineCount +
+          " / " +
+          maxExampleLines +
+          " lines (" +
+          (firstOverLine !== -1
+            ? "line " + firstOverLine + ": " + firstOverBytes
+            : "max line: " + longestLineBytes) +
+          " / " +
+          maxExampleLineBytes +
+          " bytes)";
+        examplesCounter.hidden = false;
+        applyFieldState(
+          examplesEl,
+          examplesCounter,
+          "examples-error",
+          examplesOver,
+          !touched.examples && Boolean(byId("examples-error"))
+        );
+      }
+
+      var anyOver = nameOver || promptOver || examplesOver;
+      if (saveBtn) {
+        saveBtn.disabled = anyOver;
+      }
+      return !anyOver;
+    };
+
+    updateDirtyState = function () {
+      var changed =
+        (nameEl && nameEl.value !== initialName) ||
+        (promptEl && promptEl.value !== initialPrompt) ||
+        (examplesEl && examplesEl.value !== initialExamples);
+      isDirty = Boolean(changed || hasServerErrors);
+      form.setAttribute("data-dirty", isDirty ? "true" : "false");
+      if (dirtyIndicator) {
+        dirtyIndicator.hidden = !isDirty;
+      }
+    };
+
+    function onFieldInput(fieldKey, fieldEl, errorId) {
+      return function () {
+        touched[fieldKey] = true;
+        setFieldErrorVisible(fieldEl, errorId, false);
+        updateCountersAndValidity();
+        updateDirtyState();
+      };
+    }
+
+    if (nameEl) {
+      nameEl.addEventListener("input", onFieldInput("name", nameEl, "name-error"));
+    }
+    if (promptEl) {
+      promptEl.addEventListener(
+        "input",
+        onFieldInput("system_prompt", promptEl, "system_prompt-error")
+      );
+    }
+    if (examplesEl) {
+      examplesEl.addEventListener("input", onFieldInput("examples", examplesEl, "examples-error"));
+    }
+
+    form.addEventListener("submit", function (event) {
+      if (!updateCountersAndValidity()) {
+        event.preventDefault();
+        return;
+      }
+      isSubmitting = true;
+      isDirty = false;
+    });
+
+    window.addEventListener("beforeunload", function (event) {
+      if (!isDirty || isSubmitting) {
+        return;
+      }
+      event.preventDefault();
+      event.returnValue = "";
+    });
+
+    document.addEventListener(
+      "click",
+      function (event) {
+        if (!isDirty || isSubmitting) {
+          return;
+        }
+        if (
+          event.defaultPrevented ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey ||
+          event.altKey ||
+          event.button !== 0
+        ) {
+          return;
+        }
+        var target = event.target;
+        if (!target || typeof target.closest !== "function") {
+          return;
+        }
+        var link = target.closest(".sidebar a[href], .pagination a[href]");
+        if (!link) {
+          return;
+        }
+        var href = link.getAttribute("href") || "";
+        if (!href || href.charAt(0) === "#") {
+          return;
+        }
+        if (
+          !window.confirm(
+            "You have unsaved persona changes. Leave this page and discard them?"
+          )
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        isSubmitting = true;
+        isDirty = false;
+      },
+      true
+    );
+
+    updateCountersAndValidity();
+    updateDirtyState();
+  }
+
+  document.addEventListener("submit", function (event) {
+    var target = event.target;
+    if (target && target.matches && target.matches("[data-restore-form]")) {
+      isSubmitting = true;
+      isDirty = false;
+    }
+  });
+
+  if (restoreDialog && typeof restoreDialog.showModal === "function") {
+    var dialogAtEl = byId("restore-dialog-at");
+    var dialogNameEl = byId("restore-dialog-name");
+    var dialogForm = byId("restore-dialog-form");
+    var dialogCancelBtn = byId("restore-dialog-cancel");
+    var lastTrigger = null;
+
+    document.addEventListener("click", function (event) {
+      var target = event.target;
+      if (!target || typeof target.closest !== "function") {
+        return;
+      }
+      var trigger = target.closest("[data-restore-trigger]");
+      if (!trigger) {
+        return;
+      }
+      var disclosure = trigger.closest("[data-restore-disclosure]");
+      var rowForm = disclosure ? disclosure.querySelector("[data-restore-form]") : null;
+      if (!rowForm || !dialogForm) {
+        return;
+      }
+
+      event.preventDefault();
+
+      isRestoreSubmitting = false;
+      if (dialogConfirmBtn) {
+        dialogConfirmBtn.disabled = false;
+      }
+
+      if (dialogAtEl) {
+        dialogAtEl.textContent = rowForm.getAttribute("data-restore-at") || "";
+      }
+      if (dialogNameEl) {
+        dialogNameEl.textContent = rowForm.getAttribute("data-restore-name") || "";
+      }
+      dialogForm.setAttribute("action", rowForm.getAttribute("action") || "");
+      var rowCsrf = rowForm.querySelector('input[name="csrf_token"]');
+      var dialogCsrf = dialogForm.querySelector('input[name="csrf_token"]');
+      if (rowCsrf && dialogCsrf) {
+        dialogCsrf.value = rowCsrf.value;
+      }
+
+      lastTrigger = trigger;
+      restoreDialog.showModal();
+      if (dialogCancelBtn) {
+        dialogCancelBtn.focus();
+      }
+    });
+
+    if (dialogCancelBtn) {
+      dialogCancelBtn.addEventListener("click", function () {
+        restoreDialog.close("cancel");
+      });
+    }
+
+    restoreDialog.addEventListener("click", function (event) {
+      if (event.target === restoreDialog) {
+        restoreDialog.close("cancel");
+      }
+    });
+
+    restoreDialog.addEventListener("close", function () {
+      if (lastTrigger && typeof lastTrigger.focus === "function") {
+        lastTrigger.focus();
+      }
+      lastTrigger = null;
+    });
+
+    if (dialogForm) {
+      dialogForm.addEventListener("submit", function (event) {
+        if (isRestoreSubmitting) {
+          event.preventDefault();
+          return;
+        }
+        isRestoreSubmitting = true;
+        if (dialogConfirmBtn) {
+          dialogConfirmBtn.disabled = true;
+        }
+        isSubmitting = true;
+        isDirty = false;
+      });
+    }
+  }
+
+  window.addEventListener("pageshow", function (event) {
+    if (!event.persisted) {
+      return;
+    }
+    isSubmitting = false;
+    isRestoreSubmitting = false;
+    if (dialogConfirmBtn) {
+      dialogConfirmBtn.disabled = false;
+    }
+    if (updateCountersAndValidity) {
+      updateCountersAndValidity();
+    }
+    if (updateDirtyState) {
+      updateDirtyState();
+    }
+  });
+})();

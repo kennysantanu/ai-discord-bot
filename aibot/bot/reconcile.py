@@ -36,6 +36,9 @@ logger = get_logger(__name__)
 
 BACKOFF_BASE_SECONDS = 1.0
 BACKOFF_MAX_SECONDS = 30.0
+LOAD_FAILURE_REASON = "Feature failed to load"
+UNLOAD_FAILURE_REASON = "Feature failed to unload"
+SYNC_FAILURE_REASON = "Command sync failed"
 
 
 @dataclass(frozen=True)
@@ -349,7 +352,8 @@ async def reconcile_once(
                 try:
                     await bot.load_extension(manifest.extension)
                 except Exception as exc:
-                    reason = f"{type(exc).__name__}: {exc}"
+                    reason = LOAD_FAILURE_REASON
+                    detail = f"{type(exc).__name__}: {exc}"
                     mark_applied(conn, current.key, current.revision, "failed", reason)
                     delay = _record_backoff(
                         backoff_store, current.key, current.revision, monotonic()
@@ -362,6 +366,7 @@ async def reconcile_once(
                             "revision": current.revision,
                             "extension": manifest.extension,
                             "reason": reason,
+                            "error": detail,
                             "retry_in_s": delay,
                         },
                     )
@@ -407,7 +412,8 @@ async def reconcile_once(
                 try:
                     await bot.unload_extension(manifest.extension)
                 except Exception as exc:
-                    reason = f"{type(exc).__name__}: {exc}"
+                    reason = UNLOAD_FAILURE_REASON
+                    detail = f"{type(exc).__name__}: {exc}"
                     mark_applied(conn, current.key, current.revision, "failed", reason)
                     delay = _record_backoff(
                         backoff_store, current.key, current.revision, monotonic()
@@ -420,6 +426,7 @@ async def reconcile_once(
                             "revision": current.revision,
                             "extension": manifest.extension,
                             "reason": reason,
+                            "error": detail,
                             "retry_in_s": delay,
                         },
                     )
@@ -455,7 +462,8 @@ async def reconcile_once(
             command_count = await _sync_guild_tree(bot)
             _record_reconcile_status(conn, bot, command_count)
         except Exception as exc:
-            reason = f"{type(exc).__name__}: {exc}"
+            reason = SYNC_FAILURE_REASON
+            detail = f"{type(exc).__name__}: {exc}"
             now = monotonic()
             for key, revision, _target_status in sync_marks:
                 mark_applied(conn, key, revision, "failed", reason)
@@ -463,7 +471,7 @@ async def reconcile_once(
                 failed.append((key, reason))
             logger.error(
                 "guild command tree sync failed",
-                extra={"reason": reason, "pending_count": len(sync_marks)},
+                extra={"reason": reason, "error": detail, "pending_count": len(sync_marks)},
             )
             return ReconcileResult(applied=tuple(applied), failed=tuple(failed))
 
