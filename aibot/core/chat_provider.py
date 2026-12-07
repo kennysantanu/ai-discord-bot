@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass
 import ipaddress
 import json
 import socket
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -18,16 +20,39 @@ from aibot.core.config import Config, Secret
 MAX_RESPONSE_BYTES = 65536
 MAX_OUTPUT_CHARS = 2000
 MAX_INPUT_CHARS = 4000
+MAX_MESSAGE_BYTES = 24 * 1024
 SYSTEM_INSTRUCTION = (
-    "You are Arky, a helpful Discord assistant. Reply concisely in plain text. "
+    "You are a helpful Discord assistant. Reply concisely in plain text. "
     "Do not request tools or claim to have accessed attachments or conversation history."
 )
 PROBE_PROMPT = "Reply with OK."
+ChatRole = Literal["system", "user", "assistant"]
+_VALID_ROLES = frozenset({"system", "user", "assistant"})
 _ERROR_CATEGORIES = frozenset({
     "destination_rejected", "local_credentials_rejected", "deadline", "capacity",
     "upstream_status", "invalid_provider", "invalid_request", "invalid_response",
     "response_too_large", "transport_closed", "transport_error",
 })
+
+
+@dataclass(frozen=True, slots=True)
+class ChatMessage:
+    role: ChatRole
+    content: str
+
+
+PROBE_MESSAGES: tuple[ChatMessage, ...] = (
+    ChatMessage(role="system", content=SYSTEM_INSTRUCTION),
+    ChatMessage(role="user", content=PROBE_PROMPT),
+)
+
+
+def build_mention_messages(text: str) -> list[ChatMessage]:
+    """Build the legacy mention payload capped at 4,000 Unicode code points."""
+    return [
+        ChatMessage(role="system", content=SYSTEM_INSTRUCTION),
+        ChatMessage(role="user", content=text.strip()[:MAX_INPUT_CHARS]),
+    ]
 
 
 class ChatProviderError(Exception):
@@ -36,6 +61,28 @@ class ChatProviderError(Exception):
     def __init__(self, category: str) -> None:
         super().__init__("Chat provider is unavailable.")
         self.category = category if category in _ERROR_CATEGORIES else "transport_error"
+
+
+def _serialize_messages(messages: Sequence[ChatMessage]) -> list[dict[str, str]]:
+    if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes, bytearray)) or not messages:
+        raise ChatProviderError("invalid_request")
+    serialized: list[dict[str, str]] = []
+    total_bytes = 0
+    for message in messages:
+        if not isinstance(message, ChatMessage):
+            raise ChatProviderError("invalid_request")
+        if not isinstance(message.role, str) or message.role not in _VALID_ROLES:
+            raise ChatProviderError("invalid_request")
+        if not isinstance(message.content, str) or not message.content.strip():
+            raise ChatProviderError("invalid_request")
+        try:
+            total_bytes += len(message.content.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise ChatProviderError("invalid_request") from None
+        if total_bytes > MAX_MESSAGE_BYTES:
+            raise ChatProviderError("invalid_request")
+        serialized.append({"role": message.role, "content": message.content})
+    return serialized
 
 
 def _address(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -124,7 +171,13 @@ class ChatProvider:
         self._closed = False
         self._sessions: set[aiohttp.ClientSession] = set()
 
-    async def complete(self, base_url: str, model: str, api_key: Secret | None, text: str) -> str:
+    async def complete(
+        self,
+        base_url: str,
+        model: str,
+        api_key: Secret | None,
+        messages: Sequence[ChatMessage],
+    ) -> str:
         if self._closed:
             raise ChatProviderError("transport_closed")
         if self._inflight >= self._max_inflight:
@@ -132,7 +185,7 @@ class ChatProvider:
         self._inflight += 1
         try:
             return await asyncio.wait_for(
-                self._request(base_url, model, api_key, text), timeout=self._deadline
+                self._request(base_url, model, api_key, messages), timeout=self._deadline
             )
         except ChatProviderError:
             raise
@@ -146,9 +199,15 @@ class ChatProvider:
             self._inflight -= 1
 
     async def probe(self, base_url: str, model: str, api_key: Secret | None) -> None:
-        await self.complete(base_url, model, api_key, PROBE_PROMPT)
+        await self.complete(base_url, model, api_key, PROBE_MESSAGES)
 
-    async def _request(self, base_url: str, model: str, api_key: Secret | None, text: str) -> str:
+    async def _request(
+        self,
+        base_url: str,
+        model: str,
+        api_key: Secret | None,
+        messages: Sequence[ChatMessage],
+    ) -> str:
         if self._closed:
             raise ChatProviderError("transport_closed")
         try:
@@ -180,9 +239,9 @@ class ChatProvider:
         if (
             not isinstance(model, str) or not model.strip() or len(model) > 256
             or any(ord(c) < 32 or ord(c) == 127 for c in model)
-            or not isinstance(text, str) or not text.strip() or len(text) > MAX_INPUT_CHARS
         ):
             raise ChatProviderError("invalid_request")
+        payload_messages = _serialize_messages(messages)
         headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
         if api_key is not None:
             if not isinstance(api_key, Secret):
@@ -213,10 +272,7 @@ class ChatProvider:
                     headers=headers,
                     json={
                         "model": model,
-                        "messages": [
-                            {"role": "system", "content": SYSTEM_INSTRUCTION},
-                            {"role": "user", "content": text},
-                        ],
+                        "messages": payload_messages,
                         "stream": False,
                         "max_tokens": 512,
                     },

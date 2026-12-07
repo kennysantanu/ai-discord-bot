@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 try:
     from aibot.bot.chat import FAILURE_REPLY, MentionChat, MentionCooldowns
     from aibot.bot.client import AIBot
-    from aibot.core.chat_provider import ChatProviderError
+    from aibot.core.chat_provider import ChatMessage, ChatProviderError, SYSTEM_INSTRUCTION
 
     HAS_CHAT_DEPS = True
 except ModuleNotFoundError:
@@ -93,7 +93,14 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         msg = message("<@99> current <@!99> text")
         await self.chat.handle(msg, 99)
         self.provider.complete.assert_awaited_once_with(
-            "https://provider.example/v1", "test", None, "current  text")
+            "https://provider.example/v1",
+            "test",
+            None,
+            [
+                ChatMessage("system", SYSTEM_INSTRUCTION),
+                ChatMessage("user", "current  text"),
+            ],
+        )
         self.assert_reply(msg, ("@everyone " + "x" * 2200)[:2000])
 
     async def test_enabled_bare_mention_silent_and_input_bound(self):
@@ -102,9 +109,20 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         await self.chat.handle(bare, 99)
         bare.reply.assert_not_awaited()
         self.provider.complete.assert_not_awaited()
-        msg = message("<@99> " + "a" * 5000)
-        await self.chat.handle(msg, 99)
-        self.assertEqual(self.provider.complete.call_args.args[-1], "a" * 4000)
+        for char, count in (("a", 4000), ("a", 5000), ("😀", 4000), ("😀", 4005)):
+            with self.subTest(char=char, count=count):
+                self.provider.complete.reset_mock()
+                self.now += 10
+                msg = message("<@99> " + char * count)
+                await self.chat.handle(msg, 99)
+                self.assertEqual(self.provider.complete.await_count, 1)
+                self.assertEqual(
+                    self.provider.complete.call_args.args[-1],
+                    [
+                        ChatMessage("system", SYSTEM_INSTRUCTION),
+                        ChatMessage("user", char * 4000),
+                    ],
+                )
 
     async def test_error_generic_bounded_and_no_mentions(self):
         self.enable()
@@ -122,6 +140,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                                    ("deadline", "deadline"),
                                    ("upstream_status", "upstream_status"),
                                    ("local_credentials_rejected", "local_credentials_rejected"),
+                                   ("invalid_request", "invalid_request"),
                                    ("PRIVATE_DIAGNOSTIC", "transport_error")):
             with self.subTest(category=category):
                 self.now += 10

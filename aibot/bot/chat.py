@@ -11,7 +11,7 @@ from typing import Any
 import discord
 
 from aibot.core.channels import channel_allowed
-from aibot.core.chat_provider import ChatProviderError
+from aibot.core.chat_provider import ChatProviderError, build_mention_messages
 from aibot.core.chat_settings import (
     get_chat_settings_revision,
     load_chat_settings_row,
@@ -88,7 +88,10 @@ class MentionChat:
                 if not settings.enabled or settings.revision != row.revision or not self.eligible(message):
                     return
                 reply = await self.provider.complete(
-                    settings.base_url, settings.model, settings.api_key, text[:4000],
+                    settings.base_url,
+                    settings.model,
+                    settings.api_key,
+                    build_mention_messages(text),
                 )
             except ChatProviderError as exc:
                 logger.warning("chat request failed", extra={"category": exc.category})
