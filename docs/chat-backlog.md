@@ -1,6 +1,6 @@
 # Chat backlog
 
-These features are outside Arky mention chat v1:
+These features are outside mention chat v1:
 
 - Slash chat commands.
 - Conversation history and configurable persona instructions for chat.

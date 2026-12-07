@@ -56,7 +56,7 @@ heartbeat tick so the panel stays token-free. During an upgrade, the panel
 returns `503` on `/healthz` until the bot has started and applied pending
 migrations, including `005_channels.sql` and `006_chat_settings.sql`.
 
-## Arky chat
+## Chat
 
 Chat starts off with a local `zzz` reply to direct mentions in allowed channels.
 See [chat setup](chat.md) for the optional shared Fernet secret mount, UID `10001`

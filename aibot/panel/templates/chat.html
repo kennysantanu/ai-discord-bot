@@ -1,32 +1,123 @@
 {% extends "base.html" %}
-{% block title %}Arky chat · Bot Admin{% endblock %}
-{% block page_title %}Arky chat{% endblock %}
+{% block title %}Chat settings | Bot Admin{% endblock %}
+{% block page_title %}Chat settings{% endblock %}
 {% block content %}
-<h1>Arky chat</h1>
-<p>Direct mentions reply in allowed channels and threads. Chat is {{ "on" if chat.enabled else "off" }}.</p>
-{% if error %}<div class="alert alert-error" role="alert">{{ error }}</div>{% endif %}
-<section class="card">
-  <h2>Provider settings</h2>
-  <p>Stored API key: <strong>{{ chat.key_status.value }}</strong>. Encryption file: {{ "ready" if chat.key_file_ready else "unavailable" }}.</p>
-  <form method="post" action="/chat" autocomplete="off">
+{% set key_status = chat.key_status.value %}
+<div class="chat-settings">
+  <div class="page-header">
+    <div class="page-header-text">
+      <h1>Chat settings</h1>
+      <p class="page-subtitle muted">Replies to direct mentions in allowed channels and threads.</p>
+    </div>
+  </div>
+
+  {% if error %}<div class="alert alert-error chat-error" role="alert">{{ error }}</div>{% endif %}
+
+  <section class="card chat-status" aria-labelledby="chat-status-heading" data-chat-section="status">
+    <div class="chat-status-body">
+      <h2 id="chat-status-heading" class="card-heading">Reply status</h2>
+      <p class="chat-status-line">
+        Model replies are
+        <span class="badge {{ 'badge-ok' if chat.enabled else 'badge-disabled' }}" data-chat-state>{{ "on" if chat.enabled else "off" }}</span>
+      </p>
+      <p class="muted chat-status-detail">
+        {% if chat.enabled %}
+        Direct mentions with text get a model reply. A bare mention gets no reply.
+        {% else %}
+        Direct mentions get the reply-when-off text below. The provider is not contacted.
+        {% endif %}
+      </p>
+    </div>
+    <form method="post" action="/chat" class="chat-off-form" data-chat-off-form>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="revision" value="{{ chat.revision }}">
+      <input type="hidden" name="action" value="disable">
+      <button type="submit" class="btn chat-off-btn" aria-describedby="chat-off-help">Turn chat off</button>
+      <p id="chat-off-help" class="help chat-off-help">Stops new model replies. A reply that the bot is already sending to Discord may still post. Does not contact the provider or need the encryption file.</p>
+    </form>
+  </section>
+
+  <form method="post" action="/chat" autocomplete="off" class="chat-form" data-chat-form>
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="revision" value="{{ chat.revision }}">
-    <div class="form-group"><label><input type="checkbox" name="enabled"{% if chat.enabled %} checked{% endif %}> Enable model replies</label></div>
-    <div class="form-group"><label for="fallback_reply">Reply when off</label><textarea id="fallback_reply" name="fallback_reply" maxlength="2000" required>{{ chat.fallback_reply }}</textarea></div>
-    <div class="form-group"><label for="base_url">Chat Completions base URL</label><input id="base_url" name="base_url" type="url" maxlength="2048" value="{{ chat.base_url or '' }}" placeholder="https://provider.example/v1"></div>
-    <div class="form-group"><label for="model">Model</label><input id="model" name="model" maxlength="256" value="{{ chat.model or '' }}"></div>
-    <div class="form-group"><label for="api_key">Replacement API key</label><input id="api_key" name="api_key" type="password" maxlength="4096" autocomplete="new-password"></div>
-    <p>Leave the key blank to retain it for the same origin. Stored keys are never shown. An origin change requires a replacement or explicit clear.</p>
-    <div class="form-group"><label><input type="checkbox" name="clear_key"> Clear stored key and use keyless requests</label></div>
-    <p>Provider changes and enabling send a fixed verification prompt before saving. Every save invalidates replies still in progress.</p>
-    <button type="submit" class="btn btn-primary">Verify and save</button>
+
+    <section class="card chat-section" aria-labelledby="chat-behavior-heading" data-chat-section="behavior">
+      <h2 id="chat-behavior-heading" class="card-heading">Reply behavior</h2>
+      <div class="field">
+        <label class="chat-check">
+          <input type="checkbox" name="enabled" aria-describedby="enabled-help"{% if chat.enabled %} checked{% endif %}>
+          <span>Enable model replies</span>
+        </label>
+        <p id="enabled-help" class="help">Requires a base URL and model. Turning this on verifies the provider before saving.</p>
+      </div>
+      <div class="field">
+        <label for="fallback_reply">Reply when off</label>
+        <textarea id="fallback_reply" name="fallback_reply" maxlength="2000" required aria-describedby="fallback-help">{{ chat.fallback_reply }}</textarea>
+        <p id="fallback-help" class="help">Sent to direct mentions while model replies are off. Up to 2,000 characters.</p>
+      </div>
+    </section>
+
+    <section class="card chat-section" aria-labelledby="chat-provider-heading" data-chat-section="provider">
+      <h2 id="chat-provider-heading" class="card-heading">Provider</h2>
+      <p class="card-intro muted">Any Chat Completions-compatible endpoint.</p>
+      <div class="chat-field-grid">
+        <div class="field">
+          <label for="base_url">Base URL</label>
+          <input id="base_url" name="base_url" type="url" maxlength="2048" value="{{ chat.base_url or '' }}" placeholder="https://provider.example/v1" aria-describedby="base-url-help" spellcheck="false">
+          <p id="base-url-help" class="help">Base path only. <code>/chat/completions</code> is appended. Hostnames must use ASCII.</p>
+        </div>
+        <div class="field">
+          <label for="model">Model</label>
+          <input id="model" name="model" type="text" maxlength="256" value="{{ chat.model or '' }}" spellcheck="false">
+        </div>
+      </div>
+    </section>
+
+    <section class="card chat-section" aria-labelledby="chat-key-heading" data-chat-section="key">
+      <h2 id="chat-key-heading" class="card-heading">API key</h2>
+      <dl class="chat-key-status" data-chat-key-status>
+        <div class="chat-key-status-item">
+          <dt>Stored key</dt>
+          <dd><span class="badge {{ {'configured': 'badge-ok', 'unreadable': 'badge-failed'}.get(key_status, 'badge-disabled') }}">{{ key_status }}</span></dd>
+        </div>
+        <div class="chat-key-status-item">
+          <dt>Encryption file</dt>
+          <dd><span class="badge {{ 'badge-ok' if chat.key_file_ready else 'badge-warn' }}">{{ "ready" if chat.key_file_ready else "unavailable" }}</span></dd>
+        </div>
+      </dl>
+      <p class="help chat-key-status-detail">
+        {% if key_status == "configured" %}
+        A key is stored for this provider's origin. Stored keys are never shown.
+        {% elif key_status == "unreadable" %}
+        The stored key cannot be read with this panel's encryption file. To turn model replies on or change the base URL or model, replace or clear the key in the same save. Replacing the key requires a readable encryption file. Clearing the key does not. Exception: a save that turns model replies off can change the base URL path or model on the same origin and keep this key. Edits to only the reply-when-off text and <strong>Turn chat off</strong> still work.
+        {% else %}
+        No key is stored. Requests are sent without an API key.
+        {% endif %}
+      </p>
+      <div class="field">
+        <label for="api_key">Replacement API key</label>
+        <input id="api_key" name="api_key" type="password" maxlength="4096" autocomplete="new-password" aria-describedby="api-key-help" spellcheck="false">
+        <p id="api-key-help" class="help">Leave blank to keep the stored key while the origin stays the same. The origin is the scheme, host, and port. If a key is stored, changing the origin requires a replacement key or clearing the stored key.</p>
+      </div>
+      <div class="field">
+        <label class="chat-check">
+          <input type="checkbox" name="clear_key" aria-describedby="clear-key-help">
+          <span>Clear stored key and use keyless requests</span>
+        </label>
+        <p id="clear-key-help" class="help">Removes the stored key from this panel. It does not revoke the key at the provider.</p>
+      </div>
+    </section>
+
+    <div class="card chat-save" data-chat-section="save">
+      <div class="chat-verify-note" data-chat-verify-note>
+        <h2 class="chat-verify-heading">When saving contacts the provider</h2>
+        <p id="chat-verify-when">Save sends one fixed test prompt to the provider before storing anything when you turn model replies on. Save also sends the test prompt when you change the base URL, model, or key while both the base URL and model are set, unless the same save turns model replies off. If verification fails, nothing is saved.</p>
+        <p id="chat-verify-never">A save that turns model replies off, an edit to only the reply-when-off text, and <strong>Turn chat off</strong> never contact the provider. After a save or <strong>Turn chat off</strong>, the bot discards replies that it started before the change. A provider request that is already running still finishes, but the bot discards its reply. A reply that the bot is already sending to Discord may still post.</p>
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary" aria-describedby="chat-verify-when chat-verify-never">Save</button>
+      </div>
+    </div>
   </form>
-</section>
-<form method="post" action="/chat">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <input type="hidden" name="revision" value="{{ chat.revision }}">
-  <input type="hidden" name="action" value="disable">
-  <button type="submit" class="btn btn-secondary">Turn chat off</button>
-  <p>Turning chat off needs no provider connection or encryption file.</p>
-</form>
+</div>
 {% endblock %}

@@ -1,4 +1,4 @@
-# Verify Arky chat
+# Verify chat
 
 Use temporary databases, fixture-only secrets, and controlled fake upstreams.
 Do not probe real services with defensive test cases. Do not use a live bot,

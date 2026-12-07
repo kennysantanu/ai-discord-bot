@@ -1,7 +1,7 @@
-# Configure Arky chat
+# Configure chat
 
-Apply migration 006 to your development database before using **Arky chat** in the
-authenticated panel. The migration adds a singleton row with revision `0`, chat
+Apply migration 006 to your development database before using the **Chat** page in
+the authenticated panel. The migration adds a singleton row with revision `0`, chat
 off, fallback `zzz`, and no provider or API key. It leaves Discord credentials
 alone. Never point a test checkout at a live database.
 
@@ -54,14 +54,17 @@ the services. Follow the backup and rollback steps below before upgrading.
    Docker before the application starts. The default Compose file needs no chat
    secret to start in off or keyless mode.
 
-3. Open **Arky chat**. Enter the provider base URL, model, and replacement API key.
-   Use a base path such as `https://provider.example/v1`. Arky appends
-   `/chat/completions`. Hostnames must use ASCII. For an internationalized domain,
-   supply its verified ASCII punycode spelling. Arky does not convert Unicode hosts.
+3. Open **Chat** in the panel navigation. The page is titled **Chat settings**.
+   Under **Provider**, enter the base URL and model. Under **API key**, enter a
+   replacement API key. Use a base path such as `https://provider.example/v1`.
+   The bot appends `/chat/completions`. Hostnames must use ASCII. For an
+   internationalized domain, supply its verified ASCII punycode spelling. The bot
+   does not convert Unicode hosts.
 
-4. Select **Enable model replies** and save. Provider changes and enabling send
-   the fixed prompt `Reply with OK.` before a revision-checked save. A failed
-   verification or a concurrent save preserves the current settings.
+4. Under **Reply behavior**, select **Enable model replies**, then select **Save**.
+   Provider changes and enabling send the fixed prompt `Reply with OK.` before a
+   revision-checked save. A failed verification or a concurrent save preserves
+   the current settings. The page explains these conditions above **Save**.
 
 A save that changes enabled chat to off skips verification and retained-key
 decryption, including same-origin path or model changes. Changing the origin with
@@ -70,8 +73,9 @@ still needs a readable Fernet file for encryption. **Turn chat off** changes onl
 the enabled flag and needs neither the provider nor the Fernet file.
 
 Editing provider settings while chat is already off is a different operation.
-A changed complete provider tuple is verified. An unreadable retained key must be
-replaced or cleared for provider edits even when the tuple is incomplete.
+A changed complete provider tuple is verified. While chat stays off, an unreadable
+retained key blocks any base URL or model change, even when the resulting tuple
+is incomplete. Replace or clear the key in the same save.
 Clearing a stored key changes the provider tuple. If the URL and model remain
 set while chat is off, saving the clear sends a keyless verification request.
 If that request fails, the stored key and all other settings remain unchanged.
@@ -92,9 +96,12 @@ The API key field is write-only. GET shows `none`, `configured`, or `unreadable`
 Blank retains a stored key only for the same canonical origin, defined by scheme,
 hostname, and effective port. Changing that origin requires a replacement key or
 **Clear stored key**. A path change on the same origin can retain the key.
-Clearing explicitly allows keyless requests. An unreadable retained key must be
-replaced or cleared before enabling or changing the provider, except for the
-same-origin disable transition described above. The status reflects the panel's
+Clearing explicitly allows keyless requests. An unreadable retained key blocks a
+save that turns replies on or changes the base URL or model. Replace or clear the
+key in that same save. The exception is the same-origin disable transition
+described above: a save that turns enabled chat off can change the path or model
+and keep the unreadable key. Saves that change only the reply-when-off text, and
+**Turn chat off**, never read the key. The status reflects the panel's
 mount only. If the bot has a missing or different Fernet file, the panel can show
 `configured` while the bot returns the generic failure without contacting the
 provider. Keep both mounts and paths in sync.
@@ -158,10 +165,10 @@ including threads whose parent is allowed. It requires a literal `<@BOT_ID>` or
 `<@!BOT_ID>` in the message text. A reply ping or role mention alone does not count.
 
 When off, a bare mention replies with the configured fallback. When on, a bare
-mention is silent. Arky removes its own direct mention tokens and sends the
+mention is silent. The bot removes its own direct mention tokens and sends the
 remaining current text, bounded to 4,000 characters, with a static instruction.
 Other users' mention tokens, role mentions, and channel tokens remain in that
-text, including their Discord IDs. Arky does not anonymize text or redact secrets
+text, including their Discord IDs. The bot does not anonymize text or redact secrets
 typed into the message. Inform guild users that enabled mentions forward this
 text to the configured provider and are subject to that provider's data handling.
 Attachments, reply references, saved
@@ -185,7 +192,7 @@ category, such as `destination_rejected`, `deadline`, `upstream_status`, or
 `local_credentials_rejected`. Unknown categories become `transport_error`.
 Public errors remain generic. Unexpected bot failures use `request_failed`.
 
-Settings are read for every event. Before posting any reply, Arky checks the
+Settings are read for every event. Before posting any reply, the bot checks the
 settings revision and channel eligibility again. Requests already sent cannot be
 recalled. Any revision change, including a fallback-only edit, suppresses an
 in-flight reply. That deliberate tradeoff uses one revision for all settings.
