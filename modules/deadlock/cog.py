@@ -11,6 +11,7 @@ import os
 import re
 import time
 from typing import Any, Awaitable, Callable, Sequence
+from urllib.parse import urlsplit
 
 import aiohttp
 import discord
@@ -331,6 +332,97 @@ def sanitize_display_text(text: str, *, max_len: int | None = None) -> str:
     if max_len is not None:
         cleaned = _truncate(cleaned, max_len)
     return discord.utils.escape_markdown(discord.utils.escape_mentions(cleaned))
+
+
+_STEAM_AVATAR_HOST_SUFFIX = ".steamstatic.com"
+_RANK_IMAGE_HOSTS = frozenset({"assets-bucket.deadlock-api.com", "api.deadlock-api.com"})
+
+
+def _allowed_image_url(url: Any, hosts: frozenset[str] | None = None) -> str | None:
+    """Return a trimmed https image URL from an allowed host, or None.
+
+    Rejects backslashes, userinfo and explicit ports so a crafted authority
+    cannot be read differently by a browser than by urlsplit.
+    """
+    if not isinstance(url, str):
+        return None
+    candidate = url.strip()
+    if any(ch.isspace() or not ch.isprintable() for ch in candidate):
+        return None
+    if "\\" in candidate or "@" in candidate:
+        return None
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or not parsed.hostname or port is not None:
+        return None
+    if "%" in parsed.hostname or parsed.netloc.endswith(":"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    host = parsed.hostname.casefold()
+    if hosts is not None and host not in hosts:
+        return None
+    return candidate
+
+
+_INVISIBLE_NAME_CHARS = frozenset(
+    {0x00AD, 0x061C, 0x115F, 0x1160, 0x200B, 0x200E, 0x200F, 0x2800, 0x3164, 0xFEFF, 0xFFA0}
+)
+
+
+def _plain_author_name(name: str | None) -> str | None:
+    """Normalise a display name for an embed author line, which does not render markdown."""
+    if not isinstance(name, str):
+        return None
+    parts: list[str] = []
+    for ch in name:
+        code = ord(ch)
+        if code < 0x20 or 0x7F <= code <= 0x9F:
+            parts.append(" ")
+        elif 0x202A <= code <= 0x202E or 0x2066 <= code <= 0x2069:
+            parts.append(" ")
+        elif code in _INVISIBLE_NAME_CHARS or 0x2060 <= code <= 0x2064:
+            parts.append(" ")
+        else:
+            parts.append(ch)
+    cleaned = re.sub(r"\s+", " ", "".join(parts)).strip()
+    return _truncate(cleaned, EMBED_TITLE_LIMIT) or None
+
+
+def _steam_avatar_url(row: Any) -> str | None:
+    """Pick the best Steam avatar URL from a steam-search or steam profile row."""
+    if not isinstance(row, dict):
+        return None
+    for key in ("avatarmedium", "avatar", "avatarfull"):
+        candidate = _allowed_image_url(row.get(key))
+        if candidate is None:
+            continue
+        host = (urlsplit(candidate).hostname or "").casefold()
+        if host == "steamstatic.com" or host.endswith(_STEAM_AVATAR_HOST_SUFFIX):
+            return candidate
+    return None
+
+
+def rank_image_url(
+    ranks_map: dict[int, dict[str, Any]],
+    tier: int,
+    subrank: int | None,
+) -> str | None:
+    """Return the cached rank badge asset URL for a tier and division, if any."""
+    info = ranks_map.get(tier)
+    images = info.get("images") if isinstance(info, dict) else None
+    if not isinstance(images, dict):
+        return None
+    if isinstance(subrank, int) and not isinstance(subrank, bool) and 1 <= subrank <= 6:
+        key = f"large_subrank{subrank}"
+    else:
+        key = "large"
+    return _allowed_image_url(images.get(key), _RANK_IMAGE_HOSTS) or _allowed_image_url(
+        images.get("large"), _RANK_IMAGE_HOSTS
+    )
 
 
 def _clamp_embed(embed: discord.Embed, *, description_suffix: str = "...") -> discord.Embed:
@@ -700,7 +792,7 @@ class Deadlock(commands.Cog):
     async def _fetch_steam_metadata(
         self,
         account_id: int,
-    ) -> tuple[str | None, int | None]:
+    ) -> tuple[str | None, int | None, str | None]:
         search_rows = await self._get_json(
             "/v1/players/steam-search",
             "/v1/players/steam-search",
@@ -725,8 +817,8 @@ class Deadlock(commands.Cog):
                         if isinstance(raw_30d, int) and not isinstance(raw_30d, bool)
                         else None
                     )
-                    return (persona, m30)
-        return (None, None)
+                    return (persona, m30, _steam_avatar_url(row))
+        return (None, None, None)
 
     async def _fetch_player_rank(self, account_id: int) -> dict[str, Any] | None:
         try:
@@ -777,6 +869,7 @@ class Deadlock(commands.Cog):
 
         persona_name: str | None = None
         matches_30d: int | None = None
+        avatar_url: str | None = None
         numeric_lookup = account_id is not None
 
         try:
@@ -850,6 +943,7 @@ class Deadlock(commands.Cog):
                 raw_30d = chosen.get("matches_played_last_30d")
                 if isinstance(raw_30d, int) and not isinstance(raw_30d, bool):
                     matches_30d = raw_30d
+                avatar_url = _steam_avatar_url(chosen)
 
             assert account_id is not None
             if numeric_lookup:
@@ -862,7 +956,7 @@ class Deadlock(commands.Cog):
                     return_exceptions=True,
                 )
                 if not isinstance(meta_res, BaseException):
-                    persona_name, matches_30d = meta_res
+                    persona_name, matches_30d, avatar_url = meta_res
                 elif not isinstance(meta_res, DeadlockAPIError):
                     raise meta_res
             else:
@@ -905,6 +999,7 @@ class Deadlock(commands.Cog):
         )
 
         badge = rank_data.get("badge") if isinstance(rank_data, dict) else None
+        badge_image: str | None = None
         if isinstance(badge, int) and not isinstance(badge, bool) and badge > 0:
             raw_tier = rank_data.get("rank") if isinstance(rank_data, dict) else None
             raw_subrank = rank_data.get("subrank") if isinstance(rank_data, dict) else None
@@ -914,6 +1009,7 @@ class Deadlock(commands.Cog):
             roman = roman_subrank(subrank)
             rank_label = f"{tier_name} {roman}".strip()
             description = f"{rank_label} (Badge {badge})"
+            badge_image = rank_image_url(ranks_map, tier, subrank)
         else:
             description = "Unranked"
 
@@ -924,10 +1020,18 @@ class Deadlock(commands.Cog):
             description = f"{description} · Last ranked: {delta_text}"
 
         embed = discord.Embed(
-            title=title,
             description=description,
             color=discord.Color.blurple(),
         )
+        if avatar_url:
+            embed.set_author(
+                name=_plain_author_name(persona_name) or f"account {account_id}",
+                icon_url=avatar_url,
+            )
+        else:
+            embed.title = title
+        if badge_image:
+            embed.set_thumbnail(url=badge_image)
 
         recent_rows = sorted_history[:5]
         if recent_rows:
