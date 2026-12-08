@@ -909,6 +909,39 @@ def _validate_context_messages(context_messages: int) -> int:
     return context_messages
 
 
+def is_factory_prompt_definition(
+    name: str,
+    definition: Mapping[str, object],
+) -> bool:
+    """Return True when stored card prompt inputs match the factory stock definition.
+
+    Checks the name ``Assistant``, the five prompt fields after trimming, the absence
+    of active example blocks, and empty ``lore_entries``. Catalog key, provenance,
+    greetings, creator metadata, unrecognized examples, and warnings are ignored.
+    """
+    if not isinstance(name, str) or name != DEFAULT_CHAR_NAME:
+        return False
+    if not isinstance(definition, Mapping):
+        return False
+    for field_name in _OPTIONAL_CARD_TEXT_FIELDS:
+        val = definition.get(field_name)
+        if val is None:
+            continue
+        if not isinstance(val, str) or val.strip():
+            return False
+    raw_examples = definition.get("examples")
+    if raw_examples is not None:
+        if not isinstance(raw_examples, list):
+            return False
+        if any(_is_valid_example_block(block) for block in raw_examples):
+            return False
+    raw_lore = definition.get("lore_entries")
+    if raw_lore is not None:
+        if not isinstance(raw_lore, list) or len(raw_lore) > 0:
+            return False
+    return True
+
+
 def assemble_prompt(
     *,
     profile: ResolvedProfile,

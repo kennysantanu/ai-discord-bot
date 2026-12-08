@@ -573,11 +573,20 @@ class TestChatPanel(_ChatPanelFixture):
         return import_character_card(self.conn, payload, actor="test").card_id
 
     async def test_profiles_controls_render_save_independent_of_provider_zero_probes_csrf_and_audit(self):
+        import re
+        from aibot.core.character_cards import (
+            BUILTIN_DEFAULT_CATALOG_KEY,
+            get_character_card_by_catalog_key,
+            list_character_cards,
+        )
         from aibot.core.chat_prompt import (
             effective_content_byte_ceiling,
             estimate_usable_content_bytes,
         )
         from aibot.core.chat_settings import load_channel_chat_override
+
+        seed = get_character_card_by_catalog_key(self.conn, BUILTIN_DEFAULT_CATALOG_KEY)
+        assert seed is not None
 
         self._seed_guild_catalog_and_allow("10", "general")
         self._seed_guild_catalog_and_allow("20", "lounge")
@@ -597,14 +606,37 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertLess(default_usable, effective_content_byte_ceiling(4096))
         self.assertIn(f"up to {default_usable:,} ASCII characters", page.text)
         self.assertNotIn(f"up to {effective_content_byte_ceiling(4096):,} ASCII characters", page.text)
-        self.assertIn("Built-in assistant", page.text)
+        self.assertIn("No card selected", page.text)
+        self.assertIn("uses the stock prompt", page.text)
+        self.assertIn("Stock assistant", page.text)
         self.assertIn("Inherit", page.text)
+        self.assertNotIn("Built-in assistant", page.text)
         self.assertIn("#general", page.text)
         self.assertIn("#lounge", page.text)
         self.assertIn("Archivist", page.text)
         self.assertIn("Navigator", page.text)
+        self.assertIn("Assistant", page.text)
         self.assertIn("Threads inherit their parent channel", page.text)
         self.assertNotIn("arky", page.text.lower())
+
+        # Every numeric picker includes every card (seed + imports) exactly once, with seed selected as initial default.
+        all_card_ids = [str(c.id) for c in list_character_cards(self.conn)]
+        self.assertIn(str(seed.id), all_card_ids)
+        for select_id in ("default_character_id", "channel-override-10", "channel-override-20"):
+            m_sel = re.search(
+                rf'<select[^>]*id="{re.escape(select_id)}"[^>]*>(.*?)</select>',
+                page.text,
+                re.DOTALL,
+            )
+            assert m_sel is not None, select_id
+            opt_values = re.findall(r'<option value="([^"]*)"', m_sel.group(1))
+            numeric_opts = [v for v in opt_values if v.isdigit()]
+            self.assertEqual(sorted(numeric_opts), sorted(all_card_ids))
+            self.assertEqual(len(numeric_opts), len(set(numeric_opts)))
+
+        # Seed starts selected as global default and inherited separately in channel rows.
+        self.assertIn('data-effective-selection="10">Assistant<', page.text)
+        self.assertIn('data-effective-inherited="10">Inherited<', page.text)
 
         # Bad CSRF rejected with 403 and no change.
         bad_csrf = await self.client.post(
@@ -670,9 +702,39 @@ class TestChatPanel(_ChatPanelFixture):
         reloaded = await self.client.get("/chat")
         self.assertEqual(reloaded.status_code, 200)
         self.assertIn('data-effective-selection="10">Navigator<', reloaded.text)
-        self.assertIn('data-effective-selection="20">Built-in assistant<', reloaded.text)
+        self.assertIn('data-effective-selection="20">Stock assistant<', reloaded.text)
         saved_usable = estimate_usable_content_bytes(8192, char_name="Archivist")
         self.assertIn(f"up to {saved_usable:,} ASCII characters", reloaded.text)
+
+        # Numeric seed saves succeed for both global default and channel override.
+        saved_seed = await self.client.post(
+            "/chat/profiles",
+            data={
+                "csrf_token": self.csrf,
+                "revision": "1",
+                "guild_id": "7",
+                "default_character_id": str(seed.id),
+                "context_tokens": "4096",
+                "context_messages": "0",
+                "channel_override:10": str(seed.id),
+                "channel_override:20": "inherit",
+            },
+        )
+        self.assertEqual(saved_seed.status_code, 303, saved_seed.text)
+        row_seed = load_chat_settings_row(self.conn)
+        self.assertEqual(row_seed.revision, 2)
+        self.assertEqual(row_seed.default_character_id, seed.id)
+        ov10_seed = load_channel_chat_override(self.conn, guild_id="7", channel_id="10")
+        assert ov10_seed is not None
+        self.assertEqual(ov10_seed.character_id, seed.id)
+        self.assertIsNone(load_channel_chat_override(self.conn, guild_id="7", channel_id="20"))
+
+        # Duplicate name disambiguation applies uniformly to the seed too (no special seed label).
+        dup_assistant_id = self._import_card("Assistant")
+        dup_page = await self.client.get("/chat")
+        self.assertEqual(dup_page.status_code, 200)
+        self.assertIn(f"Assistant (#{seed.id})", dup_page.text)
+        self.assertIn(f"Assistant (#{dup_assistant_id})", dup_page.text)
 
         # Stale revision -> 409; out-of-range context_tokens / context_messages / unknown card / unallowed channel -> 400.
         stale = await self.client.post(
@@ -687,16 +749,37 @@ class TestChatPanel(_ChatPanelFixture):
         )
         self.assertEqual(stale.status_code, 409)
         for bad_form in (
-            {"revision": "1", "default_character_id": "", "context_tokens": "2047", "context_messages": "0"},
-            {"revision": "1", "default_character_id": "", "context_tokens": "32769", "context_messages": "0"},
-            {"revision": "1", "default_character_id": "", "context_tokens": "4096", "context_messages": "-1"},
-            {"revision": "1", "default_character_id": "", "context_tokens": "4096", "context_messages": "26"},
-            {"revision": "1", "default_character_id": "", "context_tokens": "4096"},
-            {"revision": "1", "default_character_id": "99999", "context_tokens": "4096", "context_messages": "0"},
-            {"revision": "1", "default_character_id": "", "context_tokens": "4096", "context_messages": "0", "channel_override:999": str(card_a)},
+            {"revision": "2", "default_character_id": "", "context_tokens": "2047", "context_messages": "0"},
+            {"revision": "2", "default_character_id": "", "context_tokens": "32769", "context_messages": "0"},
+            {"revision": "2", "default_character_id": "", "context_tokens": "4096", "context_messages": "-1"},
+            {"revision": "2", "default_character_id": "", "context_tokens": "4096", "context_messages": "26"},
+            {"revision": "2", "default_character_id": "", "context_tokens": "4096"},
+            {"revision": "2", "default_character_id": "99999", "context_tokens": "4096", "context_messages": "0"},
+            {"revision": "2", "default_character_id": "", "context_tokens": "4096", "context_messages": "0", "channel_override:999": str(card_a)},
         ):
             r = await self.client.post("/chat/profiles", data={"csrf_token": self.csrf, **bad_form})
             self.assertEqual(r.status_code, 400, bad_form)
+
+        # Unavailable selection keeps configured ID visible with factory-prompt explanation.
+        from aibot.core.db import transaction
+
+        self.conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with transaction(self.conn):
+                self.conn.execute("UPDATE chat_settings SET default_character_id = 7777 WHERE id = 1")
+                self.conn.execute(
+                    "UPDATE channel_chat_overrides SET character_id = 8888 "
+                    "WHERE guild_id = '7' AND channel_id = '10'"
+                )
+        finally:
+            self.conn.execute("PRAGMA foreign_keys = ON")
+
+        unavail_page = await self.client.get("/chat")
+        self.assertEqual(unavail_page.status_code, 200)
+        self.assertIn("Stock assistant (selected character unavailable)", unavail_page.text)
+        self.assertIn("#7777", unavail_page.text)
+        self.assertIn("#8888", unavail_page.text)
+        self.assertIn("factory prompt for that turn", unavail_page.text)
         self.provider.probe.assert_not_awaited()
 
     async def test_allowlist_remove_clears_override_and_readd_starts_with_inherit(self):
@@ -739,7 +822,8 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertIsNone(load_channel_chat_override(self.conn, guild_id="7", channel_id="10"))
         self.assertEqual(load_chat_settings_row(self.conn).revision, rev_before_remove + 2)
         page = await self.client.get("/chat")
-        self.assertIn('data-effective-selection="10">Built-in assistant (inherited)<', page.text)
+        self.assertIn('data-effective-selection="10">Stock assistant<', page.text)
+        self.assertIn('data-effective-inherited="10">Inherited<', page.text)
         self.provider.probe.assert_not_awaited()
 
     async def test_separate_bot_and_panel_connections_suppress_inflight_reply_on_profile_change(self):
@@ -946,7 +1030,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertIn("Clockwork Archivist", detail.text)
         self.assertIn("probability: off (40%)", detail.text)
         self.assertIn("selective: AND_ALL", detail.text)
-        card_id = list_character_cards(self.conn)[0].id
+        card_id = next(c.id for c in list_character_cards(self.conn) if c.name == "Clockwork Archivist")
 
         # 2. Wire real ChatProvider with fake upstream HTTP transport.
         calls: list[tuple[str, dict]] = []

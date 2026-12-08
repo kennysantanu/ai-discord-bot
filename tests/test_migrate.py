@@ -39,8 +39,8 @@ class TestMigrate(unittest.TestCase):
         self.assertEqual(current_version(self.conn), 0)
 
         applied = migrate(self.conn)
-        self.assertEqual(applied, [1, 2, 3, 4, 5, 6, 7, 8, 9])
-        self.assertEqual(current_version(self.conn), 9)
+        self.assertEqual(applied, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual(current_version(self.conn), 10)
 
         tables = {
             row["name"]
@@ -89,7 +89,7 @@ class TestMigrate(unittest.TestCase):
     def test_checksum_change_raises_migration_error(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
 
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
 
         sql_file = mig_dir / "001_foundation.sql"
         sql_file.write_text(sql_file.read_text(encoding="utf-8") + "\n-- tampered\n", encoding="utf-8")
@@ -100,19 +100,19 @@ class TestMigrate(unittest.TestCase):
     def test_failing_migration_leaves_no_partial_version(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
 
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
 
-        bad_file = mig_dir / "010_broken.sql"
+        bad_file = mig_dir / "011_broken.sql"
         bad_file.write_text(
             "CREATE TABLE partial_table (id INTEGER PRIMARY KEY);\n"
             "THIS IS NOT VALID SQL;\n",
             encoding="utf-8",
         )
 
-        with self.assertRaisesRegex(MigrationError, "migration 10"):
+        with self.assertRaisesRegex(MigrationError, "migration 11"):
             migrate(self.conn, mig_dir)
 
-        self.assertEqual(current_version(self.conn), 9)
+        self.assertEqual(current_version(self.conn), 10)
         partial = self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partial_table'"
         ).fetchone()
@@ -120,32 +120,32 @@ class TestMigrate(unittest.TestCase):
 
     def test_deleted_applied_migration_raises(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
-        (mig_dir / "010_extra.sql").write_text(
+        (mig_dir / "011_extra.sql").write_text(
             "CREATE TABLE extra (id INTEGER PRIMARY KEY);\n",
             encoding="utf-8",
         )
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
 
-        # Delete earlier applied migration while version 10 remains on disk.
+        # Delete earlier applied migration while version 11 remains on disk.
         (mig_dir / "001_foundation.sql").unlink()
         with self.assertRaisesRegex(MigrationError, "no corresponding file"):
             migrate(self.conn, mig_dir)
 
     def test_database_version_ahead_of_disk_raises(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
-        (mig_dir / "010_extra.sql").write_text(
+        (mig_dir / "011_extra.sql").write_text(
             "CREATE TABLE extra (id INTEGER PRIMARY KEY);\n",
             encoding="utf-8",
         )
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
 
-        (mig_dir / "010_extra.sql").unlink()
+        (mig_dir / "011_extra.sql").unlink()
         with self.assertRaisesRegex(MigrationError, "ahead of migrations on disk"):
             migrate(self.conn, mig_dir)
 
     def test_renamed_applied_migration_raises(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
 
         (mig_dir / "001_foundation.sql").rename(mig_dir / "001_renamed.sql")
         with self.assertRaisesRegex(MigrationError, "name mismatch"):
@@ -163,7 +163,7 @@ class TestMigrate(unittest.TestCase):
         for keyword, sql in cases:
             with self.subTest(keyword=keyword):
                 mig_dir = _copy_packaged_migrations(self.tmp / f"mig_{keyword.lower()}")
-                (mig_dir / "010_tx.sql").write_text(sql, encoding="utf-8")
+                (mig_dir / "011_tx.sql").write_text(sql, encoding="utf-8")
                 conn = connect(self.tmp / f"tx_{keyword.lower()}.db")
                 try:
                     with self.assertRaisesRegex(MigrationError, keyword):
@@ -174,14 +174,14 @@ class TestMigrate(unittest.TestCase):
 
     def test_quoted_literal_containing_commit_is_accepted_and_applied(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "mig_literal_commit")
-        (mig_dir / "010_literal_commit.sql").write_text(
+        (mig_dir / "011_literal_commit.sql").write_text(
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);\n"
             "INSERT INTO notes (body) VALUES ('hello; COMMIT; world');\n",
             encoding="utf-8",
         )
 
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
-        self.assertEqual(current_version(self.conn), 10)
+        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+        self.assertEqual(current_version(self.conn), 11)
         row = self.conn.execute("SELECT body FROM notes").fetchone()
         self.assertIsNotNone(row)
         self.assertEqual(row["body"], "hello; COMMIT; world")
@@ -206,7 +206,7 @@ class TestMigrate(unittest.TestCase):
 
     def test_non_utf8_migration_raises_migration_error(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "mig_bad_utf8")
-        (mig_dir / "010_invalid_utf8.sql").write_bytes(b"\xff\xfeCREATE TABLE x (id INT);\n")
+        (mig_dir / "011_invalid_utf8.sql").write_bytes(b"\xff\xfeCREATE TABLE x (id INT);\n")
 
         with self.assertRaisesRegex(MigrationError, "UTF-8"):
             migrate(self.conn, mig_dir)
@@ -227,10 +227,10 @@ class TestMigrate(unittest.TestCase):
             futures = [pool.submit(worker), pool.submit(worker)]
             results = sorted(f.result() for f in futures)
 
-        self.assertEqual(results, [[], [1, 2, 3, 4, 5, 6, 7, 8, 9]])
+        self.assertEqual(results, [[], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]])
         verify_conn = connect(db_path)
         try:
-            self.assertEqual(current_version(verify_conn), 9)
+            self.assertEqual(current_version(verify_conn), 10)
         finally:
             verify_conn.close()
 
@@ -268,8 +268,14 @@ class TestMigrate(unittest.TestCase):
                     "VALUES ('Archivist', 'chara_card_v2', 1, '{}', 'hash007', '2026-12-07T00:00:00+00:00')"
                 )
 
-            self.assertEqual(migrate(uconn), [8, 9])
-            self.assertEqual(current_version(uconn), 9)
+            self.assertEqual(migrate(uconn), [8, 9, 10])
+            self.assertEqual(current_version(uconn), 10)
+
+            seed_row = uconn.execute(
+                "SELECT id FROM character_cards WHERE import_hash = 'builtin:default'"
+            ).fetchone()
+            assert seed_row is not None
+            seed_id = int(seed_row["id"])
 
             row = uconn.execute(
                 "SELECT enabled, fallback_reply, base_url, model, revision, "
@@ -281,7 +287,7 @@ class TestMigrate(unittest.TestCase):
             self.assertEqual(row["base_url"], "https://provider.example/v1")
             self.assertEqual(row["model"], "m1")
             self.assertEqual(row["revision"], 4)
-            self.assertIsNone(row["default_character_id"])
+            self.assertEqual(row["default_character_id"], seed_id)
             self.assertEqual(row["context_tokens"], 4096)
             self.assertEqual(row["context_messages"], 0)
 
@@ -347,8 +353,14 @@ class TestMigrate(unittest.TestCase):
                     "context_tokens = 8192, revision = 7 WHERE id = 1"
                 )
 
-            self.assertEqual(migrate(uconn), [9])
-            self.assertEqual(current_version(uconn), 9)
+            self.assertEqual(migrate(uconn), [9, 10])
+            self.assertEqual(current_version(uconn), 10)
+
+            seed_row = uconn.execute(
+                "SELECT id FROM character_cards WHERE import_hash = 'builtin:default'"
+            ).fetchone()
+            assert seed_row is not None
+            seed_id = int(seed_row["id"])
 
             row = uconn.execute(
                 "SELECT enabled, fallback_reply, base_url, model, revision, "
@@ -361,7 +373,7 @@ class TestMigrate(unittest.TestCase):
             self.assertEqual(row["base_url"], "https://provider.example/v1")
             self.assertEqual(row["model"], "model-v8")
             self.assertEqual(row["revision"], 7)
-            self.assertIsNone(row["default_character_id"])
+            self.assertEqual(row["default_character_id"], seed_id)
             self.assertEqual(row["context_tokens"], 8192)
             self.assertEqual(row["context_messages"], 0)
 
@@ -379,6 +391,332 @@ class TestMigrate(unittest.TestCase):
             )
         finally:
             uconn.close()
+
+    def _copy_migrations_up_to(self, dest: Path, max_version: int) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        with default_migrations_dir() as pkg_dir:
+            for entry in sorted(pkg_dir.iterdir(), key=lambda p: p.name):
+                if not entry.is_file() or not entry.name.endswith(".sql"):
+                    continue
+                prefix = int(entry.name.split("_", 1)[0])
+                if prefix <= max_version:
+                    shutil.copy2(entry, dest / entry.name)
+        return dest
+
+    def test_migration_010_fresh_and_upgrade_009_null_and_numeric_defaults(self) -> None:
+        from datetime import datetime
+        from aibot.core.character_cards import (
+            BUILTIN_DEFAULT_CATALOG_KEY,
+            FACTORY_CHARACTER_NAME,
+            NORMALIZER_VERSION,
+            SOURCE_SPEC_BUILTIN,
+            _utc_iso,
+            canonical_definition_json,
+            delete_character_card,
+            factory_character_definition,
+            get_character_card_by_catalog_key,
+            import_character_card,
+        )
+        from aibot.core.chat_settings import ChatProfilesUpdate, update_chat_profiles
+
+        expected_seed_json = canonical_definition_json(factory_character_definition())
+
+        # 1. Fresh DB: seeds one Assistant row, sets default_character_id, canonical JSON, UTC ISO timestamp.
+        self.assertEqual(migrate(self.conn), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        seed_rows = self.conn.execute(
+            "SELECT id, name, source_spec, normalizer_version, definition_json, import_hash, created_at "
+            "FROM character_cards WHERE import_hash = ?",
+            (BUILTIN_DEFAULT_CATALOG_KEY,),
+        ).fetchall()
+        self.assertEqual(len(seed_rows), 1)
+        seed_raw = seed_rows[0]
+        self.assertGreater(int(seed_raw["id"]), 0)
+        self.assertEqual(seed_raw["name"], FACTORY_CHARACTER_NAME)
+        self.assertEqual(seed_raw["source_spec"], SOURCE_SPEC_BUILTIN)
+        self.assertEqual(seed_raw["normalizer_version"], NORMALIZER_VERSION)
+        self.assertEqual(seed_raw["import_hash"], BUILTIN_DEFAULT_CATALOG_KEY)
+        self.assertEqual(seed_raw["definition_json"].encode("utf-8"), expected_seed_json.encode("utf-8"))
+        created_at = str(seed_raw["created_at"])
+        self.assertIn("T", created_at)
+        self.assertTrue(created_at.endswith("+00:00"), created_at)
+        parsed_dt = datetime.fromisoformat(created_at)
+        self.assertEqual(parsed_dt, datetime.fromisoformat(_utc_iso(parsed_dt)))
+
+        cs_fresh = self.conn.execute(
+            "SELECT default_character_id, revision FROM chat_settings WHERE id = 1"
+        ).fetchone()
+        assert cs_fresh is not None
+        self.assertEqual(cs_fresh["default_character_id"], int(seed_raw["id"]))
+        self.assertEqual(cs_fresh["revision"], 0)
+
+        # Rerun migrations before and after deleting the unassigned seed: deleted seed stays deleted.
+        self.assertEqual(migrate(self.conn), [])
+        update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(expected_revision=0, default_character_id=None, context_tokens=4096),
+            actor="test",
+        )
+        delete_character_card(self.conn, int(seed_raw["id"]), expected_revision=1, actor="test")
+        self.assertIsNone(get_character_card_by_catalog_key(self.conn, BUILTIN_DEFAULT_CATALOG_KEY))
+        self.assertEqual(migrate(self.conn), [])
+        self.assertIsNone(get_character_card_by_catalog_key(self.conn, BUILTIN_DEFAULT_CATALOG_KEY))
+
+        # 2. Populated 009 upgrade with NULL global default + explicit NULL and numeric overrides.
+        mig_009_dir = self._copy_migrations_up_to(self.tmp / "mig_009", 9)
+        null_conn = connect(self.tmp / "upgrade_009_null.db")
+        try:
+            self.assertEqual(migrate(null_conn, mig_009_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+            imp = import_character_card(
+                null_conn,
+                b'{"name":"Existing Card","description":"Keep me","personality":"","scenario":"","first_mes":"","mes_example":""}',
+                actor="test",
+            )
+            with transaction(null_conn):
+                null_conn.execute(
+                    "UPDATE chat_settings SET revision = 5, default_character_id = NULL, "
+                    "context_tokens = 8192, context_messages = 4 WHERE id = 1"
+                )
+                null_conn.execute(
+                    "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                    "VALUES ('7', '10', '2026-12-07T00:00:00+00:00', 'test'), "
+                    "('7', '20', '2026-12-07T00:00:00+00:00', 'test')"
+                )
+                null_conn.execute(
+                    "INSERT INTO channel_chat_overrides (guild_id, channel_id, character_id) "
+                    "VALUES ('7', '10', NULL), ('7', '20', ?)",
+                    (imp.card_id,),
+                )
+            before_checksums = {
+                int(r["version"]): str(r["checksum"])
+                for r in null_conn.execute("SELECT version, checksum FROM schema_migrations").fetchall()
+            }
+            before_import = dict(
+                null_conn.execute("SELECT * FROM character_cards WHERE id = ?", (imp.card_id,)).fetchone()
+            )
+
+            self.assertEqual(migrate(null_conn), [10])
+            self.assertEqual(current_version(null_conn), 10)
+            self.assertEqual(null_conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+            seed = get_character_card_by_catalog_key(null_conn, BUILTIN_DEFAULT_CATALOG_KEY)
+            assert seed is not None
+            self.assertNotEqual(seed.id, imp.card_id)
+            self.assertEqual(seed.definition_json.encode("utf-8"), expected_seed_json.encode("utf-8"))
+
+            cs_row = null_conn.execute(
+                "SELECT default_character_id, revision, context_tokens, context_messages "
+                "FROM chat_settings WHERE id = 1"
+            ).fetchone()
+            assert cs_row is not None
+            self.assertEqual(cs_row["default_character_id"], seed.id)
+            self.assertEqual(cs_row["revision"], 5)
+            self.assertEqual(cs_row["context_tokens"], 8192)
+            self.assertEqual(cs_row["context_messages"], 4)
+
+            # Preserved existing card, channel overrides (including explicit NULL), and earlier checksums.
+            after_import = dict(
+                null_conn.execute("SELECT * FROM character_cards WHERE id = ?", (imp.card_id,)).fetchone()
+            )
+            self.assertEqual(after_import, before_import)
+            overrides = {
+                str(r["channel_id"]): r["character_id"]
+                for r in null_conn.execute(
+                    "SELECT channel_id, character_id FROM channel_chat_overrides ORDER BY channel_id"
+                ).fetchall()
+            }
+            self.assertEqual(overrides, {"10": None, "20": imp.card_id})
+            after_checksums = {
+                int(r["version"]): str(r["checksum"])
+                for r in null_conn.execute("SELECT version, checksum FROM schema_migrations WHERE version <= 9").fetchall()
+            }
+            self.assertEqual(after_checksums, before_checksums)
+        finally:
+            null_conn.close()
+
+        # 3. Populated 009 upgrade with existing numeric global default preserves it unchanged.
+        num_conn = connect(self.tmp / "upgrade_009_numeric.db")
+        try:
+            self.assertEqual(migrate(num_conn, mig_009_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+            imp = import_character_card(
+                num_conn,
+                b'{"name":"Assigned Card","description":"Stay default","personality":"","scenario":"","first_mes":"","mes_example":""}',
+                actor="test",
+            )
+            with transaction(num_conn):
+                num_conn.execute(
+                    "UPDATE chat_settings SET revision = 9, default_character_id = ? WHERE id = 1",
+                    (imp.card_id,),
+                )
+                num_conn.execute(
+                    "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                    "VALUES ('7', '10', '2026-12-07T00:00:00+00:00', 'test')"
+                )
+                num_conn.execute(
+                    "INSERT INTO channel_chat_overrides (guild_id, channel_id, character_id) "
+                    "VALUES ('7', '10', NULL)"
+                )
+
+            self.assertEqual(migrate(num_conn), [10])
+            self.assertEqual(num_conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            seed = get_character_card_by_catalog_key(num_conn, BUILTIN_DEFAULT_CATALOG_KEY)
+            assert seed is not None
+            cs_row = num_conn.execute(
+                "SELECT default_character_id, revision FROM chat_settings WHERE id = 1"
+            ).fetchone()
+            assert cs_row is not None
+            self.assertEqual(cs_row["default_character_id"], imp.card_id)
+            self.assertEqual(cs_row["revision"], 9)
+            ov = num_conn.execute(
+                "SELECT character_id FROM channel_chat_overrides WHERE guild_id = '7' AND channel_id = '10'"
+            ).fetchone()
+            assert ov is not None
+            self.assertIsNone(ov["character_id"])
+        finally:
+            num_conn.close()
+
+    def test_old_009_reader_connection_reads_migrated_cards_and_documents_prompt_compat_limit(self) -> None:
+        import json
+        from aibot.core.character_cards import (
+            BUILTIN_DEFAULT_CATALOG_KEY,
+            CharacterCardRecord,
+            import_character_card,
+        )
+        from aibot.core.chat_prompt import (
+            ResolvedProfile,
+            TranscriptRecord,
+            assemble_prompt,
+            is_factory_prompt_definition,
+            resolve_profile,
+        )
+        from aibot.core.chat_settings import load_chat_settings_row
+        from aibot.core.db import read_transaction
+
+        mig_009_dir = self._copy_migrations_up_to(self.tmp / "mig_009_reader", 9)
+        db_path = self.tmp / "reader_compat.db"
+        reader_conn = connect(db_path)
+        writer_conn = connect(db_path)
+        try:
+            self.assertEqual(migrate(reader_conn, mig_009_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+            imp = import_character_card(
+                reader_conn,
+                b'{"name":"Legacy Import","description":"Kept across 010","personality":"","scenario":"","first_mes":"","mes_example":""}',
+                actor="test",
+            )
+            # Touch reader_conn on 009 before migration 010 runs on writer_conn.
+            self.assertEqual(current_version(reader_conn), 9)
+
+            self.assertEqual(migrate(writer_conn), [10])
+            self.assertEqual(current_version(writer_conn), 10)
+
+            # Start a fresh read on the original 009 reader connection using the exact pre-010 query.
+            def _old_bot_query(conn: sqlite3.Connection, card_id: int) -> CharacterCardRecord:
+                row = conn.execute(
+                    "SELECT id, name, source_spec, normalizer_version, definition_json, import_hash, created_at "
+                    "FROM character_cards WHERE id = ?",
+                    (card_id,),
+                ).fetchone()
+                assert row is not None
+                defn_json = str(row["definition_json"])
+                defn = json.loads(defn_json)
+                assert isinstance(defn, dict)
+                return CharacterCardRecord(
+                    id=int(row["id"]),
+                    name=str(row["name"]),
+                    source_spec=str(row["source_spec"]),
+                    normalizer_version=int(row["normalizer_version"]),
+                    definition=defn,
+                    definition_json=defn_json,
+                    import_hash=str(row["import_hash"]),
+                    created_at=str(row["created_at"]),
+                    assignment_count=0,
+                )
+
+            with read_transaction(reader_conn):
+                settings = load_chat_settings_row(reader_conn)
+                assert settings.default_character_id is not None
+                seed_card = _old_bot_query(reader_conn, settings.default_character_id)
+                import_card = _old_bot_query(reader_conn, imp.card_id)
+
+            self.assertEqual(seed_card.import_hash, BUILTIN_DEFAULT_CATALOG_KEY)
+            self.assertEqual(import_card.import_hash, imp.import_hash)
+            self.assertEqual(import_card.definition["description"], "Kept across 010")
+
+            # Pre-010 resolver + assembler behavior vs old stock baseline.
+            stock_profile = ResolvedProfile(is_builtin=True)
+            pre010_resolved = resolve_profile(settings, None, seed_card)
+            self.assertFalse(pre010_resolved.is_builtin)
+
+            fixed_history = (
+                TranscriptRecord(source="member", speaker="Bob", text="earlier note"),
+                TranscriptRecord(source="bot", speaker="Helper", text="prior reply"),
+            )
+
+            old_stock_ctx0 = assemble_prompt(
+                profile=stock_profile,
+                user_text="Hello there",
+                author_name="Alice",
+                context_tokens=4096,
+                context_messages=0,
+            )
+            pre010_seed_ctx0 = assemble_prompt(
+                profile=pre010_resolved,
+                user_text="Hello there",
+                author_name="Alice",
+                context_tokens=4096,
+                context_messages=0,
+            )
+            # Documented compatibility limit: pre-010 context-0 payload differs on numeric seed.
+            self.assertNotEqual(pre010_seed_ctx0.messages, old_stock_ctx0.messages)
+
+            old_stock_ctx3 = assemble_prompt(
+                profile=stock_profile,
+                user_text="Hello there",
+                author_name="Alice",
+                context_tokens=4096,
+                context_messages=3,
+                history_records=fixed_history,
+            )
+            pre010_seed_ctx3 = assemble_prompt(
+                profile=pre010_resolved,
+                user_text="Hello there",
+                author_name="Alice",
+                context_tokens=4096,
+                context_messages=3,
+                history_records=fixed_history,
+            )
+            # Pre-010 positive-context payload matches old stock baseline.
+            self.assertEqual(pre010_seed_ctx3.messages, old_stock_ctx3.messages)
+
+            # Upgraded listener path runs equivalence helper between resolve_profile and assemble_prompt.
+            self.assertTrue(is_factory_prompt_definition(seed_card.name, seed_card.definition))
+            upgraded_profile = ResolvedProfile(
+                is_builtin=True,
+                card=None,
+                card_id=pre010_resolved.card_id,
+                source=pre010_resolved.source,
+                unavailable=False,
+            )
+            upgraded_ctx0 = assemble_prompt(
+                profile=upgraded_profile,
+                user_text="Hello there",
+                author_name="Alice",
+                context_tokens=4096,
+                context_messages=0,
+            )
+            upgraded_ctx3 = assemble_prompt(
+                profile=upgraded_profile,
+                user_text="Hello there",
+                author_name="Alice",
+                context_tokens=4096,
+                context_messages=3,
+                history_records=fixed_history,
+            )
+            self.assertEqual(upgraded_ctx0.messages, old_stock_ctx0.messages)
+            self.assertEqual(upgraded_ctx3.messages, old_stock_ctx3.messages)
+        finally:
+            reader_conn.close()
+            writer_conn.close()
 
 
 if __name__ == "__main__":

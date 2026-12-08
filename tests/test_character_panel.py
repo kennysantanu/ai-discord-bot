@@ -24,9 +24,13 @@ except ModuleNotFoundError:
     HAS_PANEL_DEPS = False
 
 from aibot.core.character_cards import (
+    BUILTIN_DEFAULT_CATALOG_KEY,
     MAX_UPLOAD_BYTES,
     PNG_SIGNATURE,
     get_character_card,
+    get_character_card_by_catalog_key,
+    import_character_card,
+    is_upload_import_hash,
     list_character_cards,
 )
 from aibot.core.chat_settings import load_chat_settings_row
@@ -325,20 +329,34 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             follow_redirects=follow_redirects,
         )
 
+    def _seed_card(self):
+        seed = get_character_card_by_catalog_key(self.conn, BUILTIN_DEFAULT_CATALOG_KEY)
+        assert seed is not None
+        return seed
+
+    def _imported_cards(self):
+        return [c for c in list_character_cards(self.conn) if is_upload_import_hash(c.import_hash)]
+
+    def _current_revision(self) -> int:
+        return load_chat_settings_row(self.conn).revision
+
     async def test_unauthenticated_and_setup_gate_redirect_or_reject(self) -> None:
+        main_imported_id = import_character_card(
+            self.conn, _json_bytes(_v1_card(name="Auth Fixture")), actor="test"
+        ).card_id
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.app),
             base_url="http://test",
         ) as anon:
             for method, path, kwargs in (
                 (anon.get, "/characters", {}),
-                (anon.get, "/characters/1", {}),
+                (anon.get, f"/characters/{main_imported_id}", {}),
                 (
                     anon.post,
                     "/characters/import",
                     {"files": {"file": ("card.json", _json_bytes(_v1_card()), "application/json")}},
                 ),
-                (anon.post, "/characters/1/delete", {"data": {}}),
+                (anon.post, f"/characters/{main_imported_id}/delete", {"data": {}}),
             ):
                 with self.subTest(path=path, method=method.__name__):
                     resp = await method(path, follow_redirects=False, **kwargs)
@@ -351,12 +369,15 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         fresh_conn = connect_panel(fresh_cfg.db_path)
         try:
             migrate(fresh_conn)
+            fresh_imported_id = import_character_card(
+                fresh_conn, _json_bytes(_v1_card(name="Setup Fixture")), actor="test"
+            ).card_id
             fresh_app = create_app(fresh_cfg, fresh_conn, now_fn=lambda: self.now)
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=fresh_app),
                 base_url="http://test",
             ) as fresh_client:
-                for path in ("/characters", "/characters/1"):
+                for path in ("/characters", f"/characters/{fresh_imported_id}"):
                     r = await fresh_client.get(path, follow_redirects=False)
                     self.assertEqual(r.status_code, 303)
                     self.assertEqual(r.headers["location"], "/setup")
@@ -367,7 +388,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r_imp.status_code, 403)
                 r_del = await fresh_client.post(
-                    "/characters/1/delete",
+                    f"/characters/{fresh_imported_id}/delete",
                     data={},
                     follow_redirects=False,
                 )
@@ -375,14 +396,15 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         finally:
             fresh_conn.close()
 
-        self.assertEqual(list_character_cards(self.conn), [])
+        self.assertEqual([c.id for c in self._imported_cards()], [main_imported_id])
+        self.assertIsNotNone(get_character_card(self.conn, main_imported_id))
         self.provider.probe.assert_not_awaited()
 
     async def test_csrf_rejection_on_import_and_delete(self) -> None:
         # Import one card so delete targets an existing row.
         created = await self._import_upload(_json_bytes(_v1_card()))
         self.assertEqual(created.status_code, 303)
-        card_id = list_character_cards(self.conn)[0].id
+        card_id = self._imported_cards()[0].id
 
         # Missing and wrong CSRF on multipart import.
         for label, bad_csrf in (("missing", "__OMIT__"), ("wrong", "0" * 32)):
@@ -407,7 +429,8 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resp.status_code, 403)
 
         # Catalog unchanged and csrf.rejected audit rows written.
-        self.assertEqual(len(list_character_cards(self.conn)), 1)
+        self.assertEqual(len(self._imported_cards()), 1)
+        self.assertEqual(len(list_character_cards(self.conn)), 2)
         self.assertIsNotNone(get_character_card(self.conn, card_id))
         csrf_audits = self.conn.execute(
             "SELECT COUNT(*) FROM audit_log WHERE action = 'csrf.rejected'"
@@ -576,6 +599,22 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             inp for inp in delete_inputs if inp.get("name") == "csrf_token" and inp.get("value") == self.csrf
         ]
         self.assertEqual(len(delete_csrf_inputs), 1)
+        delete_rev_inputs = [
+            inp for inp in delete_inputs if inp.get("name") == "revision" and inp.get("value") == "0"
+        ]
+        self.assertEqual(len(delete_rev_inputs), 1)
+
+        # Seed card is also shown on list and read-only detail page with direct assignment count.
+        seed = self._seed_card()
+        self.assertIn("Assistant", list_resp.text)
+        self.assertIn(f"/characters/{seed.id}", list_resp.text)
+        seed_detail = await self.client.get(f"/characters/{seed.id}")
+        self.assertEqual(seed_detail.status_code, 200)
+        self.assertIn("Assistant", seed_detail.text)
+        self.assertIn("builtin", seed_detail.text)
+        self.assertIn("1 assignment(s)", seed_detail.text)
+        self.assertNotIn("Original import hash", seed_detail.text)
+        self.assertIn("Original import hash", v1_detail.text)
         matching_disclosures = [
             d for d in detail_dom.confirm_disclosures if delete_action in d["form_actions"]  # type: ignore[operator]
         ]
@@ -604,9 +643,9 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         card = _v2_card({"name": "Duplicate Fixture"})
         first = await self._import_upload(_json_bytes(card), filename="first.json")
         self.assertEqual(first.status_code, 303)
-        cards_after_first = list_character_cards(self.conn)
-        self.assertEqual(len(cards_after_first), 1)
-        card_id = cards_after_first[0].id
+        imported_after_first = self._imported_cards()
+        self.assertEqual(len(imported_after_first), 1)
+        card_id = imported_after_first[0].id
 
         # Re-upload the same canonical card wrapped as a PNG.
         second = await self._import_upload(
@@ -622,7 +661,8 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Duplicate Fixture", page.text)
         self.assertIn("already in the catalog", page.text)
         self.assertNotIn("alert-error", page.text)
-        self.assertEqual(len(list_character_cards(self.conn)), 1)
+        self.assertEqual(len(self._imported_cards()), 1)
+        self.assertEqual(len(list_character_cards(self.conn)), 2)
 
     async def test_invalid_uploads_rejected_without_500(self) -> None:
         # 1. Unsupported spec family.
@@ -721,7 +761,8 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             r_no_file_mp.text,
         )
 
-        self.assertEqual(list_character_cards(self.conn), [])
+        self.assertEqual(self._imported_cards(), [])
+        self.assertEqual(len(list_character_cards(self.conn)), 1)
         self.provider.probe.assert_not_awaited()
 
     async def test_error_alerts_truncate_long_user_input_and_escape_html(self) -> None:
@@ -793,7 +834,8 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(alert_text.endswith("..."))
                 self.assertTrue(alert_text.startswith(expected_prefix))
 
-        self.assertEqual(list_character_cards(self.conn), [])
+        self.assertEqual(self._imported_cards(), [])
+        self.assertEqual(len(list_character_cards(self.conn)), 1)
 
     async def test_list_and_details_render_escaped_content_warnings_and_no_raw_html(self) -> None:
         xss_card = _v3_card(
@@ -842,7 +884,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         )
         imp = await self._import_upload(_json_bytes(xss_card))
         self.assertEqual(imp.status_code, 303)
-        card_id = list_character_cards(self.conn)[0].id
+        card_id = self._imported_cards()[0].id
 
         # Check list page escaping and unknown notice rejection.
         list_page = await self.client.get("/characters?notice=<script>notice_xss()</script>")
@@ -890,6 +932,10 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("&amp;lt;script&amp;gt;", detail_page.text)
 
     async def test_delete_unassigned_missing_and_conflict_paths(self) -> None:
+        from aibot.core.chat_settings import ChatProfilesUpdate, update_chat_profiles
+
+        seed = self._seed_card()
+
         # Import two cards.
         r1 = await self._import_upload(_json_bytes(_v1_card(name="Delete Me")))
         self.assertEqual(r1.status_code, 303)
@@ -900,18 +946,47 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         delete_id = by_name["Delete Me"]
         fk_id = by_name["Keep FK Referenced"]
 
-        # Unassigned delete succeeds -> 303 /characters?notice=deleted and writes audit row.
+        # Missing or malformed revision is rejected with 400.
+        for bad_payload in (
+            {"csrf_token": self.csrf},
+            {"csrf_token": self.csrf, "revision": "not-a-number"},
+            {"csrf_token": self.csrf, "revision": "-1"},
+            {"csrf_token": self.csrf, "revision": "0", "unexpected": "1"},
+        ):
+            r_bad = await self.client.post(f"/characters/{delete_id}/delete", data=bad_payload)
+            self.assertEqual(r_bad.status_code, 400, bad_payload)
+
+        # Unassigned delete succeeds -> 303 /characters?notice=deleted, bumps revision, and writes audit row.
+        rev0 = self._current_revision()
         deleted = await self.client.post(
             f"/characters/{delete_id}/delete",
-            data={"csrf_token": self.csrf},
+            data={"csrf_token": self.csrf, "revision": str(rev0)},
             follow_redirects=False,
         )
         self.assertEqual(deleted.status_code, 303)
         self.assertEqual(deleted.headers["location"], "/characters?notice=deleted")
+        self.assertEqual(self._current_revision(), rev0 + 1)
         self.assertIsNone(get_character_card(self.conn, delete_id))
         after_list = await self.client.get(deleted.headers["location"])
         self.assertEqual(after_list.status_code, 200)
         self.assertIn("Character card deleted.", after_list.text)
+
+        # Stale delete on already-deleted card returns 409 (not 404).
+        stale_deleted = await self.client.post(
+            f"/characters/{delete_id}/delete",
+            data={"csrf_token": self.csrf, "revision": str(rev0)},
+            follow_redirects=False,
+        )
+        self.assertEqual(stale_deleted.status_code, 409)
+
+        # Stale delete on existing card returns 409 and preserves the card.
+        stale_existing = await self.client.post(
+            f"/characters/{fk_id}/delete",
+            data={"csrf_token": self.csrf, "revision": str(rev0)},
+            follow_redirects=False,
+        )
+        self.assertEqual(stale_existing.status_code, 409)
+        self.assertIsNotNone(get_character_card(self.conn, fk_id))
 
         delete_audits = self.conn.execute(
             "SELECT actor, action, target, change_json FROM audit_log "
@@ -921,16 +996,19 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delete_audits[0]["actor"], PANEL_ACTOR)
         self.assertEqual(delete_audits[0]["target"], f"character_card:{delete_id}")
         self.assertEqual(json.loads(delete_audits[0]["change_json"])["card_id"], delete_id)
+        self.assertEqual(json.loads(delete_audits[0]["change_json"])["revision"], rev0 + 1)
 
-        # Missing card / huge int ID -> 404 without 500.
+        # Missing card / huge int ID with current revision -> 404 without 500 or revision bump.
+        rev_curr = self._current_revision()
         for missing_id in (delete_id, 999999, 10**25):
             r_get = await self.client.get(f"/characters/{missing_id}")
             self.assertEqual(r_get.status_code, 404)
             r_del = await self.client.post(
                 f"/characters/{missing_id}/delete",
-                data={"csrf_token": self.csrf},
+                data={"csrf_token": self.csrf, "revision": str(rev_curr)},
             )
             self.assertEqual(r_del.status_code, 404)
+        self.assertEqual(self._current_revision(), rev_curr)
 
         # Conflict path: foreign-key RESTRICT constraint blocks delete with 409.
         with transaction(self.conn):
@@ -947,7 +1025,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
 
         fk_conflict = await self.client.post(
             f"/characters/{fk_id}/delete",
-            data={"csrf_token": self.csrf},
+            data={"csrf_token": self.csrf, "revision": str(rev_curr)},
             follow_redirects=False,
         )
         self.assertEqual(fk_conflict.status_code, 409)
@@ -955,10 +1033,43 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.assertIn("currently referenced by channel assignments", fk_conflict.text)
         self.assertNotIn("1 assignment(s)", fk_conflict.text)
         self.assertIsNotNone(get_character_card(self.conn, fk_id))
-        delete_audits_after_conflict = self.conn.execute(
+        self.assertEqual(self._current_revision(), rev_curr)
+
+        # Seed card uses the same blocked and successful delete paths.
+        seed_conflict = await self.client.post(
+            f"/characters/{seed.id}/delete",
+            data={"csrf_token": self.csrf, "revision": str(rev_curr)},
+            follow_redirects=False,
+        )
+        self.assertEqual(seed_conflict.status_code, 409)
+        self.assertIn("Chat", seed_conflict.text)
+        self.assertIsNotNone(get_character_card(self.conn, seed.id))
+        self.assertEqual(self._current_revision(), rev_curr)
+
+        # Clear seed default assignment -> delete succeeds and bumps revision once.
+        unassigned = update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=rev_curr,
+                default_character_id=None,
+                context_tokens=4096,
+            ),
+            actor="test",
+        )
+        seed_deleted = await self.client.post(
+            f"/characters/{seed.id}/delete",
+            data={"csrf_token": self.csrf, "revision": str(unassigned.revision)},
+            follow_redirects=False,
+        )
+        self.assertEqual(seed_deleted.status_code, 303)
+        self.assertEqual(seed_deleted.headers["location"], "/characters?notice=deleted")
+        self.assertEqual(self._current_revision(), unassigned.revision + 1)
+        self.assertIsNone(get_character_card(self.conn, seed.id))
+
+        delete_audits_after = self.conn.execute(
             "SELECT COUNT(*) FROM audit_log WHERE action = 'character.card.delete'"
         ).fetchone()[0]
-        self.assertEqual(delete_audits_after_conflict, 1)
+        self.assertEqual(delete_audits_after, 2)
 
     async def test_no_provider_probe_or_chat_settings_write_during_import_or_delete(self) -> None:
         before_settings = load_chat_settings_row(self.conn)
@@ -980,18 +1091,29 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         r_bad = await self._import_upload(b"{bad json", filename="bad.json")
         self.assertEqual(r_bad.status_code, 400)
 
-        # Inspect and delete both cards.
-        for card in list_character_cards(self.conn):
-            detail = await self.client.get(f"/characters/{card.id}")
+        # Imports leave chat_settings completely unchanged.
+        self.assertEqual(load_chat_settings_row(self.conn), before_settings)
+
+        # Inspect and delete only the imported cards (seed stays assigned as default).
+        imported_ids = [card.id for card in self._imported_cards()]
+        self.assertEqual(len(imported_ids), 2)
+        for card_id in imported_ids:
+            detail = await self.client.get(f"/characters/{card_id}")
             self.assertEqual(detail.status_code, 200)
+            curr_rev = self._current_revision()
             deleted = await self.client.post(
-                f"/characters/{card.id}/delete",
-                data={"csrf_token": self.csrf},
+                f"/characters/{card_id}/delete",
+                data={"csrf_token": self.csrf, "revision": str(curr_rev)},
             )
             self.assertEqual(deleted.status_code, 303)
 
         self.provider.probe.assert_not_awaited()
-        self.assertEqual(load_chat_settings_row(self.conn), before_settings)
+        after_settings = load_chat_settings_row(self.conn)
+        self.assertEqual(after_settings.revision, before_settings.revision + len(imported_ids))
+        self.assertEqual(
+            replace(after_settings, revision=before_settings.revision, updated_at=before_settings.updated_at),
+            before_settings,
+        )
         after_chat_audits = self.conn.execute(
             "SELECT COUNT(*) FROM audit_log WHERE action LIKE 'chat.%'"
         ).fetchone()[0]
@@ -1004,70 +1126,81 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             update_chat_profiles,
         )
 
+        seed = self._seed_card()
         r1 = await self._import_upload(_json_bytes(_v1_card(name="Assigned Card")))
         self.assertEqual(r1.status_code, 303)
-        card = list_character_cards(self.conn)[0]
+        imported = next(c for c in list_character_cards(self.conn) if c.name == "Assigned Card")
 
         with transaction(self.conn):
             self.conn.execute(
                 "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
                 "VALUES ('7', '10', '2026-12-07T00:00:00+00:00', 'test')"
             )
-        update_chat_profiles(
-            self.conn,
-            ChatProfilesUpdate(
-                expected_revision=0,
-                default_character_id=card.id,
-                context_tokens=4096,
-                channel_overrides=(
-                    ChannelOverrideChange(
-                        guild_id="7", channel_id="10", inherit=False, character_id=card.id
+
+        for target_card in (imported, seed):
+            with self.subTest(card_name=target_card.name):
+                rev = self._current_revision()
+                update_chat_profiles(
+                    self.conn,
+                    ChatProfilesUpdate(
+                        expected_revision=rev,
+                        default_character_id=target_card.id,
+                        context_tokens=4096,
+                        channel_overrides=(
+                            ChannelOverrideChange(
+                                guild_id="7",
+                                channel_id="10",
+                                inherit=False,
+                                character_id=target_card.id,
+                            ),
+                        ),
                     ),
-                ),
-            ),
-            actor="test",
-        )
+                    actor="test",
+                )
 
-        list_page = await self.client.get("/characters")
-        self.assertEqual(list_page.status_code, 200)
-        self.assertIn('<td data-label="Assignments">2</td>', list_page.text)
+                list_page = await self.client.get("/characters")
+                self.assertEqual(list_page.status_code, 200)
+                self.assertIn('<td data-label="Assignments">2</td>', list_page.text)
 
-        detail_page = await self.client.get(f"/characters/{card.id}")
-        self.assertEqual(detail_page.status_code, 200)
-        self.assertIn("2 assignment(s)", detail_page.text)
+                detail_page = await self.client.get(f"/characters/{target_card.id}")
+                self.assertEqual(detail_page.status_code, 200)
+                self.assertIn("2 assignment(s)", detail_page.text)
 
-        # Attempting to delete returns 409 conflict and preserves the card.
-        conflict = await self.client.post(
-            f"/characters/{card.id}/delete",
-            data={"csrf_token": self.csrf},
-            follow_redirects=False,
-        )
-        self.assertEqual(conflict.status_code, 409)
-        self.assertIn("2 assignment(s)", conflict.text)
-        self.assertIsNotNone(get_character_card(self.conn, card.id))
+                # Attempting to delete returns 409 conflict and preserves the card.
+                curr_rev = self._current_revision()
+                conflict = await self.client.post(
+                    f"/characters/{target_card.id}/delete",
+                    data={"csrf_token": self.csrf, "revision": str(curr_rev)},
+                    follow_redirects=False,
+                )
+                self.assertEqual(conflict.status_code, 409)
+                self.assertIn("2 assignment(s)", conflict.text)
+                self.assertIsNotNone(get_character_card(self.conn, target_card.id))
 
-        # Unassign global + channel override -> count drops to 0 and delete succeeds.
-        update_chat_profiles(
-            self.conn,
-            ChatProfilesUpdate(
-                expected_revision=1,
-                default_character_id=None,
-                context_tokens=4096,
-                channel_overrides=(
-                    ChannelOverrideChange(guild_id="7", channel_id="10", inherit=True),
-                ),
-            ),
-            actor="test",
-        )
-        list_after = await self.client.get("/characters")
-        self.assertIn('<td data-label="Assignments">0</td>', list_after.text)
-        deleted = await self.client.post(
-            f"/characters/{card.id}/delete",
-            data={"csrf_token": self.csrf},
-            follow_redirects=False,
-        )
-        self.assertEqual(deleted.status_code, 303)
-        self.assertIsNone(get_character_card(self.conn, card.id))
+                # Unassign global + channel override -> count drops to 0 and delete succeeds.
+                update_chat_profiles(
+                    self.conn,
+                    ChatProfilesUpdate(
+                        expected_revision=curr_rev,
+                        default_character_id=None,
+                        context_tokens=4096,
+                        channel_overrides=(
+                            ChannelOverrideChange(guild_id="7", channel_id="10", inherit=True),
+                        ),
+                    ),
+                    actor="test",
+                )
+                list_after = await self.client.get("/characters")
+                self.assertIn('<td data-label="Assignments">0</td>', list_after.text)
+                del_rev = self._current_revision()
+                deleted = await self.client.post(
+                    f"/characters/{target_card.id}/delete",
+                    data={"csrf_token": self.csrf, "revision": str(del_rev)},
+                    follow_redirects=False,
+                )
+                self.assertEqual(deleted.status_code, 303)
+                self.assertIsNone(get_character_card(self.conn, target_card.id))
+                self.assertEqual(self._current_revision(), del_rev + 1)
         self.provider.probe.assert_not_awaited()
 
     async def test_character_detail_shows_read_only_lore_activation_metadata_without_new_controls(
@@ -1125,7 +1258,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.assertIn("case sensitive", detail.text)
         self.assertIn("whole words", detail.text)
         # Detail page contains only the layout logout form and card delete form (no new controls).
-        card_id = list_character_cards(self.conn)[0].id
+        card_id = next(c.id for c in list_character_cards(self.conn) if c.name == "Lore Metadata Viewer")
         dom = _inspect(detail.text)
         self.assertFalse(dom.has_inline_script)
         self.assertEqual(

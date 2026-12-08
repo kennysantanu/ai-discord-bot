@@ -19,32 +19,53 @@ from unittest import mock
 import zlib
 
 from aibot.core.character_cards import (
+    BUILTIN_DEFAULT_CATALOG_KEY,
+    CUSTOM_CATALOG_KEY_PREFIX,
+    FACTORY_CHARACTER_NAME,
     MAX_DECODED_JSON_BYTES,
+    MAX_EXAMPLE_BLOCKS,
     MAX_LORE_CONTENT_BYTES,
     MAX_LORE_KEY_BYTES,
     MAX_NAME_CODE_POINTS,
+    MAX_NORMALIZED_JSON_BYTES,
     MAX_TEXT_FIELD_BYTES,
     MAX_UPLOAD_BYTES,
     MAX_WARNING_LENGTH,
     MAX_WARNINGS,
     NORMALIZER_VERSION,
     PNG_SIGNATURE,
+    SOURCE_SPEC_BUILTIN,
+    SOURCE_SPEC_CUSTOM,
     SOURCE_SPEC_V1,
     SOURCE_SPEC_V2,
     SOURCE_SPEC_V3,
     CharacterCardConflictError,
+    CharacterCardDraft,
+    CharacterCardFormValidationError,
     CharacterCardNotFoundError,
     CharacterCardParseError,
+    CharacterCardRevisionConflictError,
     CharacterCardValidationError,
+    canonical_definition_json,
     compute_import_hash,
     count_card_assignments,
+    create_character_card,
     delete_character_card,
+    expected_form_text,
     extract_png_card_payload,
+    factory_character_definition,
     get_character_card,
+    get_character_card_by_catalog_key,
     import_character_card,
+    is_upload_import_hash,
     list_character_cards,
+    load_character_card_snapshot,
     normalize_character_card,
+    parse_editor_examples,
     parse_strict_json,
+    render_textarea_value,
+    serialize_examples_for_editor,
+    update_character_card,
 )
 from aibot.core.db import connect, transaction
 from aibot.core.migrate import current_version, default_migrations_dir, migrate
@@ -710,7 +731,7 @@ class TestCardNormalizationAndLimits(unittest.TestCase):
                 self.assertEqual(record.definition["lore_entries"][0]["content"], "<lore>text</lore>")
                 self.assertTrue(any("<bad>" in w for w in record.definition["warnings"]))
 
-                summary = list_character_cards(conn)[0]
+                summary = next(c for c in list_character_cards(conn) if c.id == res.card_id)
                 self.assertEqual(summary.name, xss_name)
             finally:
                 conn.close()
@@ -1451,9 +1472,15 @@ class TestCanonicalHashingAndCatalog(unittest.TestCase):
         self.assertEqual(len(card_ids), 1)
         self.assertEqual(sum(1 for _, dup in results if not dup), 1)
         self.assertEqual(sum(1 for _, dup in results if dup), workers - 1)
-        self.assertEqual(len(list_character_cards(self.conn)), 1)
+        imported_cards = [c for c in list_character_cards(self.conn) if is_upload_import_hash(c.import_hash)]
+        self.assertEqual(len(imported_cards), 1)
+        self.assertEqual(len(list_character_cards(self.conn)), 2)
 
     def test_catalog_crud_audit_revision_and_delete_conflict(self) -> None:
+        from aibot.core.chat_settings import ChatProfilesUpdate, update_chat_profiles
+
+        seed = get_character_card_by_catalog_key(self.conn, BUILTIN_DEFAULT_CATALOG_KEY)
+        assert seed is not None
         rev_before = self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()["revision"]
         t1 = datetime(2026, 12, 7, 10, 0, 0, tzinfo=timezone.utc)
         t2 = datetime(2026, 12, 7, 11, 0, 0, tzinfo=timezone.utc)
@@ -1471,11 +1498,17 @@ class TestCanonicalHashingAndCatalog(unittest.TestCase):
             now=t2,
         )
 
-        # Listing orders newest first and shows assignment_count=0.
+        # Imports leave chat_settings.revision unchanged.
+        rev_after_imports = self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()["revision"]
+        self.assertEqual(rev_after_imports, rev_before)
+
+        # Listing orders newest first and includes the seed plus both imports.
         listed = list_character_cards(self.conn)
-        self.assertEqual([c.id for c in listed], [res2.card_id, res1.card_id])
-        self.assertEqual(listed[0].assignment_count, 0)
+        imported_listed = [c for c in listed if is_upload_import_hash(c.import_hash)]
+        self.assertEqual([c.id for c in imported_listed], [res2.card_id, res1.card_id])
+        self.assertEqual(imported_listed[0].assignment_count, 0)
         self.assertEqual(count_card_assignments(self.conn, res1.card_id), 0)
+        self.assertEqual(count_card_assignments(self.conn, seed.id), 1)
 
         # Fetch returns full parsed definition.
         fetched = get_character_card(self.conn, res1.card_id)
@@ -1484,27 +1517,65 @@ class TestCanonicalHashingAndCatalog(unittest.TestCase):
         self.assertEqual(fetched.definition["description"], "Secret prompt body one")
         self.assertIsNone(get_character_card(self.conn, 999999))
 
-        # Delete unassigned card succeeds.
-        delete_character_card(self.conn, res2.card_id, actor="admin", now=t2)
+        # Delete unassigned import succeeds and increments chat_settings.revision once.
+        rev_after_delete = delete_character_card(
+            self.conn, res2.card_id, expected_revision=rev_after_imports, actor="admin", now=t2
+        )
+        self.assertEqual(rev_after_delete, rev_before + 1)
+        self.assertEqual(
+            self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()["revision"],
+            rev_before + 1,
+        )
         self.assertIsNone(get_character_card(self.conn, res2.card_id))
 
-        # Deleting missing card raises CharacterCardNotFoundError.
+        # Deleting missing card raises CharacterCardNotFoundError and leaves revision unchanged.
         with self.assertRaises(CharacterCardNotFoundError):
-            delete_character_card(self.conn, res2.card_id)
+            delete_character_card(self.conn, res2.card_id, expected_revision=rev_after_delete)
+        self.assertEqual(
+            self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()["revision"],
+            rev_after_delete,
+        )
 
-        # Unassigned imports and deletes leave chat_settings.revision unchanged.
-        rev_after = self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()["revision"]
-        self.assertEqual(rev_after, rev_before)
+        # Deleting assigned seed raises CharacterCardConflictError and leaves revision unchanged.
+        with self.assertRaises(CharacterCardConflictError) as cm_seed:
+            delete_character_card(self.conn, seed.id, expected_revision=rev_after_delete, actor="admin", now=t2)
+        self.assertEqual(cm_seed.exception.assignment_count, 1)
+        self.assertEqual(
+            self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()["revision"],
+            rev_after_delete,
+        )
+        self.assertIsNotNone(get_character_card(self.conn, seed.id))
+
+        # Unassigning seed allows deletion and bumps revision once.
+        unassigned = update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=rev_after_delete,
+                default_character_id=None,
+                context_tokens=4096,
+            ),
+            actor="admin",
+            now=t2,
+        )
+        rev_after_seed_delete = delete_character_card(
+            self.conn, seed.id, expected_revision=unassigned.revision, actor="admin", now=t2
+        )
+        self.assertEqual(rev_after_seed_delete, unassigned.revision + 1)
+        self.assertIsNone(get_character_card(self.conn, seed.id))
 
         # Audit entries store metadata only, never card prompt text.
         audits = self.conn.execute(
-            "SELECT action, change_json FROM audit_log WHERE action LIKE 'character.card.%'"
+            "SELECT action, change_json FROM audit_log WHERE action LIKE 'character.card.%' ORDER BY id ASC"
         ).fetchall()
-        self.assertEqual(len(audits), 3)
+        self.assertEqual(len(audits), 4)
         for row in audits:
             self.assertNotIn("Secret prompt body", row["change_json"])
+        seed_del_audit = json.loads(audits[-1]["change_json"])
+        self.assertEqual(seed_del_audit["card_id"], seed.id)
+        self.assertEqual(seed_del_audit["kind"], SOURCE_SPEC_BUILTIN)
+        self.assertEqual(seed_del_audit["revision"], rev_after_seed_delete)
 
-        # Foreign-key referencing table triggers CharacterCardConflictError atomically.
+        # Foreign-key referencing table triggers CharacterCardConflictError atomically without revision bump.
         with transaction(self.conn):
             self.conn.execute(
                 "CREATE TABLE test_card_refs ("
@@ -1515,13 +1586,20 @@ class TestCanonicalHashingAndCatalog(unittest.TestCase):
             self.conn.execute("INSERT INTO test_card_refs (card_id) VALUES (?)", (res1.card_id,))
 
         with self.assertRaises(CharacterCardConflictError) as cm_fk:
-            delete_character_card(self.conn, res1.card_id)
+            delete_character_card(self.conn, res1.card_id, expected_revision=rev_after_seed_delete)
         self.assertEqual(cm_fk.exception.category, "card_in_use")
         self.assertEqual(cm_fk.exception.assignment_count, 0)
         self.assertIn("currently referenced by channel assignments", str(cm_fk.exception))
+        self.assertEqual(
+            self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()["revision"],
+            rev_after_seed_delete,
+        )
         self.assertIsNotNone(get_character_card(self.conn, res1.card_id))
         self.assertEqual(count_card_assignments(self.conn, res1.card_id), 0)
-        self.assertEqual(list_character_cards(self.conn)[0].assignment_count, 0)
+        self.assertEqual(
+            next(c for c in list_character_cards(self.conn) if c.id == res1.card_id).assignment_count,
+            0,
+        )
 
 
 class TestCharacterCardsMigration(unittest.TestCase):
@@ -1536,8 +1614,8 @@ class TestCharacterCardsMigration(unittest.TestCase):
         conn = connect(self.tmp / "empty.db")
         try:
             applied = migrate(conn)
-            self.assertEqual(applied, [1, 2, 3, 4, 5, 6, 7, 8, 9])
-            self.assertEqual(current_version(conn), 9)
+            self.assertEqual(applied, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+            self.assertEqual(current_version(conn), 10)
 
             cols = [
                 (str(r["name"]), str(r["type"]), int(r["notnull"]), int(r["pk"]))
@@ -1601,8 +1679,11 @@ class TestCharacterCardsMigration(unittest.TestCase):
                     "UPDATE chat_settings SET fallback_reply = 'custom-fallback', revision = 3 WHERE id = 1"
                 )
 
-            self.assertEqual(migrate(conn), [7, 8, 9])
-            self.assertEqual(current_version(conn), 9)
+            self.assertEqual(migrate(conn), [7, 8, 9, 10])
+            self.assertEqual(current_version(conn), 10)
+
+            seed = get_character_card_by_catalog_key(conn, BUILTIN_DEFAULT_CATALOG_KEY)
+            assert seed is not None
 
             settings_row = conn.execute(
                 "SELECT fallback_reply, revision, default_character_id, context_tokens, context_messages "
@@ -1611,7 +1692,7 @@ class TestCharacterCardsMigration(unittest.TestCase):
             assert settings_row is not None
             self.assertEqual(settings_row["fallback_reply"], "custom-fallback")
             self.assertEqual(settings_row["revision"], 3)
-            self.assertIsNone(settings_row["default_character_id"])
+            self.assertEqual(settings_row["default_character_id"], seed.id)
             self.assertEqual(settings_row["context_tokens"], 4096)
             self.assertEqual(settings_row["context_messages"], 0)
 
@@ -1620,17 +1701,17 @@ class TestCharacterCardsMigration(unittest.TestCase):
             self.assertIn("context_tokens", cs_cols)
             self.assertIn("context_messages", cs_cols)
 
-            # New table is ready for imports and all 9 migration checksums are recorded.
+            # New table is ready for imports and all 10 migration checksums are recorded.
             res = import_character_card(conn, _json_bytes(_v1_card(name="Post-Upgrade Card")))
             self.assertFalse(res.duplicate)
             checksum_count = conn.execute(
                 "SELECT COUNT(*) FROM schema_migrations WHERE length(checksum) = 64"
             ).fetchone()[0]
-            self.assertEqual(checksum_count, 9)
+            self.assertEqual(checksum_count, 10)
         finally:
             conn.close()
 
-    def test_pr2_pinned_fixture_upgrades_and_activates_without_reimport(self) -> None:
+    def test_pinned_fixture_upgrades_and_activates_without_reimport(self) -> None:
         from aibot.core.chat_prompt import (
             AFTER_LORE_SECTION_HEADER,
             BEFORE_LORE_SECTION_HEADER,
@@ -1645,7 +1726,7 @@ class TestCharacterCardsMigration(unittest.TestCase):
             update_chat_profiles,
         )
 
-        # Build the exact PR 2 schema (migrations 1..7 only).
+        # Build an earlier schema (migrations 1..7 only).
         mig_007_dir = self.tmp / "mig_007"
         mig_007_dir.mkdir()
         with default_migrations_dir() as pkg_dir:
@@ -1660,7 +1741,7 @@ class TestCharacterCardsMigration(unittest.TestCase):
             ):
                 shutil.copy2(pkg_dir / name, mig_007_dir / name)
 
-        # Exact PR 2 pinned lore fixture from test_pinned_normalizer_v1_lore_shape_and_defaults.
+        # Exact pinned lore fixture from test_pinned_normalizer_v1_lore_shape_and_defaults.
         pinned_fixture = _v3_card(
             {
                 "name": "Pinned Lore Fixture",
@@ -1765,9 +1846,9 @@ class TestCharacterCardsMigration(unittest.TestCase):
             original_id = imported.card_id
             original_hash = imported.import_hash
 
-            # Upgrade from PR 2 schema to latest schema (migrations 8 and 9).
-            self.assertEqual(migrate(conn), [8, 9])
-            self.assertEqual(current_version(conn), 9)
+            # Upgrade from an earlier schema to latest schema (migrations 8, 9, and 10).
+            self.assertEqual(migrate(conn), [8, 9, 10])
+            self.assertEqual(current_version(conn), 10)
 
             with transaction(conn):
                 conn.execute(
@@ -1786,7 +1867,9 @@ class TestCharacterCardsMigration(unittest.TestCase):
                 ),
                 actor="test",
             )
-            self.assertEqual(len(list_character_cards(conn)), 1)
+            imported_only = [c for c in list_character_cards(conn) if is_upload_import_hash(c.import_hash)]
+            self.assertEqual(len(imported_only), 1)
+            self.assertEqual(len(list_character_cards(conn)), 2)
 
             snapshot = capture_mention_snapshot(conn, guild_id=7, channel_id=10, parent_id=None)
             assert snapshot is not None and snapshot.card is not None
@@ -1829,6 +1912,553 @@ class TestCharacterCardsMigration(unittest.TestCase):
             self.assertLessEqual(assembled.estimated_tokens, 4096 - 1024)
         finally:
             conn.close()
+
+
+class TestEditableCharacterCardMutations(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+        self.db_path = self.tmp / "editable.db"
+        self.conn = connect(self.db_path)
+        migrate(self.conn)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self._tmpdir.cleanup()
+
+    def _rev(self) -> int:
+        return int(self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()["revision"])
+
+    def test_edit_seed_and_imported_cards_noop_stale_and_preserve_metadata(self) -> None:
+        seed = get_character_card_by_catalog_key(self.conn, BUILTIN_DEFAULT_CATALOG_KEY)
+        assert seed is not None
+
+        # Import a rich V3 card with lore, greetings, creator metadata, warnings, and unrecognized examples.
+        rich_card = _v3_card(
+            {
+                "name": "Archive Keeper",
+                "description": "Keeps charts.",
+                "personality": "Calm.",
+                "scenario": "Observatory.",
+                "first_mes": "Welcome to the dome.",
+                "alternate_greetings": ["Hello again."],
+                "mes_example": (
+                    "<START>\n{{user}}: Hi\n{{char}}: Hello.\nline two\n"
+                    "<START>\nunrecognized raw example"
+                ),
+                "system_prompt": "Stay factual.",
+                "post_history_instructions": "Be brief.",
+                "creator": "Guild Archivist",
+                "character_version": "2.1",
+                "creator_notes": "Original notes.",
+                "tags": ["archival", "calm"],
+                "nickname": "Keeper",
+                "character_book": {
+                    "entries": [
+                        {
+                            "keys": ["comet"],
+                            "content": "Comets appear every century.",
+                            "enabled": True,
+                            "insertion_order": 10,
+                            "position": "before_char",
+                        }
+                    ]
+                },
+            },
+            spec_version="3.1",
+        )
+        imp = import_character_card(self.conn, _json_bytes(rich_card), actor="admin")
+        imp_before = get_character_card(self.conn, imp.card_id)
+        assert imp_before is not None
+
+        # Current no-op on both seed and imported card leaves revision and audit unchanged.
+        for card in (seed, imp_before):
+            rev, snap = load_character_card_snapshot(self.conn, card.id)
+            assert snap is not None
+            draft = CharacterCardDraft(
+                name=f"  {snap.name}  ",
+                description=expected_form_text(snap.definition["description"]).replace("\n", "\r\n"),
+                personality=expected_form_text(snap.definition["personality"]),
+                scenario=expected_form_text(snap.definition["scenario"]),
+                system_prompt=expected_form_text(snap.definition["system_prompt"]),
+                post_history_instructions=expected_form_text(snap.definition["post_history_instructions"]),
+                examples_text=expected_form_text(serialize_examples_for_editor(snap.definition["examples"])),
+            )
+            res = update_character_card(self.conn, card.id, draft, expected_revision=rev, actor="admin")
+            self.assertFalse(res.changed)
+            self.assertEqual(res.revision, rev)
+            self.assertEqual(res.changed_fields, ())
+        self.assertEqual(self._rev(), 0)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM audit_log WHERE action = 'character.card.update'").fetchone()[0],
+            0,
+        )
+
+        # Edit seed in place -> preserves catalog key, provenance, assignment, and bumps revision.
+        seed_edit = update_character_card(
+            self.conn,
+            seed.id,
+            CharacterCardDraft(
+                name="Helpful Guide",
+                description="SECRET_SEED_PROMPT_TEXT",
+                system_prompt="Stay concise.",
+            ),
+            expected_revision=0,
+            actor="admin",
+        )
+        self.assertTrue(seed_edit.changed)
+        self.assertEqual(seed_edit.revision, 1)
+        self.assertEqual(seed_edit.changed_fields, ("description", "name", "system_prompt"))
+        self.assertEqual(seed_edit.card.id, seed.id)
+        self.assertEqual(seed_edit.card.catalog_key, BUILTIN_DEFAULT_CATALOG_KEY)
+        self.assertEqual(seed_edit.card.source_spec, SOURCE_SPEC_BUILTIN)
+        self.assertEqual(count_card_assignments(self.conn, seed.id), 1)
+
+        # Stale no-op MUST raise CharacterCardRevisionConflictError even when draft matches current row!
+        with self.assertRaises(CharacterCardRevisionConflictError) as cm_stale:
+            update_character_card(
+                self.conn,
+                seed.id,
+                CharacterCardDraft(
+                    name="Helpful Guide",
+                    description="SECRET_SEED_PROMPT_TEXT",
+                    system_prompt="Stay concise.",
+                ),
+                expected_revision=0,
+                actor="admin",
+            )
+        self.assertEqual(cm_stale.exception.expected_revision, 0)
+        self.assertEqual(cm_stale.exception.actual_revision, 1)
+
+        # Current revision targeting missing card returns CharacterCardNotFoundError without bumping revision.
+        with self.assertRaises(CharacterCardNotFoundError):
+            update_character_card(
+                self.conn,
+                999999,
+                CharacterCardDraft(name="Missing"),
+                expected_revision=1,
+                actor="admin",
+            )
+        self.assertEqual(self._rev(), 1)
+
+        # Edit imported card in place -> preserves hash, source_spec, lore, greetings, metadata, unrecognized_examples, warnings.
+        imp_edit = update_character_card(
+            self.conn,
+            imp.card_id,
+            CharacterCardDraft(
+                name="Edited Keeper",
+                description="SECRET_IMPORT_DESC",
+                personality="Calm.",
+                scenario="Observatory.",
+                system_prompt="Stay factual.",
+                post_history_instructions="Be brief.",
+                examples_text="",  # Clears active examples, preserves unrecognized_examples!
+            ),
+            expected_revision=1,
+            actor="admin",
+        )
+        self.assertTrue(imp_edit.changed)
+        self.assertEqual(imp_edit.revision, 2)
+        self.assertEqual(imp_edit.changed_fields, ("description", "examples", "name"))
+        self.assertEqual(imp_edit.card.import_hash, imp.import_hash)
+        self.assertEqual(imp_edit.card.source_spec, imp_before.source_spec)
+        self.assertEqual(imp_edit.card.definition["examples"], [])
+        self.assertEqual(
+            imp_edit.card.definition["unrecognized_examples"],
+            imp_before.definition["unrecognized_examples"],
+        )
+        self.assertEqual(imp_edit.card.definition["lore_entries"], imp_before.definition["lore_entries"])
+        self.assertEqual(imp_edit.card.definition["greetings"], imp_before.definition["greetings"])
+        self.assertEqual(
+            imp_edit.card.definition["creator_metadata"],
+            imp_before.definition["creator_metadata"],
+        )
+        self.assertEqual(imp_edit.card.definition["warnings"], imp_before.definition["warnings"])
+
+        # Audit entries carry metadata only (no name, prompt, or example text).
+        update_audits = self.conn.execute(
+            "SELECT target, change_json FROM audit_log WHERE action = 'character.card.update' ORDER BY id ASC"
+        ).fetchall()
+        self.assertEqual(len(update_audits), 2)
+        for row in update_audits:
+            raw = row["change_json"]
+            for secret in ("Helpful Guide", "Edited Keeper", "SECRET_SEED_PROMPT_TEXT", "SECRET_IMPORT_DESC"):
+                self.assertNotIn(secret, raw)
+        first_audit = json.loads(update_audits[0]["change_json"])
+        self.assertEqual(
+            first_audit,
+            {
+                "card_id": seed.id,
+                "changed_fields": ["description", "name", "system_prompt"],
+                "kind": SOURCE_SPEC_BUILTIN,
+                "normalizer_version": NORMALIZER_VERSION,
+                "revision": 1,
+                "source_spec": SOURCE_SPEC_BUILTIN,
+            },
+        )
+        second_audit = json.loads(update_audits[1]["change_json"])
+        self.assertEqual(second_audit["kind"], "imported")
+        self.assertEqual(second_audit["changed_fields"], ["description", "examples", "name"])
+
+    def test_custom_create_duplicate_submission_and_concurrent_writers_same_revision(self) -> None:
+        rev0 = self._rev()
+        created = create_character_card(
+            self.conn,
+            CharacterCardDraft(
+                name="Custom Helper",
+                description="SECRET_CUSTOM_DESC",
+                examples_text="{{user}}: Ping\n{{char}}: Pong",
+            ),
+            expected_revision=rev0,
+            actor="admin",
+        )
+        self.assertTrue(created.changed)
+        self.assertEqual(created.revision, rev0 + 1)
+        self.assertEqual(created.card.source_spec, SOURCE_SPEC_CUSTOM)
+        self.assertTrue(created.card.catalog_key.startswith(CUSTOM_CATALOG_KEY_PREFIX))
+        self.assertFalse(is_upload_import_hash(created.card.catalog_key))
+        self.assertEqual(created.card.assignment_count, 0)
+
+        # Duplicate create submission with same revision fails with 409 and creates no second row.
+        with self.assertRaises(CharacterCardRevisionConflictError):
+            create_character_card(
+                self.conn,
+                CharacterCardDraft(name="Custom Helper", description="SECRET_CUSTOM_DESC"),
+                expected_revision=rev0,
+                actor="admin",
+            )
+        custom_cards = [c for c in list_character_cards(self.conn) if c.source_spec == SOURCE_SPEC_CUSTOM]
+        self.assertEqual(len(custom_cards), 1)
+
+        # Audit entry for create contains metadata only.
+        create_audit = self.conn.execute(
+            "SELECT change_json FROM audit_log WHERE action = 'character.card.create'"
+        ).fetchone()
+        assert create_audit is not None
+        self.assertNotIn("Custom Helper", create_audit["change_json"])
+        self.assertNotIn("SECRET_CUSTOM_DESC", create_audit["change_json"])
+        self.assertEqual(
+            json.loads(create_audit["change_json"]),
+            {
+                "card_id": created.card.id,
+                "changed_fields": ["description", "examples", "name"],
+                "kind": SOURCE_SPEC_CUSTOM,
+                "normalizer_version": NORMALIZER_VERSION,
+                "revision": rev0 + 1,
+                "source_spec": SOURCE_SPEC_CUSTOM,
+            },
+        )
+
+        # Two concurrent writers with the same revision: exactly one succeeds, the other gets conflict.
+        target_id = created.card.id
+        shared_rev = self._rev()
+        barrier = threading.Barrier(2)
+
+        def _writer(label: str) -> str:
+            wconn = connect(self.db_path)
+            try:
+                barrier.wait()
+                update_character_card(
+                    wconn,
+                    target_id,
+                    CharacterCardDraft(name=f"Writer {label}", description=f"from {label}"),
+                    expected_revision=shared_rev,
+                    actor=f"writer-{label}",
+                )
+                return "ok"
+            except CharacterCardRevisionConflictError:
+                return "conflict"
+            finally:
+                wconn.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_writer, "A")
+            f2 = pool.submit(_writer, "B")
+            outcomes = sorted([f1.result(), f2.result()])
+        self.assertEqual(outcomes, ["conflict", "ok"])
+        self.assertEqual(self._rev(), shared_rev + 1)
+
+    def test_audit_failure_rolls_back_create_update_and_delete(self) -> None:
+        rev0 = self._rev()
+        created = create_character_card(
+            self.conn,
+            CharacterCardDraft(name="Rollback Fixture", description="initial"),
+            expected_revision=rev0,
+            actor="admin",
+        )
+        card_id = created.card.id
+        rev1 = created.revision
+
+        with transaction(self.conn):
+            self.conn.execute(
+                "CREATE TRIGGER fail_audit_insert BEFORE INSERT ON audit_log "
+                "BEGIN SELECT RAISE(ABORT, 'audit failure'); END;"
+            )
+        try:
+            # Failed create rolls back both row insert and revision bump.
+            with self.assertRaises(sqlite3.IntegrityError):
+                create_character_card(
+                    self.conn,
+                    CharacterCardDraft(name="Should Not Exist"),
+                    expected_revision=rev1,
+                    actor="admin",
+                )
+            self.assertEqual(self._rev(), rev1)
+            self.assertFalse(any(c.name == "Should Not Exist" for c in list_character_cards(self.conn)))
+
+            # Failed update rolls back both card update and revision bump.
+            with self.assertRaises(sqlite3.IntegrityError):
+                update_character_card(
+                    self.conn,
+                    card_id,
+                    CharacterCardDraft(name="Mutated Name", description="changed"),
+                    expected_revision=rev1,
+                    actor="admin",
+                )
+            self.assertEqual(self._rev(), rev1)
+            still = get_character_card(self.conn, card_id)
+            assert still is not None
+            self.assertEqual(still.name, "Rollback Fixture")
+            self.assertEqual(still.definition["description"], "initial")
+
+            # Failed delete rolls back both row deletion and revision bump.
+            with self.assertRaises(sqlite3.IntegrityError):
+                delete_character_card(self.conn, card_id, expected_revision=rev1, actor="admin")
+            self.assertEqual(self._rev(), rev1)
+            self.assertIsNotNone(get_character_card(self.conn, card_id))
+        finally:
+            with transaction(self.conn):
+                self.conn.execute("DROP TRIGGER fail_audit_insert")
+
+    def test_stale_edit_and_delete_blocked_after_id_reuse(self) -> None:
+        rev0 = self._rev()
+        first = create_character_card(
+            self.conn,
+            CharacterCardDraft(name="First Row", description="original"),
+            expected_revision=rev0,
+            actor="admin",
+        )
+        stale_rev = first.revision
+        reused_id = first.card.id
+
+        # Delete first row and create a replacement row reusing the same SQLite row ID.
+        rev_after_del = delete_character_card(
+            self.conn, reused_id, expected_revision=stale_rev, actor="admin"
+        )
+        replacement = create_character_card(
+            self.conn,
+            CharacterCardDraft(name="Replacement Row", description="fresh"),
+            expected_revision=rev_after_del,
+            actor="admin",
+        )
+        self.assertEqual(replacement.card.id, reused_id)
+
+        # Stale edit and stale delete referencing the old revision cannot touch the replacement row.
+        with self.assertRaises(CharacterCardRevisionConflictError):
+            update_character_card(
+                self.conn,
+                reused_id,
+                CharacterCardDraft(name="Stale Overwrite", description="bad"),
+                expected_revision=stale_rev,
+                actor="admin",
+            )
+        with self.assertRaises(CharacterCardRevisionConflictError):
+            delete_character_card(
+                self.conn,
+                reused_id,
+                expected_revision=stale_rev,
+                actor="admin",
+            )
+        kept = get_character_card(self.conn, reused_id)
+        assert kept is not None
+        self.assertEqual(kept.name, "Replacement Row")
+        self.assertEqual(kept.definition["description"], "fresh")
+
+    def test_multibyte_limits_merged_lore_overflow_examples_nul_newlines_and_oversize_untouched(self) -> None:
+        # 1. Multibyte UTF-8 limits: 4096 4-byte emoji == 16384 bytes OK; 4097 == 16388 bytes rejected.
+        rev = self._rev()
+        emoji_max = "😀" * (MAX_TEXT_FIELD_BYTES // 4)
+        self.assertEqual(len(emoji_max.encode("utf-8")), MAX_TEXT_FIELD_BYTES)
+        ok_res = create_character_card(
+            self.conn,
+            CharacterCardDraft(name="🦊" * MAX_NAME_CODE_POINTS, description=emoji_max),
+            expected_revision=rev,
+            actor="admin",
+        )
+        rev = ok_res.revision
+
+        with self.assertRaises(CharacterCardFormValidationError) as cm_mb:
+            create_character_card(
+                self.conn,
+                CharacterCardDraft(
+                    name="🦊" * (MAX_NAME_CODE_POINTS + 1),
+                    description=emoji_max + "😀",
+                    personality="bad\ud800surrogate",
+                ),
+                expected_revision=rev,
+                actor="admin",
+            )
+        self.assertIn("name", cm_mb.exception.field_errors)
+        self.assertIn("description", cm_mb.exception.field_errors)
+        self.assertIn("personality", cm_mb.exception.field_errors)
+
+        # 2. Merged-size overflow (>64 KiB) with retained lore rejects edit and preserves card.
+        large_lore_entries = [
+            {
+                "keys": [f"k{i}"],
+                "content": f"L{i} " + ("x" * 7800),
+                "enabled": True,
+                "insertion_order": i,
+                "position": "after_char",
+            }
+            for i in range(6)
+        ]
+        lore_card_imp = import_character_card(
+            self.conn,
+            _json_bytes(_v3_card({"name": "Heavy Lore", "character_book": {"entries": large_lore_entries}})),
+            actor="admin",
+        )
+        lore_card = get_character_card(self.conn, lore_card_imp.card_id)
+        assert lore_card is not None
+        self.assertGreater(len(lore_card.definition_json.encode("utf-8")), 45_000)
+
+        with self.assertRaises(CharacterCardFormValidationError) as cm_merged:
+            update_character_card(
+                self.conn,
+                lore_card.id,
+                CharacterCardDraft(
+                    name="Heavy Lore",
+                    description="a" * MAX_TEXT_FIELD_BYTES,
+                    personality="b" * MAX_TEXT_FIELD_BYTES,
+                ),
+                expected_revision=rev,
+                actor="admin",
+            )
+        self.assertEqual(cm_merged.exception.category, "normalized_json_too_large")
+        self.assertIn("__all__", cm_merged.exception.field_errors)
+        self.assertEqual(get_character_card(self.conn, lore_card.id).definition_json, lore_card.definition_json)
+
+        # 3. Example round-tripping, excess blocks, malformed blocks, and clearing.
+        sample_examples = [
+            [
+                {"speaker": "user", "content": "Line one\nLine two"},
+                {"speaker": "char", "content": "Reply one\nReply two"},
+            ],
+            [
+                {"speaker": "user", "content": "Second block"},
+                {"speaker": "char", "content": "Second reply"},
+            ],
+        ]
+        rendered = serialize_examples_for_editor(sample_examples)
+        self.assertIn("<START>", rendered)
+        self.assertEqual(parse_editor_examples(rendered), sample_examples)
+        self.assertEqual(parse_editor_examples("   \n\t "), [])
+
+        too_many = "\n<START>\n".join(
+            f"{{{{user}}}}: Q{i}\n{{{{char}}}}: A{i}" for i in range(MAX_EXAMPLE_BLOCKS + 1)
+        )
+        with self.assertRaises(CharacterCardValidationError) as cm_many:
+            parse_editor_examples(too_many)
+        self.assertEqual(cm_many.exception.category, "too_many_example_blocks")
+
+        with self.assertRaises(CharacterCardValidationError) as cm_bad_ex:
+            parse_editor_examples("Not a speaker line")
+        self.assertEqual(cm_bad_ex.exception.category, "malformed_example_block")
+
+        # 4. Legacy NULs and leading newlines preserved when submitted untouched via browser rendering.
+        special_imp = import_character_card(
+            self.conn,
+            _json_bytes(
+                _v2_card(
+                    {
+                        "name": "Special Chars",
+                        "description": "before\x00after\nsecond",
+                        "personality": "\nleading newline\nbody",
+                        "scenario": "plain",
+                    }
+                )
+            ),
+            actor="admin",
+        )
+        special_card = get_character_card(self.conn, special_imp.card_id)
+        assert special_card is not None
+
+        # Renderer replaces NUL with U+FFFD and doubles initial LF for HTML textarea parsing.
+        rendered_desc = render_textarea_value(special_card.definition["description"])
+        self.assertEqual(rendered_desc, "before\ufffdafter\nsecond")
+        rendered_pers = render_textarea_value(special_card.definition["personality"])
+        self.assertEqual(rendered_pers, "\n\nleading newline\nbody")
+        # Browser strips one leading LF on HTML parse and submits CRLF line endings.
+        browser_pers_submit = rendered_pers[1:].replace("\n", "\r\n")
+        browser_desc_submit = rendered_desc.replace("\n", "\r\n")
+
+        updated_special = update_character_card(
+            self.conn,
+            special_card.id,
+            CharacterCardDraft(
+                name="Special Chars",
+                description=browser_desc_submit,
+                personality=browser_pers_submit,
+                scenario="changed scenario",
+                system_prompt=expected_form_text(special_card.definition["system_prompt"]),
+                post_history_instructions=expected_form_text(
+                    special_card.definition["post_history_instructions"]
+                ),
+                examples_text=expected_form_text(
+                    serialize_examples_for_editor(special_card.definition["examples"])
+                ),
+            ),
+            expected_revision=rev,
+            actor="admin",
+        )
+        rev = updated_special.revision
+        self.assertEqual(updated_special.changed_fields, ("scenario",))
+        self.assertEqual(updated_special.card.definition["description"], "before\x00after\nsecond")
+        self.assertEqual(updated_special.card.definition["personality"], "\nleading newline\nbody")
+
+        # 5. Untouched example field whose rendered editor text exceeds 16 KiB is preserved.
+        # Build compact mes_example without spaces after `{{user}}:` / `{{char}}:` totaling <= 16 KiB,
+        # so adding spaces in `serialize_examples_for_editor` pushes rendered text above 16 KiB.
+        compact_turns = "\n".join(
+            f"{{{{user}}}}:u{i}\n{{{{char}}}}:c{i}" for i in range(600)
+        )
+        # Keep under 16 KiB raw; adding 1200 spaces pushes rendered output over 16384 bytes.
+        compact_raw = compact_turns
+        while len(compact_raw.encode("utf-8")) > MAX_TEXT_FIELD_BYTES:
+            compact_raw = "\n".join(compact_raw.splitlines()[:-2])
+        pad_needed = MAX_TEXT_FIELD_BYTES - len(compact_raw.encode("utf-8")) - 10
+        if pad_needed > 0:
+            compact_raw = compact_raw + ("z" * pad_needed)
+        self.assertLessEqual(len(compact_raw.encode("utf-8")), MAX_TEXT_FIELD_BYTES)
+        compact_imp = import_character_card(
+            self.conn,
+            _json_bytes(_v1_card(name="Compact Examples", mes_example=compact_raw)),
+            actor="admin",
+        )
+        compact_card = get_character_card(self.conn, compact_imp.card_id)
+        assert compact_card is not None
+        rendered_examples = serialize_examples_for_editor(compact_card.definition["examples"])
+        self.assertGreater(len(rendered_examples.encode("utf-8")), MAX_TEXT_FIELD_BYTES)
+
+        # Editing description while leaving rendered examples untouched succeeds and preserves examples!
+        preserved_ex = update_character_card(
+            self.conn,
+            compact_card.id,
+            CharacterCardDraft(
+                name="Compact Examples",
+                description="Updated description only",
+                personality=compact_card.definition["personality"],
+                scenario=compact_card.definition["scenario"],
+                system_prompt=compact_card.definition["system_prompt"],
+                post_history_instructions=compact_card.definition["post_history_instructions"],
+                examples_text=rendered_examples.replace("\n", "\r\n"),
+            ),
+            expected_revision=rev,
+            actor="admin",
+        )
+        self.assertTrue(preserved_ex.changed)
+        self.assertEqual(preserved_ex.changed_fields, ("description",))
+        self.assertEqual(preserved_ex.card.definition["examples"], compact_card.definition["examples"])
 
 
 if __name__ == "__main__":

@@ -41,15 +41,15 @@
   </form>
 </section>
 
-<h2>Imported cards ({{ cards | length }})</h2>
+<h2>Character cards ({{ cards | length }})</h2>
 {% if cards %}
-<div class="table-wrap" tabindex="0" role="region" aria-label="Imported character cards">
+<div class="table-wrap" tabindex="0" role="region" aria-label="Character cards">
   <table>
     <thead>
       <tr>
         <th>Name</th>
         <th>Source Spec</th>
-        <th>Imported (UTC)</th>
+        <th>Created (UTC)</th>
         <th>Assignments</th>
         <th>Actions</th>
       </tr>
@@ -63,7 +63,7 @@
         <td data-label="Source Spec">
           <code>{{ card.source_spec }}</code>
         </td>
-        <td data-label="Imported (UTC)">
+        <td data-label="Created (UTC)">
           <code>{{ card.created_at_display }}</code>
         </td>
         <td data-label="Assignments">{{ card.assignment_count }}</td>
@@ -77,7 +77,7 @@
 </div>
 {% else %}
 <div class="empty-state">
-  <p class="muted">No character cards imported yet.</p>
+  <p class="muted">No character cards in the catalog yet.</p>
 </div>
 {% endif %}
 {% endblock %}

@@ -37,11 +37,14 @@ from aibot.core.character_cards import (
     CharacterCardNotFoundError,
     CharacterCardParseError,
     CharacterCardRecord,
+    CharacterCardRevisionConflictError,
     CharacterCardValidationError,
     delete_character_card,
     get_character_card,
     import_character_card,
+    is_upload_import_hash,
     list_character_cards,
+    load_character_card_snapshot,
 )
 from aibot.core.config import Config
 from aibot.core.chat_prompt import estimate_usable_content_bytes
@@ -629,6 +632,7 @@ def _build_character_detail_view(card: CharacterCardRecord) -> dict[str, Any]:
         "source_spec": card.source_spec,
         "normalizer_version": card.normalizer_version,
         "import_hash": card.import_hash,
+        "has_upload_hash": is_upload_import_hash(card.import_hash),
         "created_at": card.created_at,
         "created_at_display": _format_utc_timestamp(card.created_at),
         "assignment_count": card.assignment_count,
@@ -803,19 +807,21 @@ def _load_chat_profiles_view(
         card_options.append({"id": card.id, "name": card.name, "label": label})
 
     selected_default_name: str | None = None
+    default_unavailable = False
     if settings.default_character_id is None:
         default_selection = ""
-        default_assistant_label = "Built-in assistant"
+        default_assistant_label = "Stock assistant"
     else:
         default_selection = str(settings.default_character_id)
-        default_assistant_label = card_labels.get(
-            settings.default_character_id,
-            "Built-in assistant (unavailable)",
-        )
-        for card in cards:
-            if card.id == settings.default_character_id:
-                selected_default_name = card.name
-                break
+        if settings.default_character_id in card_labels:
+            default_assistant_label = card_labels[settings.default_character_id]
+            for card in cards:
+                if card.id == settings.default_character_id:
+                    selected_default_name = card.name
+                    break
+        else:
+            default_unavailable = True
+            default_assistant_label = "Stock assistant (selected character unavailable)"
 
     guild_id = _current_guild_id(conn)
     channel_assignments: list[dict[str, Any]] = []
@@ -843,18 +849,26 @@ def _load_chat_profiles_view(
             has_override = bool(row["has_override"])
             raw_override_id = row["override_character_id"]
             override_card_id = int(raw_override_id) if raw_override_id is not None else None
+            inherited = False
+            override_unavailable = False
+            unavailable_card_id: int | None = None
             if not has_override:
                 selection_value = "inherit"
-                effective_label = f"{default_assistant_label} (inherited)"
+                inherited = True
+                effective_label = default_assistant_label
+                if default_unavailable:
+                    unavailable_card_id = settings.default_character_id
             elif override_card_id is None:
                 selection_value = "builtin"
-                effective_label = "Built-in assistant"
+                effective_label = "Stock assistant"
+            elif override_card_id in card_labels:
+                selection_value = str(override_card_id)
+                effective_label = card_labels[override_card_id]
             else:
                 selection_value = str(override_card_id)
-                effective_label = card_labels.get(
-                    override_card_id,
-                    "Built-in assistant (unavailable)",
-                )
+                override_unavailable = True
+                unavailable_card_id = override_card_id
+                effective_label = "Stock assistant (selected character unavailable)"
             cat_name = (
                 str(row["category_name"])
                 if row["category_name"] is not None and str(row["category_name"]).strip()
@@ -868,6 +882,9 @@ def _load_chat_profiles_view(
                     "category_name": cat_name,
                     "selection_value": selection_value,
                     "effective_label": effective_label,
+                    "inherited": inherited,
+                    "override_unavailable": override_unavailable,
+                    "unavailable_card_id": unavailable_card_id,
                 }
             )
 
@@ -880,6 +897,7 @@ def _load_chat_profiles_view(
         "cards": card_options,
         "default_selection": default_selection,
         "default_assistant_label": default_assistant_label,
+        "default_unavailable": default_unavailable,
         "usable_bytes_estimate": usable_bytes,
         "min_context_tokens": MIN_CONTEXT_TOKENS,
         "max_context_tokens": MAX_CONTEXT_TOKENS,
@@ -2293,25 +2311,27 @@ def create_app(
         notice: str | None = None,
         notice_class: str | None = None,
         status_code: int = 200,
+        missing_status_code: int = 404,
+        missing_error: str = "Character card not found.",
     ) -> Response:
         if card_id < 1 or card_id > _SQLITE_INT64_MAX:
             return _characters_list_page(
                 request,
-                error="Character card not found.",
-                status_code=404,
+                error=missing_error,
+                status_code=missing_status_code,
             )
         try:
             with db_lock:
-                card = get_character_card(active_conn, card_id)
+                revision, card = load_character_card_snapshot(active_conn, card_id)
         except sqlite3.OperationalError:
             return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
-        except sqlite3.Error:
+        except (CharacterCardError, sqlite3.Error):
             return PlainTextResponse("Character catalog unavailable.", status_code=503)
         if card is None:
             return _characters_list_page(
                 request,
-                error="Character card not found.",
-                status_code=404,
+                error=missing_error,
+                status_code=missing_status_code,
             )
         return templates.TemplateResponse(
             request,
@@ -2319,6 +2339,7 @@ def create_app(
             _template_ctx(
                 request,
                 card=_build_character_detail_view(card),
+                revision=revision,
                 error=_truncate_panel_error(error) if error is not None else None,
                 notice=notice,
                 notice_class=notice_class,
@@ -2477,15 +2498,41 @@ def create_app(
             csrf_error = _check_csrf(request, form.get("csrf_token"))
             if csrf_error is not None:
                 return csrf_error
+            items = list(form.multi_items())
         finally:
             await form.close()
 
-        if card_id < 1 or card_id > _SQLITE_INT64_MAX:
+        allowed_fields = frozenset({"csrf_token", "revision"})
+        seen_fields: set[str] = set()
+        raw_revision: Any = None
+        for key, value in items:
+            if key not in allowed_fields or key in seen_fields or not isinstance(value, str):
+                return await run_in_threadpool(
+                    _character_detail_page,
+                    request,
+                    card_id,
+                    error="Invalid delete submission. Reload and try again.",
+                    status_code=400,
+                    missing_status_code=400,
+                    missing_error="Invalid delete submission. Reload and try again.",
+                )
+            seen_fields.add(key)
+            if key == "revision":
+                raw_revision = value
+
+        try:
+            revision = _parse_strict_int(raw_revision)
+            if revision < 0:
+                raise ValueError("Negative revision")
+        except ValueError:
             return await run_in_threadpool(
-                _characters_list_page,
+                _character_detail_page,
                 request,
-                error="Character card not found.",
-                status_code=404,
+                card_id,
+                error="Invalid delete submission. Reload and try again.",
+                status_code=400,
+                missing_status_code=400,
+                missing_error="Invalid delete submission. Reload and try again.",
             )
 
         def _do_delete() -> None:
@@ -2493,12 +2540,24 @@ def create_app(
                 delete_character_card(
                     active_conn,
                     card_id,
+                    expected_revision=revision,
                     actor=PANEL_ACTOR,
                     now=clock(),
                 )
 
         try:
             await run_in_threadpool(_do_delete)
+        except CharacterCardRevisionConflictError:
+            conflict_msg = "Settings changed. Reload and try again."
+            return await run_in_threadpool(
+                _character_detail_page,
+                request,
+                card_id,
+                error=conflict_msg,
+                status_code=409,
+                missing_status_code=409,
+                missing_error=conflict_msg,
+            )
         except CharacterCardNotFoundError:
             return await run_in_threadpool(
                 _characters_list_page,
@@ -2509,7 +2568,7 @@ def create_app(
         except CharacterCardConflictError:
             conflict_msg = (
                 "Cannot delete this character card because it is currently referenced by "
-                "channel assignments."
+                "channel assignments. Clear its assignments in Chat first."
             )
             return await run_in_threadpool(
                 _character_detail_page,
@@ -2518,9 +2577,19 @@ def create_app(
                 error=conflict_msg,
                 status_code=409,
             )
+        except CharacterCardValidationError as exc:
+            return await run_in_threadpool(
+                _character_detail_page,
+                request,
+                card_id,
+                error=_truncate_panel_error(str(exc)),
+                status_code=400,
+                missing_status_code=400,
+                missing_error=_truncate_panel_error(str(exc)),
+            )
         except sqlite3.OperationalError:
             return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
-        except sqlite3.Error:
+        except (CharacterCardError, sqlite3.Error):
             return PlainTextResponse("Character catalog unavailable.", status_code=503)
 
         return RedirectResponse("/characters?notice=deleted", status_code=303)
