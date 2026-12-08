@@ -124,6 +124,8 @@ class TestChatProvider(unittest.IsolatedAsyncioTestCase):
         request = self.requests[0]
         self.assertEqual(request["path"], "/v1/chat/completions")
         self.assertNotIn("Authorization", request["headers"])
+        self.assertNotIn("x-opencode-session", {k.lower() for k in request["headers"]})
+        self.assertNotEqual(request["headers"].get("User-Agent"), "ai-discord-bot/1.0")
         self.assertEqual(request["headers"]["Host"], f"arky.test:{self.port}")
         self.assertEqual(request["json"], {
             "model": "test-model", "messages": [
@@ -734,6 +736,157 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ChatProviderError) as cm:
             await self.provider.complete("https://arky.test/v1", "m", None, _msg())
         self.assertEqual(cm.exception.category, "transport_closed")
+
+    async def test_opencode_host_and_subdomains_send_exact_headers_and_clean_json_body(self) -> None:
+        result = await self.provider.complete(
+            "https://opencode.ai/inference/go/openai/v1",
+            "deepseek-v4.1-flash",
+            Secret("CANDIDATE_KEY"),
+            _msg("hello"),
+            session_id="aibot-custom123",
+        )
+        self.assertEqual(result, "hello")
+        url, request = self.request_calls[0]
+        self.assertEqual(url, "https://opencode.ai/inference/go/openai/v1/chat/completions")
+        self.assertEqual(
+            request["headers"],
+            {
+                "Accept": "application/json",
+                "Accept-Encoding": "identity",
+                "Authorization": "Bearer CANDIDATE_KEY",
+                "User-Agent": "ai-discord-bot/1.0",
+                "x-opencode-session": "aibot-custom123",
+            },
+        )
+        self.assertEqual(set(request["json"].keys()), {"model", "messages", "stream", "max_tokens"})
+        self.assertNotIn("x-opencode-session", request["json"])
+        self.assertNotIn("session_id", request["json"])
+
+        await self.provider.complete(
+            "HTTPS://GO.OPENCODE.AI/v1",
+            "deepseek-v4.1-flash",
+            None,
+            _msg("sub"),
+            session_id="aibot-sub",
+        )
+        sub_url, sub_request = self.request_calls[1]
+        self.assertEqual(sub_url, "https://go.opencode.ai/v1/chat/completions")
+        self.assertEqual(
+            sub_request["headers"],
+            {
+                "Accept": "application/json",
+                "Accept-Encoding": "identity",
+                "User-Agent": "ai-discord-bot/1.0",
+                "x-opencode-session": "aibot-sub",
+            },
+        )
+        self.assertEqual(set(sub_request["json"].keys()), {"model", "messages", "stream", "max_tokens"})
+
+    async def test_opencode_probe_and_missing_session_fallback(self) -> None:
+        await self.provider.probe(
+            "https://opencode.ai/inference/go/openai/v1",
+            "deepseek-v4.1-flash",
+            Secret("CANDIDATE_KEY"),
+        )
+        _, probe_req = self.request_calls[0]
+        self.assertEqual(
+            probe_req["headers"],
+            {
+                "Accept": "application/json",
+                "Accept-Encoding": "identity",
+                "Authorization": "Bearer CANDIDATE_KEY",
+                "User-Agent": "ai-discord-bot/1.0",
+                "x-opencode-session": "aibot-probe",
+            },
+        )
+        self.assertEqual(
+            probe_req["json"],
+            {
+                "model": "deepseek-v4.1-flash",
+                "messages": [
+                    {"role": "system", "content": SYSTEM_INSTRUCTION},
+                    {"role": "user", "content": PROBE_PROMPT},
+                ],
+                "stream": False,
+                "max_tokens": 512,
+            },
+        )
+
+        for missing in (None, "", "   "):
+            with self.subTest(session_id=missing):
+                await self.provider.complete(
+                    "https://opencode.ai/inference/go/openai/v1",
+                    "deepseek-v4.1-flash",
+                    None,
+                    _msg("fallback"),
+                    session_id=missing,
+                )
+                _, req = self.request_calls[-1]
+                self.assertEqual(
+                    req["headers"],
+                    {
+                        "Accept": "application/json",
+                        "Accept-Encoding": "identity",
+                        "User-Agent": "ai-discord-bot/1.0",
+                        "x-opencode-session": "aibot-default",
+                    },
+                )
+                self.assertNotIn("x-opencode-session", req["json"])
+                self.assertNotIn("session_id", req["json"])
+
+    async def test_non_opencode_hosts_never_receive_opencode_headers_or_session_body(self) -> None:
+        for base_url in (
+            "https://arky.test/v1",
+            "https://notopencode.ai/v1",
+            "https://opencode.ai.example.test/v1",
+        ):
+            with self.subTest(base_url=base_url):
+                await self.provider.complete(
+                    base_url,
+                    "m",
+                    Secret("CANDIDATE_KEY"),
+                    _msg("hi"),
+                    session_id="aibot-custom",
+                )
+                _, complete_req = self.request_calls[-1]
+                self.assertEqual(
+                    complete_req["headers"],
+                    {
+                        "Accept": "application/json",
+                        "Accept-Encoding": "identity",
+                        "Authorization": "Bearer CANDIDATE_KEY",
+                    },
+                )
+                self.assertNotIn("User-Agent", complete_req["headers"])
+                self.assertNotIn("x-opencode-session", complete_req["headers"])
+                self.assertEqual(set(complete_req["json"].keys()), {"model", "messages", "stream", "max_tokens"})
+
+                await self.provider.probe(base_url, "m", None)
+                _, probe_req = self.request_calls[-1]
+                self.assertEqual(
+                    probe_req["headers"],
+                    {
+                        "Accept": "application/json",
+                        "Accept-Encoding": "identity",
+                    },
+                )
+                self.assertNotIn("User-Agent", probe_req["headers"])
+                self.assertNotIn("x-opencode-session", probe_req["headers"])
+                self.assertEqual(set(probe_req["json"].keys()), {"model", "messages", "stream", "max_tokens"})
+
+    async def test_invalid_session_id_rejected_before_sending(self) -> None:
+        for bad_session in ("aibot-bad\nid", "\r\n", "aibot-\x7f", "aibot-é", "a" * 257, 123):
+            with self.subTest(session_id=bad_session):
+                with self.assertRaises(ChatProviderError) as cm:
+                    await self.provider.complete(
+                        "https://opencode.ai/inference/go/openai/v1",
+                        "deepseek-v4.1-flash",
+                        None,
+                        _msg("hi"),
+                        session_id=bad_session,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(cm.exception.category, "invalid_request")
+        self.assertEqual(self.request_calls, [])
 
 
 if __name__ == "__main__":

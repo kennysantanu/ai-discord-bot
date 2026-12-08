@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
+import hashlib
 import re
 import sqlite3
 import time
@@ -46,6 +47,16 @@ _ALLOWED_MESSAGE_TYPES = frozenset(
         discord.MessageType.context_menu_command,
     }
 )
+
+
+def build_mention_session_id(
+    guild_id: int | str,
+    channel_id: int | str,
+    author_id: int | str,
+) -> str:
+    """Return a stable, opaque session id hashed from Discord IDs only."""
+    payload = f"{int(guild_id)}:{int(channel_id)}:{int(author_id)}".encode("ascii")
+    return f"aibot-{hashlib.sha256(payload).hexdigest()}"
 
 
 def _author_display_name(author: Any) -> str | None:
@@ -522,11 +533,13 @@ class MentionChat:
                             "user_truncated": assembled.user_truncated,
                         },
                     )
+                    session_id = build_mention_session_id(guild_id, channel_id, author.id)
                     reply = await self.provider.complete(
                         settings.base_url,
                         settings.model,
                         settings.api_key,
                         list(assembled.messages),
+                        session_id=session_id,
                     )
                 except ChatProviderError as exc:
                     logger.warning("chat request failed", extra={"category": exc.category})
