@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import sqlite3
+import stat
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -28,7 +29,7 @@ from aibot.core.chat_settings import (
     ChatSettingsUpdate, KeyAction, load_chat_settings_row, load_runtime_chat_settings,
     update_chat_settings,
 )
-from aibot.core.config import Config, Secret
+from aibot.core.config import Config, Secret, load_config
 from aibot.core.migrate import default_migrations_dir, migrate
 from aibot.panel.auth import create_credential, create_session, csrf_token, session_cookie_name
 
@@ -1055,6 +1056,151 @@ class TestChatPanel(_ChatPanelFixture):
                 self.assertLessEqual(estimate_tokens(typed_msgs), 4096 - 1024)
         finally:
             await bot.close()
+
+    async def test_panel_startup_auto_creates_default_key_saves_provider_and_guards_missing_key(self):
+        auto_dir = self.path / "auto-panel"
+        db_path = auto_dir / "panel.db"
+        cfg = load_config(
+            {
+                "AIBOT_ENV": "test",
+                "AIBOT_DB_PATH": str(db_path),
+                "AIBOT_SESSION_SECRET": "fixture-session-secret",
+            },
+            require_panel=True,
+        )
+        key_path = auto_dir / "chat.key"
+        self.assertEqual(cfg.chat_key_file, key_path)
+        self.assertTrue(cfg.chat_key_file_is_default)
+        self.assertFalse(key_path.exists())
+
+        conn = connect_panel(db_path)
+        try:
+            migrate(conn)
+            create_credential(conn, "fixture-password-123", actor="test", n=1024, r=8, p=1)
+            token = create_session(conn, "fixture-session-secret")
+            csrf = csrf_token("fixture-session-secret", token)
+
+            # First startup creates a valid 0600 Fernet key at <db directory>/chat.key.
+            app1 = create_app(cfg, conn)
+            app1.state.chat_provider = SimpleNamespace(probe=AsyncMock(), close=AsyncMock())
+            self.assertTrue(key_path.is_file())
+            self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+            first_bytes = key_path.read_bytes()
+            Fernet(first_bytes)
+
+            # Second startup leaves the existing key file bytes unchanged.
+            app2 = create_app(cfg, conn)
+            app2.state.chat_provider = SimpleNamespace(probe=AsyncMock(), close=AsyncMock())
+            self.assertEqual(key_path.read_bytes(), first_bytes)
+
+            # Panel save with a provider API key succeeds using the auto-created key.
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app2), base_url="http://test"
+            ) as client:
+                client.cookies.set(session_cookie_name("test"), token)
+                before_page = await client.get("/chat")
+                self.assertEqual(before_page.status_code, 200)
+                self.assertIn(">ready<", before_page.text)
+                self.assertIn(">none<", before_page.text)
+
+                saved = await client.post(
+                    "/chat",
+                    data={
+                        "csrf_token": csrf,
+                        "revision": "0",
+                        "enabled": "on",
+                        "fallback_reply": "zzz",
+                        "base_url": "https://provider.example/v1",
+                        "model": "fixture-model",
+                        "api_key": "auto-created-provider-key",
+                    },
+                )
+                self.assertEqual(saved.status_code, 303, saved.text)
+                app2.state.chat_provider.probe.assert_awaited_once_with(
+                    "https://provider.example/v1",
+                    "fixture-model",
+                    Secret("auto-created-provider-key"),
+                )
+                after_page = await client.get("/chat")
+                self.assertIn(">configured<", after_page.text)
+                self.assertEqual(
+                    load_runtime_chat_settings(conn, key_file=key_path).api_key,
+                    Secret("auto-created-provider-key"),
+                )
+
+            # Deleting the default key while ciphertext exists refuses replacement and shows unreadable.
+            key_path.unlink()
+            with self.assertLogs("aibot.core.chat_settings", level="WARNING") as logs:
+                app3 = create_app(cfg, conn)
+            self.assertFalse(key_path.exists())
+            self.assertEqual(
+                [r.category for r in logs.records],
+                ["default_key_missing_with_ciphertext"],
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app3), base_url="http://test"
+            ) as client:
+                client.cookies.set(session_cookie_name("test"), token)
+                unreadable_page = await client.get("/chat")
+                self.assertEqual(unreadable_page.status_code, 200)
+                self.assertIn(">unreadable<", unreadable_page.text)
+                self.assertIn(">unavailable<", unreadable_page.text)
+        finally:
+            conn.close()
+
+    async def test_panel_startup_never_auto_creates_explicit_missing_key_file(self):
+        explicit_dir = self.path / "explicit-panel"
+        db_path = explicit_dir / "panel.db"
+        missing_explicit = explicit_dir / "custom-missing.key"
+        cfg = load_config(
+            {
+                "AIBOT_ENV": "test",
+                "AIBOT_DB_PATH": str(db_path),
+                "AIBOT_SESSION_SECRET": "fixture-session-secret",
+                "AIBOT_CHAT_KEY_FILE": str(missing_explicit),
+            },
+            require_panel=True,
+        )
+        self.assertEqual(cfg.chat_key_file, missing_explicit)
+        self.assertFalse(cfg.chat_key_file_is_default)
+
+        conn = connect_panel(db_path)
+        try:
+            migrate(conn)
+            create_credential(conn, "fixture-password-123", actor="test", n=1024, r=8, p=1)
+            token = create_session(conn, "fixture-session-secret")
+            csrf = csrf_token("fixture-session-secret", token)
+            app = create_app(cfg, conn)
+            app.state.chat_provider = SimpleNamespace(probe=AsyncMock(), close=AsyncMock())
+
+            self.assertFalse(missing_explicit.exists())
+            self.assertFalse((explicit_dir / "chat.key").exists())
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                client.cookies.set(session_cookie_name("test"), token)
+                page = await client.get("/chat")
+                self.assertEqual(page.status_code, 200)
+                self.assertIn(">unavailable<", page.text)
+
+                failed = await client.post(
+                    "/chat",
+                    data={
+                        "csrf_token": csrf,
+                        "revision": "0",
+                        "enabled": "on",
+                        "fallback_reply": "zzz",
+                        "base_url": "https://provider.example/v1",
+                        "model": "fixture-model",
+                        "api_key": "should-fail-closed",
+                    },
+                )
+                self.assertEqual(failed.status_code, 400)
+                self.assertFalse(missing_explicit.exists())
+                app.state.chat_provider.probe.assert_not_awaited()
+        finally:
+            conn.close()
 
 
 class _ChatPageParser(HTMLParser):

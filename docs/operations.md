@@ -59,9 +59,14 @@ migrations, including `005_channels.sql` through `009_chat_context.sql`.
 ## Chat
 
 Chat starts off with a local `zzz` reply to direct mentions in allowed channels.
-See [chat setup](chat.md) for the optional shared Fernet secret mount, UID `10001`
-readability checks, and key recovery. The panel's key status checks only its own
-mount. The bot needs the same readable key file.
+When `AIBOT_CHAT_KEY_FILE` is unset, the panel creates `<db directory>/chat.key`
+(mode `0600`) on first run when no encrypted API key is stored yet, so no
+environment variable or extra mount is required. By default the key and database
+share the data volume (`aibot-data`); back them up together. A separate read-only
+mount via `AIBOT_CHAT_KEY_FILE` is still available for stronger separation. See
+[chat setup](chat.md) for explicit key overrides, UID `10001` readability checks,
+and key recovery. The panel's key status checks only its own path, and the bot
+needs the same readable key file.
 
 Back up SQLite before migration 006. An older image cannot use a version 6
 database. [Rollback requires the pre-006 backup](chat.md#back-up-and-roll-back-migration-006).

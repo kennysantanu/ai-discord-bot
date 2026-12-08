@@ -5,11 +5,15 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
 import aibot.core.chat_settings as chat_settings_mod
 from aibot.core.character_cards import (
@@ -40,6 +44,7 @@ from aibot.core.chat_settings import (
     commit_chat_settings_update,
     decrypt_api_key,
     disable_chat_settings,
+    ensure_default_chat_key,
     get_chat_settings_revision,
     list_channel_chat_overrides,
     load_channel_chat_override,
@@ -897,6 +902,346 @@ class TestChatSettingsStorage(unittest.TestCase):
                 ),
                 actor="panel-admin",
             )
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
+    def test_ensure_default_chat_key_creates_0600_and_is_idempotent(self) -> None:
+        assert chat_settings_mod.Fernet is not None
+        key_path = self.tmp / "chat.key"
+        self.assertFalse(key_path.exists())
+
+        with self.assertLogs("aibot.core.chat_settings", level="INFO") as logs:
+            created = ensure_default_chat_key(self.conn, key_file=key_path, is_default=True)
+        self.assertTrue(created)
+        self.assertTrue(key_path.is_file())
+        self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+
+        first_bytes = key_path.read_bytes()
+        chat_settings_mod.Fernet(first_bytes)
+        self.assertNotIn(first_bytes.decode("ascii"), repr([r.__dict__ for r in logs.records]))
+
+        # Second call leaves the existing file untouched.
+        created_again = ensure_default_chat_key(self.conn, key_file=key_path, is_default=True)
+        self.assertFalse(created_again)
+        self.assertEqual(key_path.read_bytes(), first_bytes)
+        self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
+    def test_ensure_default_chat_key_never_creates_explicit_path(self) -> None:
+        explicit_path = self.tmp / "explicit.key"
+        created = ensure_default_chat_key(self.conn, key_file=explicit_path, is_default=False)
+        self.assertFalse(created)
+        self.assertFalse(explicit_path.exists())
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
+    def test_ensure_default_chat_key_concurrent_first_start_leaves_one_valid_file(self) -> None:
+        assert chat_settings_mod.Fernet is not None
+        db_path = self.tmp / "concurrent.db"
+        setup_conn = connect(db_path)
+        try:
+            migrate(setup_conn)
+        finally:
+            setup_conn.close()
+
+        key_dir = self.tmp / "concurrent-dir"
+        key_path = key_dir / "concurrent-chat.key"
+        barrier = threading.Barrier(2)
+        real_link = os.link
+
+        def synchronized_link(src, dst, *args, **kwargs):
+            if Path(dst) == key_path:
+                barrier.wait(timeout=5.0)
+            return real_link(src, dst, *args, **kwargs)
+
+        results: list[bool] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+
+        def worker() -> None:
+            wconn = connect(db_path)
+            try:
+                res = ensure_default_chat_key(wconn, key_file=key_path, is_default=True)
+                with lock:
+                    results.append(res)
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+            finally:
+                wconn.close()
+
+        with patch("aibot.core.chat_settings.os.link", side_effect=synchronized_link):
+            threads = [threading.Thread(target=worker), threading.Thread(target=worker)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(results), [False, True])
+        self.assertTrue(key_path.is_file())
+        self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+        chat_settings_mod.Fernet(key_path.read_bytes())
+        self.assertEqual(list(key_dir.iterdir()), [key_path])
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
+    def test_ensure_default_chat_key_reader_never_observes_zero_byte_published_key(self) -> None:
+        assert chat_settings_mod.Fernet is not None
+        key_dir = self.tmp / "reader-atomic"
+        key_path = key_dir / "chat.key"
+
+        real_open = os.open
+        real_write = os.write
+        real_fsync = os.fsync
+        real_close = os.close
+        real_link = os.link
+
+        events: list[str] = []
+        temp_fds: set[int] = set()
+        dir_fds: set[int] = set()
+
+        reader_polled_during_write = threading.Event()
+        release_write = threading.Event()
+        stop_reader = threading.Event()
+        observed_bytes: list[bytes] = []
+        reader_errors: list[BaseException] = []
+
+        def reader() -> None:
+            try:
+                while not stop_reader.is_set():
+                    try:
+                        data = key_path.read_bytes()
+                    except FileNotFoundError:
+                        if "open_temp" in events:
+                            reader_polled_during_write.set()
+                        continue
+                    observed_bytes.append(data)
+            except BaseException as exc:
+                reader_errors.append(exc)
+
+        def traced_open(path, flags, mode=0o777, *args, **kwargs):
+            fd = real_open(path, flags, mode, *args, **kwargs)
+            p = Path(path)
+            if p == key_dir:
+                dir_fds.add(fd)
+                events.append("open_dir")
+            elif p.parent == key_dir and p != key_path:
+                temp_fds.add(fd)
+                events.append("open_temp")
+                self.assertEqual(mode, 0o600)
+            return fd
+
+        def traced_write(fd, data):
+            if fd in temp_fds:
+                self.assertFalse(os.path.lexists(key_path))
+                # Write half first so a reader could catch a partial file if published early.
+                chunk = bytes(data[:10]) if len(data) > 10 else bytes(data)
+                written = real_write(fd, chunk)
+                self.assertFalse(os.path.lexists(key_path))
+                reader_polled_during_write.wait(timeout=2.0)
+                release_write.set()
+                events.append("write_temp")
+                return written
+            return real_write(fd, data)
+
+        def traced_fsync(fd):
+            if fd in temp_fds:
+                self.assertFalse(os.path.lexists(key_path))
+                events.append("fsync_temp")
+            elif fd in dir_fds:
+                events.append("fsync_dir")
+            return real_fsync(fd)
+
+        def traced_close(fd):
+            if fd in temp_fds:
+                events.append("close_temp")
+                temp_fds.discard(fd)
+            elif fd in dir_fds:
+                events.append("close_dir")
+                dir_fds.discard(fd)
+            return real_close(fd)
+
+        def traced_link(src, dst, *args, **kwargs):
+            if Path(dst) == key_path:
+                events.append("link")
+            return real_link(src, dst, *args, **kwargs)
+
+        t = threading.Thread(target=reader)
+        t.start()
+        try:
+            with (
+                patch("aibot.core.chat_settings.os.open", side_effect=traced_open),
+                patch("aibot.core.chat_settings.os.write", side_effect=traced_write),
+                patch("aibot.core.chat_settings.os.fsync", side_effect=traced_fsync),
+                patch("aibot.core.chat_settings.os.close", side_effect=traced_close),
+                patch("aibot.core.chat_settings.os.link", side_effect=traced_link),
+            ):
+                created = ensure_default_chat_key(self.conn, key_file=key_path, is_default=True)
+            # Let reader observe the published file at least once.
+            for _ in range(100):
+                if observed_bytes:
+                    break
+                threading.Event().wait(0.005)
+        finally:
+            stop_reader.set()
+            t.join(timeout=5.0)
+
+        self.assertTrue(created)
+        self.assertEqual(reader_errors, [])
+        self.assertTrue(reader_polled_during_write.is_set())
+        final_bytes = key_path.read_bytes()
+        chat_settings_mod.Fernet(final_bytes)
+        self.assertTrue(observed_bytes)
+        for seen in observed_bytes:
+            self.assertNotEqual(seen, b"")
+            self.assertEqual(seen, final_bytes)
+        self.assertEqual(list(key_dir.iterdir()), [key_path])
+
+        # Verify exact atomic order: write -> fsync temp -> close temp -> link -> open/fsync dir.
+        self.assertLess(events.index("fsync_temp"), events.index("close_temp"))
+        self.assertLess(events.index("close_temp"), events.index("link"))
+        self.assertLess(events.index("link"), events.index("open_dir"))
+        self.assertLess(events.index("open_dir"), events.index("fsync_dir"))
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
+    def test_ensure_default_chat_key_failed_write_cleans_temp_and_leaves_no_key(self) -> None:
+        key_dir = self.tmp / "failed-write"
+        key_path = key_dir / "chat.key"
+        real_write = os.write
+        calls = 0
+
+        def failing_write(fd, data):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return real_write(fd, bytes(data[:5]))
+            raise OSError("simulated write failure")
+
+        with (
+            patch("aibot.core.chat_settings.os.write", side_effect=failing_write),
+            self.assertLogs("aibot.core.chat_settings", level="WARNING") as logs,
+        ):
+            created = ensure_default_chat_key(self.conn, key_file=key_path, is_default=True)
+
+        self.assertFalse(created)
+        self.assertEqual([r.category for r in logs.records], ["key_file_create_failed"])
+        self.assertFalse(os.path.lexists(key_path))
+        self.assertEqual(list(key_dir.iterdir()), [])
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
+    def test_ensure_default_chat_key_replaces_zero_byte_file_only_without_ciphertext(self) -> None:
+        assert chat_settings_mod.Fernet is not None
+        key_dir = self.tmp / "zero-byte-recovery"
+        key_dir.mkdir(parents=True, exist_ok=True)
+        key_path = key_dir / "chat.key"
+        key_path.write_bytes(b"")
+        os.chmod(key_path, 0o600)
+
+        created = ensure_default_chat_key(self.conn, key_file=key_path, is_default=True)
+        self.assertTrue(created)
+        self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+        recovered_bytes = key_path.read_bytes()
+        self.assertGreater(len(recovered_bytes), 0)
+        chat_settings_mod.Fernet(recovered_bytes)
+        self.assertEqual(list(key_dir.iterdir()), [key_path])
+
+        # Once ciphertext is stored, a zero-byte default key file is not replaced.
+        update_chat_settings(
+            self.conn,
+            ChatSettingsUpdate(
+                expected_revision=0,
+                enabled=False,
+                fallback_reply="zzz",
+                base_url="https://provider.example/v1",
+                model="fixture-model",
+                key_action=KeyAction.REPLACE,
+                api_key="fixture-provider-secret-value",
+            ),
+            key_file=key_path,
+            actor="fixture",
+        )
+        key_path.write_bytes(b"")
+
+        created_with_ciphertext = ensure_default_chat_key(self.conn, key_file=key_path, is_default=True)
+        self.assertFalse(created_with_ciphertext)
+        self.assertEqual(key_path.read_bytes(), b"")
+        self.assertEqual(list(key_dir.iterdir()), [key_path])
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
+    def test_ensure_default_chat_key_never_replaces_existing_valid_key(self) -> None:
+        assert chat_settings_mod.Fernet is not None
+        key_dir = self.tmp / "existing-valid"
+        key_dir.mkdir(parents=True, exist_ok=True)
+        key_path = key_dir / "chat.key"
+        existing_bytes = chat_settings_mod.Fernet.generate_key()
+        key_path.write_bytes(existing_bytes)
+        os.chmod(key_path, 0o600)
+        original_ino = key_path.stat().st_ino
+
+        # Fast-path check leaves the existing key file untouched.
+        self.assertFalse(ensure_default_chat_key(self.conn, key_file=key_path, is_default=True))
+        self.assertEqual(key_path.read_bytes(), existing_bytes)
+        self.assertEqual(key_path.stat().st_ino, original_ino)
+        self.assertEqual(list(key_dir.iterdir()), [key_path])
+
+        # Even if the file appears after the initial stat check, os.link refuses to replace it
+        # and the temporary file is discarded.
+        real_lstat = os.lstat
+        lstat_calls = 0
+
+        def racing_lstat(path, *args, **kwargs):
+            nonlocal lstat_calls
+            if Path(path) == key_path:
+                lstat_calls += 1
+                if lstat_calls == 1:
+                    raise FileNotFoundError(path)
+            return real_lstat(path, *args, **kwargs)
+
+        with patch("aibot.core.chat_settings.os.lstat", side_effect=racing_lstat):
+            self.assertFalse(ensure_default_chat_key(self.conn, key_file=key_path, is_default=True))
+
+        self.assertEqual(key_path.read_bytes(), existing_bytes)
+        self.assertEqual(key_path.stat().st_ino, original_ino)
+        self.assertEqual(list(key_dir.iterdir()), [key_path])
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography is not installed")
+    def test_ensure_default_chat_key_refuses_replacement_when_ciphertext_exists(self) -> None:
+        key_path = self.tmp / "chat.key"
+        self.assertTrue(ensure_default_chat_key(self.conn, key_file=key_path, is_default=True))
+        secret = "fixture-provider-secret-value"
+        update_chat_settings(
+            self.conn,
+            ChatSettingsUpdate(
+                expected_revision=0,
+                enabled=False,
+                fallback_reply="zzz",
+                base_url="https://provider.example/v1",
+                model="fixture-model",
+                key_action=KeyAction.REPLACE,
+                api_key=secret,
+            ),
+            key_file=key_path,
+            actor="fixture",
+        )
+        ciphertext = load_chat_settings_row(self.conn).api_key_ciphertext
+        assert ciphertext is not None
+        key_path.unlink()
+
+        with self.assertLogs("aibot.core.chat_settings", level="WARNING") as logs:
+            created = ensure_default_chat_key(self.conn, key_file=key_path, is_default=True)
+
+        self.assertFalse(created)
+        self.assertFalse(key_path.exists())
+        self.assertEqual(
+            [r.category for r in logs.records],
+            ["default_key_missing_with_ciphertext"],
+        )
+        rendered = repr([r.__dict__ for r in logs.records])
+        self.assertNotIn(secret, rendered)
+        self.assertNotIn(ciphertext, rendered)
+
+        view = load_chat_settings_view(self.conn, key_file=key_path)
+        self.assertEqual(view.key_status, StoredKeyStatus.UNREADABLE)
+        self.assertFalse(view.key_file_ready)
+        self.assertEqual(view.key_diagnostic, "key_file_missing")
 
 
 if __name__ == "__main__":

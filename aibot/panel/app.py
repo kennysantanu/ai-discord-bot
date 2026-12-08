@@ -64,6 +64,7 @@ from aibot.core.chat_settings import (
     PreparedChatSettingsUpdate,
     commit_chat_settings_update,
     disable_chat_settings,
+    ensure_default_chat_key,
     load_chat_settings_row,
     load_chat_settings_view,
     prepare_chat_settings_update,
@@ -1265,6 +1266,12 @@ def create_app(
         )
         if secret_generated:
             logger.info("generated and persisted panel session secret")
+
+        ensure_default_chat_key(
+            active_conn,
+            key_file=config.chat_key_file,
+            is_default=config.chat_key_file_is_default,
+        )
 
         if needs_setup(active_conn):
             logger.warning(

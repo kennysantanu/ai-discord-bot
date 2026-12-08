@@ -64,6 +64,7 @@ class Config:
     chat_key_file: Path | None = None
     chat_local_origin: str | None = None
     chat_local_ip: str | None = None
+    chat_key_file_is_default: bool = False
 
 
 def _get_stripped(source: Mapping[str, str], key: str) -> str | None:
@@ -242,7 +243,12 @@ def load_config(
     session_secret = Secret(raw_session_secret) if raw_session_secret else None
 
     raw_chat_key_file = _get_stripped(source, "AIBOT_CHAT_KEY_FILE")
-    chat_key_file = Path(raw_chat_key_file) if raw_chat_key_file else None
+    if raw_chat_key_file:
+        chat_key_file = Path(raw_chat_key_file)
+        chat_key_file_is_default = False
+    else:
+        chat_key_file = db_path.parent / "chat.key"
+        chat_key_file_is_default = True
 
     raw_local_origin = _get_stripped(source, "AIBOT_CHAT_LOCAL_ORIGIN")
     raw_local_ip = _get_stripped(source, "AIBOT_CHAT_LOCAL_IP")
@@ -272,4 +278,5 @@ def load_config(
         chat_key_file=chat_key_file,
         chat_local_origin=chat_local_origin,
         chat_local_ip=chat_local_ip,
+        chat_key_file_is_default=chat_key_file_is_default,
     )

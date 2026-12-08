@@ -17,8 +17,11 @@ try:
     from aibot.bot.client import AIBot
     from aibot.core.chat_prompt import CONTEXT_UNAVAILABLE_INSTRUCTION
     from aibot.core.chat_settings import (
+        ChatKeyFileError,
         ChatProfilesUpdate,
         ChatSettingsUpdate,
+        KeyAction,
+        load_runtime_chat_settings,
         update_chat_profiles,
         update_chat_settings,
     )
@@ -28,7 +31,7 @@ try:
 except ModuleNotFoundError:
     HAS_BOT_DEPS = False
 
-from aibot.core.config import Config, Secret
+from aibot.core.config import Config, Secret, load_config
 from aibot.core.db import connect, transaction
 from aibot.core.migrate import migrate
 
@@ -459,6 +462,82 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
         finally:
             await normal.close()
             await degraded.close()
+
+    async def test_bot_startup_does_not_create_default_chat_key(self) -> None:
+        from cryptography.fernet import Fernet
+
+        bot_dir = Path(self._tmp.name) / "bot-only"
+        db_path = bot_dir / "bot.db"
+        cfg = load_config(
+            {
+                "AIBOT_ENV": "test",
+                "AIBOT_DB_PATH": str(db_path),
+                "AIBOT_GUILD_ID": "7",
+                "DISCORD_TOKEN": "fixture-token",
+                "AIBOT_LOG_LEVEL": "WARNING",
+            },
+            require_bot=True,
+        )
+        default_key = bot_dir / "chat.key"
+        self.assertEqual(cfg.chat_key_file, default_key)
+        self.assertTrue(cfg.chat_key_file_is_default)
+
+        conn = connect(db_path)
+        try:
+            migrate(conn)
+
+            async def _immediate_exit(_bot: _FakeRunnerBot) -> None:
+                return
+
+            with mock.patch.object(
+                runner_mod,
+                "AIBot",
+                side_effect=lambda c, cn, m, *, enable_message_content=True: _FakeRunnerBot(
+                    c, cn, m, enable_message_content=enable_message_content, on_start=_immediate_exit
+                ),
+            ):
+                rc = await runner_mod.run_bot(cfg, conn)
+            self.assertEqual(rc, 0)
+            self.assertFalse(default_key.exists())
+
+            real_bot = AIBot(cfg, conn, manifests=())
+            try:
+                self.assertFalse(default_key.exists())
+            finally:
+                await real_bot.close()
+
+            # Without stored ciphertext, bot runtime chat settings load cleanly without a key file.
+            runtime = load_runtime_chat_settings(conn, key_file=cfg.chat_key_file)
+            self.assertFalse(runtime.enabled)
+            self.assertIsNone(runtime.api_key)
+            self.assertFalse(default_key.exists())
+
+            # With stored ciphertext and no default key file, bot fails closed without creating one.
+            temp_key = bot_dir / "temp-encrypt.key"
+            temp_key.write_bytes(Fernet.generate_key())
+            update_chat_settings(
+                conn,
+                ChatSettingsUpdate(
+                    expected_revision=0,
+                    enabled=True,
+                    fallback_reply="zzz",
+                    base_url="https://provider.example/v1",
+                    model="test-model",
+                    key_action=KeyAction.REPLACE,
+                    api_key="stored-secret",
+                ),
+                key_file=temp_key,
+                actor="test",
+            )
+            temp_key.unlink()
+            self.assertFalse(default_key.exists())
+            with self.assertLogs("aibot.core.chat_settings", level="WARNING"):
+                with self.assertRaises(ChatKeyFileError) as cm:
+                    load_runtime_chat_settings(conn, key_file=cfg.chat_key_file)
+            self.assertEqual(cm.exception.category, "key_file_missing")
+            self.assertFalse(default_key.exists())
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":
