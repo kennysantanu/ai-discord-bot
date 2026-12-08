@@ -1,0 +1,156 @@
+{% if stale_conflict %}
+<div class="alert alert-error character-stale-alert" role="alert" data-stale-conflict>
+  <p>
+    <strong>{% if stale_card_deleted %}This character card or chat settings changed, and the card may have been removed.{% else %}This character card or chat settings changed while you were editing.{% endif %}</strong>
+    Your submitted draft is preserved below so you can copy it before loading a fresh revision.
+  </p>
+  <div class="character-stale-actions">
+    <a href="{{ latest_form_url }}" class="btn btn-secondary" data-open-latest-form>Open latest form</a>
+    {% if stale_card_deleted %}
+    <a href="/characters" class="btn btn-secondary">Back to characters</a>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
+
+{% if error_summary %}
+<div class="alert alert-error character-error-summary" role="alert" data-error-summary>
+  <p class="character-error-summary-title"><strong>Please fix the following errors:</strong></p>
+  <ul class="character-error-summary-list">
+    {% for item in error_summary %}
+    <li>
+      {% if item.id %}
+      <a href="#{{ item.id }}">{{ item.label }}: {{ item.message }}</a>
+      {% else %}
+      {{ item.message }}
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<section class="card character-editor-card" aria-labelledby="character-editor-heading" data-character-editor>
+  <h2 id="character-editor-heading" class="card-heading">{{ editor_heading }}</h2>
+  <p class="help character-budget-note" data-character-budget-note>
+    A mention may use only part of the saved guidance and examples because the current message, recent context, and active lore share the request budget. Saved changes apply to the next eligible mention, and replies already started before a save are discarded if they finish after it.
+  </p>
+  <form
+    id="character-editor-form"
+    method="post"
+    action="{{ editor_action }}"
+    novalidate
+    data-character-editor-form
+  >
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="revision" value="{{ editor_revision }}">
+
+    <div class="field{% if field_errors.get('name') %} field-invalid{% endif %}" data-field="name">
+      <label for="character-name">Name</label>
+      <input
+        id="character-name"
+        name="name"
+        type="text"
+        required
+        aria-required="true"
+        value="{{ editor_values.name }}"
+        {% if field_errors.get('name') %}aria-invalid="true" aria-describedby="character-name-error character-name-help"{% else %}aria-describedby="character-name-help"{% endif %}
+      >
+      <p id="character-name-help" class="help">Required. Single line, trimmed, up to 64 Unicode code points. Control and format characters are rejected.</p>
+      {% if field_errors.get('name') %}
+      <p id="character-name-error" class="field-error" role="alert">{{ field_errors.get('name') }}</p>
+      {% endif %}
+    </div>
+
+    <div class="field{% if field_errors.get('description') %} field-invalid{% endif %}" data-field="description">
+      <label for="character-description">Description</label>
+      <textarea
+        id="character-description"
+        name="description"
+        rows="5"
+        {% if field_errors.get('description') %}aria-invalid="true" aria-describedby="character-description-error character-description-help"{% else %}aria-describedby="character-description-help"{% endif %}
+      >{{ editor_values.description }}</textarea>
+      <p id="character-description-help" class="help">Optional multiline plain text, up to 16 KiB of UTF-8. Supports {% raw %}<code>{{char}}</code> and <code>{{user}}</code>{% endraw %} placeholders.</p>
+      {% if field_errors.get('description') %}
+      <p id="character-description-error" class="field-error" role="alert">{{ field_errors.get('description') }}</p>
+      {% endif %}
+    </div>
+
+    <div class="field{% if field_errors.get('personality') %} field-invalid{% endif %}" data-field="personality">
+      <label for="character-personality">Personality</label>
+      <textarea
+        id="character-personality"
+        name="personality"
+        rows="4"
+        {% if field_errors.get('personality') %}aria-invalid="true" aria-describedby="character-personality-error character-personality-help"{% else %}aria-describedby="character-personality-help"{% endif %}
+      >{{ editor_values.personality }}</textarea>
+      <p id="character-personality-help" class="help">Optional multiline plain text, up to 16 KiB of UTF-8.</p>
+      {% if field_errors.get('personality') %}
+      <p id="character-personality-error" class="field-error" role="alert">{{ field_errors.get('personality') }}</p>
+      {% endif %}
+    </div>
+
+    <div class="field{% if field_errors.get('scenario') %} field-invalid{% endif %}" data-field="scenario">
+      <label for="character-scenario">Scenario</label>
+      <textarea
+        id="character-scenario"
+        name="scenario"
+        rows="4"
+        {% if field_errors.get('scenario') %}aria-invalid="true" aria-describedby="character-scenario-error character-scenario-help"{% else %}aria-describedby="character-scenario-help"{% endif %}
+      >{{ editor_values.scenario }}</textarea>
+      <p id="character-scenario-help" class="help">Optional multiline plain text, up to 16 KiB of UTF-8.</p>
+      {% if field_errors.get('scenario') %}
+      <p id="character-scenario-error" class="field-error" role="alert">{{ field_errors.get('scenario') }}</p>
+      {% endif %}
+    </div>
+
+    <div class="field{% if field_errors.get('system_prompt') %} field-invalid{% endif %}" data-field="system_prompt">
+      <label for="character-system_prompt">System prompt</label>
+      <textarea
+        id="character-system_prompt"
+        name="system_prompt"
+        rows="5"
+        {% if field_errors.get('system_prompt') %}aria-invalid="true" aria-describedby="character-system_prompt-error character-system_prompt-help"{% else %}aria-describedby="character-system_prompt-help"{% endif %}
+      >{{ editor_values.system_prompt }}</textarea>
+      <p id="character-system_prompt-help" class="help">Optional multiline plain text, up to 16 KiB of UTF-8.</p>
+      {% if field_errors.get('system_prompt') %}
+      <p id="character-system_prompt-error" class="field-error" role="alert">{{ field_errors.get('system_prompt') }}</p>
+      {% endif %}
+    </div>
+
+    <div class="field{% if field_errors.get('post_history_instructions') %} field-invalid{% endif %}" data-field="post_history_instructions">
+      <label for="character-post_history_instructions">Post-history instructions</label>
+      <textarea
+        id="character-post_history_instructions"
+        name="post_history_instructions"
+        rows="4"
+        {% if field_errors.get('post_history_instructions') %}aria-invalid="true" aria-describedby="character-post_history_instructions-error character-post_history_instructions-help"{% else %}aria-describedby="character-post_history_instructions-help"{% endif %}
+      >{{ editor_values.post_history_instructions }}</textarea>
+      <p id="character-post_history_instructions-help" class="help">Optional multiline plain text, up to 16 KiB of UTF-8.</p>
+      {% if field_errors.get('post_history_instructions') %}
+      <p id="character-post_history_instructions-error" class="field-error" role="alert">{{ field_errors.get('post_history_instructions') }}</p>
+      {% endif %}
+    </div>
+
+    <div class="field{% if field_errors.get('examples') %} field-invalid{% endif %}" data-field="examples">
+      <label for="character-examples">Example dialogue</label>
+      <textarea
+        id="character-examples"
+        name="examples"
+        rows="6"
+        {% if field_errors.get('examples') %}aria-invalid="true" aria-describedby="character-examples-error character-examples-help"{% else %}aria-describedby="character-examples-help"{% endif %}
+      >{{ editor_values.examples }}</textarea>
+      <p id="character-examples-help" class="help">Optional, up to 16 KiB of UTF-8 and at most 16 nonblank blocks. Start each turn with {% raw %}<code>{{user}}:</code> or <code>{{char}}:</code>{% endraw %}, place continuation lines on following lines, and separate blocks with <code>&lt;START&gt;</code> on its own line. Leave blank to clear active examples.</p>
+      {% if field_errors.get('examples') %}
+      <p id="character-examples-error" class="field-error" role="alert">{{ field_errors.get('examples') }}</p>
+      {% endif %}
+    </div>
+
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary">{{ editor_submit_label }}</button>
+      {% if editor_cancel_url %}
+      <a href="{{ editor_cancel_url }}" class="btn btn-secondary">Cancel</a>
+      {% endif %}
+    </div>
+  </form>
+</section>

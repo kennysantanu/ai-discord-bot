@@ -1356,6 +1356,399 @@ class TestChatPanel(_ChatPanelFixture):
             )
             self.assertEqual(set(calls[1][1]["json"].keys()), {"model", "messages", "stream", "max_tokens"})
 
+    async def test_dangling_selection_shows_unavailable_label_and_explanation(self):
+        from aibot.core.db import transaction
+
+        self._seed_guild_catalog_and_allow("10", "general")
+        self._seed_guild_catalog_and_allow("20", "ops")
+
+        self.conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with transaction(self.conn):
+                self.conn.execute("UPDATE chat_settings SET default_character_id = 4444 WHERE id = 1")
+                self.conn.execute(
+                    "INSERT INTO channel_chat_overrides (guild_id, channel_id, character_id) "
+                    "VALUES ('7', '20', 5555)"
+                )
+        finally:
+            self.conn.execute("PRAGMA foreign_keys = ON")
+
+        page = await self.client.get("/chat")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Stock assistant (selected character unavailable) (#4444)", page.text)
+        self.assertIn("Stock assistant (selected character unavailable) (#5555)", page.text)
+        self.assertIn("Configured character ID #4444 is unavailable. The bot uses the factory prompt for that turn.", page.text)
+        self.assertIn("Configured character ID #5555 is unavailable. The bot uses the factory prompt for that turn.", page.text)
+        self.assertIn('data-effective-selection="10">Stock assistant (selected character unavailable)<', page.text)
+        self.assertIn('data-effective-inherited="10">Inherited<', page.text)
+        self.assertIn('data-effective-selection="20">Stock assistant (selected character unavailable)<', page.text)
+        self.provider.probe.assert_not_awaited()
+
+    async def test_character_save_reaches_next_mention_without_reload(self):
+        from aibot.bot.chat import MentionCooldowns
+        from aibot.core.character_cards import (
+            BUILTIN_DEFAULT_CATALOG_KEY,
+            get_character_card_by_catalog_key,
+            list_character_cards,
+        )
+        from aibot.core.chat_prompt import aggregate_content_bytes, estimate_tokens
+        from aibot.core.chat_provider import ChatMessage, MAX_MESSAGE_BYTES
+        from aibot.core.db import connect
+        from tests.test_chat_listener import message
+
+        self._seed_guild_catalog_and_allow("10", "general")
+        seed = get_character_card_by_catalog_key(self.conn, BUILTIN_DEFAULT_CATALOG_KEY)
+        assert seed is not None
+        self.assertEqual(load_chat_settings_row(self.conn).default_character_id, seed.id)
+
+        calls: list[tuple[str, dict]] = []
+
+        class _FakeResponse:
+            status = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            @property
+            def content(self):
+                return self
+
+            async def iter_chunked(self, _):
+                yield json.dumps({"choices": [{"message": {"content": "live reply"}}]}).encode()
+
+        def fake_upstream(_session, url, **kwargs):
+            calls.append((url, kwargs))
+            return _FakeResponse()
+
+        now_mono = [100.0]
+        self.app.state.chat_provider = ChatProvider(self.config)
+        bot_conn = connect(self.config.db_path)
+        bot_provider = ChatProvider(self.config)
+        chat = MentionChat(
+            self.config,
+            bot_conn,
+            bot_provider,
+            cooldowns=MentionCooldowns(clock=lambda: now_mono[0]),
+        )
+
+        def _assert_payload(sent_msgs: list[dict], *, expected_in: str, expected_absent: str | None = None) -> None:
+            self.assertEqual([m["role"] for m in sent_msgs], ["system", "user"])
+            self.assertEqual([set(m.keys()) for m in sent_msgs], [{"role", "content"}, {"role", "content"}])
+            sys_text = sent_msgs[0]["content"]
+            self.assertIn(expected_in, sys_text)
+            if expected_absent is not None:
+                self.assertNotIn(expected_absent, sys_text)
+            typed = [ChatMessage(m["role"], m["content"]) for m in sent_msgs]
+            self.assertLessEqual(aggregate_content_bytes(typed), MAX_MESSAGE_BYTES)
+            self.assertLessEqual(estimate_tokens(typed), 4096 - 1024)
+
+        try:
+            with patch("aibot.core.chat_provider.aiohttp.ClientSession.post", fake_upstream):
+                # Enable provider via /chat (1 probe call).
+                saved = await self.save_provider(api_key="fixture-only-key")
+                self.assertEqual(saved.status_code, 303, saved.text)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(load_chat_settings_row(self.conn).default_character_id, seed.id)
+
+                # --- Part 1: Seed card selected by migration ---
+                # Mention 1 uses factory seed (stock legacy instruction).
+                m_seed_1 = message("<@99> first seed check", user=1, channel=10, display_name="Alice")
+                await chat.handle(m_seed_1, 99)
+                self.assertEqual(len(calls), 2)
+                m_seed_1.reply.assert_awaited_once()
+                self.assertEqual(calls[-1][1]["json"]["messages"][0]["content"], SYSTEM_INSTRUCTION)
+
+                # Edit seed via real edit form to SEED_OLD_MARKER -> zero outbound calls, same selected ID.
+                rev = load_chat_settings_row(self.conn).revision
+                calls_before_save = len(calls)
+                seed_edit_1 = await self.client.post(
+                    f"/characters/{seed.id}",
+                    data={
+                        "csrf_token": self.csrf,
+                        "revision": str(rev),
+                        "name": "Assistant",
+                        "description": "SEED_OLD_MARKER greets {{user}}.",
+                        "personality": "Concise.",
+                        "scenario": "",
+                        "system_prompt": "Stay accurate for {{user}}.",
+                        "post_history_instructions": "",
+                        "examples": "",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(seed_edit_1.status_code, 303, seed_edit_1.text)
+                self.assertEqual(len(calls), calls_before_save)
+                self.assertEqual(load_chat_settings_row(self.conn).default_character_id, seed.id)
+
+                now_mono[0] += 15.0
+                m_seed_2 = message("<@99> second seed check", user=1, channel=10, display_name="Alice")
+                await chat.handle(m_seed_2, 99)
+                self.assertEqual(len(calls), calls_before_save + 1)
+                m_seed_2.reply.assert_awaited_once()
+                _assert_payload(
+                    calls[-1][1]["json"]["messages"],
+                    expected_in="SEED_OLD_MARKER greets Alice.",
+                )
+
+                # Edit seed again to SEED_NEW_MARKER -> zero outbound calls, same selected ID.
+                rev = load_chat_settings_row(self.conn).revision
+                calls_before_save = len(calls)
+                seed_edit_2 = await self.client.post(
+                    f"/characters/{seed.id}",
+                    data={
+                        "csrf_token": self.csrf,
+                        "revision": str(rev),
+                        "name": "Assistant",
+                        "description": "SEED_NEW_MARKER assists {{user}}.",
+                        "personality": "Sharp.",
+                        "scenario": "",
+                        "system_prompt": "Follow updated seed guidance for {{user}}.",
+                        "post_history_instructions": "",
+                        "examples": "{{user}}: Status?\n{{char}}: SEED_NEW_MARKER active for {{user}}.",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(seed_edit_2.status_code, 303, seed_edit_2.text)
+                self.assertEqual(len(calls), calls_before_save)
+                self.assertEqual(load_chat_settings_row(self.conn).default_character_id, seed.id)
+
+                now_mono[0] += 15.0
+                m_seed_3 = message("<@99> third seed check", user=1, channel=10, display_name="Alice")
+                await chat.handle(m_seed_3, 99)
+                self.assertEqual(len(calls), calls_before_save + 1)
+                m_seed_3.reply.assert_awaited_once()
+                _assert_payload(
+                    calls[-1][1]["json"]["messages"],
+                    expected_in="SEED_NEW_MARKER assists Alice.",
+                    expected_absent="SEED_OLD_MARKER",
+                )
+
+                # --- Part 2: Assigned imported card ---
+                imp_json = json.dumps(
+                    {
+                        "name": "Signal Keeper",
+                        "description": "IMPORT_OLD_MARKER watches relays for {{user}}.",
+                        "personality": "Methodical.",
+                        "scenario": "Relay tower.",
+                        "first_mes": "Hello.",
+                        "mes_example": "{{user}}: Check tower\n{{char}}: IMPORT_OLD_MARKER steady.",
+                    }
+                ).encode("utf-8")
+                calls_before_import = len(calls)
+                imp = await self.client.post(
+                    "/characters/import",
+                    data={"csrf_token": self.csrf},
+                    files={"file": ("signal.json", imp_json, "application/json")},
+                    follow_redirects=False,
+                )
+                self.assertEqual(imp.status_code, 303)
+                imp_id = next(c.id for c in list_character_cards(self.conn) if c.name == "Signal Keeper")
+                rev = load_chat_settings_row(self.conn).revision
+                assign_imp = await self.client.post(
+                    "/chat/profiles",
+                    data={
+                        "csrf_token": self.csrf,
+                        "revision": str(rev),
+                        "guild_id": "7",
+                        "default_character_id": str(imp_id),
+                        "context_tokens": "4096",
+                        "context_messages": "0",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(assign_imp.status_code, 303, assign_imp.text)
+                self.assertEqual(len(calls), calls_before_import)
+                self.assertEqual(load_chat_settings_row(self.conn).default_character_id, imp_id)
+
+                now_mono[0] += 15.0
+                m_imp_1 = message("<@99> check relay one", user=1, channel=10, display_name="Bob")
+                await chat.handle(m_imp_1, 99)
+                self.assertEqual(len(calls), calls_before_import + 1)
+                m_imp_1.reply.assert_awaited_once()
+                _assert_payload(
+                    calls[-1][1]["json"]["messages"],
+                    expected_in="IMPORT_OLD_MARKER watches relays for Bob.",
+                )
+
+                # Edit imported card via real edit form -> zero outbound calls, same selected ID.
+                rev = load_chat_settings_row(self.conn).revision
+                calls_before_save = len(calls)
+                imp_edit = await self.client.post(
+                    f"/characters/{imp_id}",
+                    data={
+                        "csrf_token": self.csrf,
+                        "revision": str(rev),
+                        "name": "Signal Keeper",
+                        "description": "IMPORT_NEW_MARKER watches relays for {{user}}.",
+                        "personality": "Direct.",
+                        "scenario": "Updated relay tower.",
+                        "system_prompt": "Always note IMPORT_NEW_MARKER for {{user}}.",
+                        "post_history_instructions": "",
+                        "examples": "{{user}}: Check tower\n{{char}}: IMPORT_NEW_MARKER steady.",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(imp_edit.status_code, 303, imp_edit.text)
+                self.assertEqual(len(calls), calls_before_save)
+                self.assertEqual(load_chat_settings_row(self.conn).default_character_id, imp_id)
+
+                now_mono[0] += 15.0
+                m_imp_2 = message("<@99> check relay two", user=1, channel=10, display_name="Bob")
+                await chat.handle(m_imp_2, 99)
+                self.assertEqual(len(calls), calls_before_save + 1)
+                m_imp_2.reply.assert_awaited_once()
+                _assert_payload(
+                    calls[-1][1]["json"]["messages"],
+                    expected_in="IMPORT_NEW_MARKER watches relays for Bob.",
+                    expected_absent="IMPORT_OLD_MARKER",
+                )
+
+                # --- Part 3: Custom creation, explicit assignment, and its first mention ---
+                rev = load_chat_settings_row(self.conn).revision
+                calls_before_custom = len(calls)
+                custom_create = await self.client.post(
+                    "/characters/new",
+                    data={
+                        "csrf_token": self.csrf,
+                        "revision": str(rev),
+                        "name": "Harbor Pilot",
+                        "description": "CUSTOM_PILOT_MARKER guides {{user}} through fog.",
+                        "personality": "Calm and practical.",
+                        "scenario": "North pier.",
+                        "system_prompt": "Address {{user}} briefly as {{char}}.",
+                        "post_history_instructions": "Keep replies short.",
+                        "examples": "{{user}}: Bearing?\n{{char}}: North-northwest, {{user}}.",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(custom_create.status_code, 303, custom_create.text)
+                custom_id = int(
+                    custom_create.headers["location"].split("/characters/", 1)[1].split("?", 1)[0]
+                )
+                rev = load_chat_settings_row(self.conn).revision
+                assign_custom = await self.client.post(
+                    "/chat/profiles",
+                    data={
+                        "csrf_token": self.csrf,
+                        "revision": str(rev),
+                        "guild_id": "7",
+                        "default_character_id": str(custom_id),
+                        "context_tokens": "4096",
+                        "context_messages": "0",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(assign_custom.status_code, 303, assign_custom.text)
+                self.assertEqual(len(calls), calls_before_custom)
+                self.assertEqual(load_chat_settings_row(self.conn).default_character_id, custom_id)
+
+                now_mono[0] += 15.0
+                m_custom = message("<@99> plot harbor entry", user=1, channel=10, display_name="Carol")
+                await chat.handle(m_custom, 99)
+                self.assertEqual(len(calls), calls_before_custom + 1)
+                m_custom.reply.assert_awaited_once()
+                _assert_payload(
+                    calls[-1][1]["json"]["messages"],
+                    expected_in="CUSTOM_PILOT_MARKER guides Carol through fog.",
+                    expected_absent="IMPORT_NEW_MARKER",
+                )
+        finally:
+            await bot_provider.close()
+            bot_conn.close()
+
+    async def test_character_save_discards_held_inflight_upstream_reply(self):
+        from aibot.core.character_cards import (
+            BUILTIN_DEFAULT_CATALOG_KEY,
+            get_character_card_by_catalog_key,
+        )
+        from aibot.core.db import connect
+        from tests.test_chat_listener import message
+
+        self._seed_guild_catalog_and_allow("10", "general")
+        seed = get_character_card_by_catalog_key(self.conn, BUILTIN_DEFAULT_CATALOG_KEY)
+        assert seed is not None
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        call_count = 0
+
+        class _HeldResponse:
+            status = 200
+            headers = {}
+
+            def __init__(self, hold: bool):
+                self._hold = hold
+
+            async def __aenter__(self):
+                if self._hold:
+                    entered.set()
+                    await release.wait()
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            @property
+            def content(self):
+                return self
+
+            async def iter_chunked(self, _):
+                text = "stale reply that must never post" if self._hold else "OK"
+                yield json.dumps({"choices": [{"message": {"content": text}}]}).encode()
+
+        def fake_upstream(_session, _url, **_kwargs):
+            nonlocal call_count
+            call_count += 1
+            return _HeldResponse(hold=call_count > 1)
+
+        self.app.state.chat_provider = ChatProvider(self.config)
+        bot_conn = connect(self.config.db_path)
+        bot_provider = ChatProvider(self.config)
+        chat = MentionChat(self.config, bot_conn, bot_provider)
+        try:
+            with patch("aibot.core.chat_provider.aiohttp.ClientSession.post", fake_upstream):
+                saved = await self.save_provider(api_key="fixture-only-key")
+                self.assertEqual(saved.status_code, 303, saved.text)
+                self.assertEqual(call_count, 1)
+
+                msg = message("<@99> hold this response", user=1, channel=10, display_name="Dana")
+                msg.channel.send = AsyncMock()
+                task = asyncio.create_task(chat.handle(msg, 99))
+                await entered.wait()
+
+                # Panel commits a character edit while upstream response is held in flight.
+                rev_before = load_chat_settings_row(self.conn).revision
+                edited = await self.client.post(
+                    f"/characters/{seed.id}",
+                    data={
+                        "csrf_token": self.csrf,
+                        "revision": str(rev_before),
+                        "name": "Assistant",
+                        "description": "Updated while upstream response was in flight.",
+                        "personality": "",
+                        "scenario": "",
+                        "system_prompt": "",
+                        "post_history_instructions": "",
+                        "examples": "",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(edited.status_code, 303, edited.text)
+                self.assertEqual(call_count, 2)
+                self.assertEqual(load_chat_settings_row(self.conn).revision, rev_before + 1)
+
+                release.set()
+                await task
+                msg.reply.assert_not_awaited()
+                msg.channel.send.assert_not_awaited()
+        finally:
+            await bot_provider.close()
+            bot_conn.close()
+
 
 class _ChatPageParser(HTMLParser):
     """Collects the structural facts the chat presentation tests assert on."""
