@@ -63,7 +63,7 @@ It listens on `127.0.0.1:8080` by default. On a fresh database the first visitor
 | `AIBOT_PANEL_PORT` | Container listening port, default `8080`. |
 | `AIBOT_PANEL_PUBLISH_PORT` | Host loopback port, default `8080`. |
 | `DEADLOCK_API_KEY` | Optional key for the Deadlock stats module. |
-| `AIBOT_CHAT_KEY_FILE` | Optional Fernet key file path. When unset, the panel creates `<db directory>/chat.key` on first run, so no env or extra mount is required. By default the key and database share the data volume and should be backed up together. A separate read-only mount is still available for stronger separation. |
+| `AIBOT_CHAT_KEY_FILE` | Optional Fernet key file path. When unset, the panel creates `<db directory>/chat.key` on first run only when no encrypted provider key is stored, so no env or extra mount is required. By default the key and database share the data volume and should be backed up together. A separate read-only mount is still available for stronger separation. |
 | `AIBOT_CHAT_LOCAL_ORIGIN`, `AIBOT_CHAT_LOCAL_IP` | Exact HTTP origin and expected IP for one keyless local provider. Both must be set together. |
 | `AIBOT_ENV`, `AIBOT_LOG_LEVEL` | `dev`, `test` or `prod`, defaulting to `dev`; and a log level. |
 

@@ -17,7 +17,9 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
+import stat
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -626,6 +628,23 @@ def check_key_file(key_file: Path | None) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _is_zero_byte_regular_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size == 0
+
+
+def _fsync_directory(directory: Path) -> None:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(directory, dir_flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def ensure_default_chat_key(
     conn: sqlite3.Connection,
     *,
@@ -635,9 +654,11 @@ def ensure_default_chat_key(
     """Atomically create the default Fernet key file on first panel startup.
 
     Returns ``True`` when this call created the key file, ``False`` otherwise.
-    Never creates an explicit key path, never overwrites an existing file, and
-    refuses to create a replacement when ``chat_settings.api_key_ciphertext``
-    is already populated.
+    Never creates an explicit key path, never overwrites an existing non-empty
+    file, and refuses to create a replacement when
+    ``chat_settings.api_key_ciphertext`` is already populated. A leftover
+    zero-byte regular file at the default path is replaced only when
+    ``chat_settings.api_key_ciphertext`` is NULL.
     """
     if not is_default or key_file is None:
         return False
@@ -662,8 +683,19 @@ def ensure_default_chat_key(
             )
         return False
 
-    if os.path.lexists(path):
+    try:
+        existing_stat = os.lstat(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.warning(
+            "default chat key generation failed",
+            extra={"category": "key_file_create_failed"},
+        )
         return False
+    else:
+        if not (stat.S_ISREG(existing_stat.st_mode) and existing_stat.st_size == 0):
+            return False
 
     if not HAS_CRYPTOGRAPHY or Fernet is None:
         logger.warning(
@@ -674,20 +706,22 @@ def ensure_default_chat_key(
 
     key_bytes: bytes = Fernet.generate_key()
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    tmp_path: Path | None = None
+    fd: int | None = None
+    published = False
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, flags, 0o600)
-    except FileExistsError:
-        return False
-    except OSError:
-        logger.warning(
-            "default chat key generation failed",
-            extra={"category": "key_file_create_failed"},
-        )
-        return False
+        for _ in range(16):
+            candidate = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+            try:
+                fd = os.open(candidate, flags, 0o600)
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None or tmp_path is None:
+            raise OSError("could not create temporary key file")
 
-    wrote_ok = False
-    try:
         view = memoryview(key_bytes)
         while view:
             written = os.write(fd, view)
@@ -695,7 +729,25 @@ def ensure_default_chat_key(
                 raise OSError("short write")
             view = view[written:]
         os.fsync(fd)
-        wrote_ok = True
+        os.close(fd)
+        fd = None
+
+        try:
+            os.link(tmp_path, path)
+            published = True
+        except FileExistsError:
+            if _is_zero_byte_regular_file(path):
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                try:
+                    os.link(tmp_path, path)
+                    published = True
+                except FileExistsError:
+                    published = False
+            else:
+                published = False
     except OSError:
         logger.warning(
             "default chat key generation failed",
@@ -703,12 +755,27 @@ def ensure_default_chat_key(
         )
         return False
     finally:
-        os.close(fd)
-        if not wrote_ok:
+        if fd is not None:
             try:
-                path.unlink()
+                os.close(fd)
             except OSError:
                 pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    if not published:
+        return False
+
+    try:
+        _fsync_directory(path.parent)
+    except OSError:
+        logger.warning(
+            "default chat key directory fsync failed",
+            extra={"category": "key_file_dir_fsync_failed"},
+        )
 
     logger.info("generated default chat key file")
     return True

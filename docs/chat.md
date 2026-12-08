@@ -43,7 +43,7 @@ and fails closed.
 
    ```sh
    umask 077
-   python -c 'from cryptography.fernet import Fernet; import sys; sys.stdout.buffer.write(Fernet.generate_key())' > /secure/path/arky-chat.key
+   python -c 'from cryptography.fernet import Fernet; import sys; sys.stdout.buffer.write(Fernet.generate_key())' > /secure/path/chat.key
    ```
 
 2. Make the file readable by the bot and panel service user, UID `10001` in the
@@ -51,8 +51,8 @@ and fails closed.
    and permissions after generation:
 
    ```sh
-   sudo chown 10001:10001 /secure/path/arky-chat.key
-   sudo chmod 0400 /secure/path/arky-chat.key
+   sudo chown 10001:10001 /secure/path/chat.key
+   sudo chmod 0400 /secure/path/chat.key
    ```
 
    `umask 077` alone leaves the file owned by the generating host user. UID
@@ -63,7 +63,7 @@ and fails closed.
 
    For Compose, set `AIBOT_CHAT_KEY_HOST_FILE` to the host file and include
    `docker-compose.chat.yml` alongside `docker-compose.yml`. The overlay mounts
-   the file at `/run/secrets/arky_chat_key` as a Docker secret in both services.
+   the file at `/run/secrets/aibot_chat_key` as a Docker secret in both services.
    File-backed Compose secrets retain host file permissions. The overlay does
    not change the file's owner or mode. Before starting services, check both
    mounts without printing the secret:
@@ -72,7 +72,7 @@ and fails closed.
    for service in bot panel; do
      docker compose --env-file stack.env -f docker-compose.yml -f docker-compose.chat.yml \
        run --rm --no-deps --entrypoint python "$service" \
-       -c 'from pathlib import Path; Path("/run/secrets/arky_chat_key").open("rb").read(1)'
+       -c 'from pathlib import Path; Path("/run/secrets/aibot_chat_key").open("rb").read(1)'
    done
    ```
 
@@ -156,9 +156,9 @@ contains authenticated ciphertext bound to the provider origin. It never
 contains the Fernet key. Restore the matching key file to recover stored API
 keys. If that key is lost, generate a new Fernet file (or clear the stored key
 first and restart the panel to create a new default key) and replace each
-provider API key through the panel, or clear the key for a keyless provider. Generating a new
-Fernet file cannot decrypt an old backup. Panel session secrets and Discord bot
-tokens use their existing mechanisms and are not migrated.
+provider API key through the panel, or clear the key for a keyless provider.
+Generating a new Fernet file cannot decrypt an old backup. Panel session secrets
+and Discord bot tokens use their existing mechanisms and are not migrated.
 
 ## Back up and roll back migration 006
 
