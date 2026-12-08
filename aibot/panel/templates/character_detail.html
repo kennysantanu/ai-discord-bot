@@ -49,15 +49,72 @@
     {% endif %}
   </dl>
   <p class="help character-meta-note">
-    {% if card.has_upload_hash %}Reuploading the original import file opens this card and preserves saved edits. {% endif %}A card whose name is <code>Assistant</code> with blank prompt fields, no active examples, and no lore uses the stock prompt output.
+    {% if card.has_upload_hash %}Reuploading an equivalent import file opens this card and preserves saved edits unless its normalized definition changes. {% endif %}A card whose name is <code>Assistant</code> with blank prompt fields, no active examples (including recovered legacy blocks), and no lore uses the stock prompt output.
   </p>
 </section>
 
+{% if card.macro_diagnostics.has_findings %}
+<section class="card" aria-labelledby="character-compatibility-heading" data-character-macro-compatibility>
+  <h2 id="character-compatibility-heading" class="card-heading">Current macro &amp; example compatibility</h2>
+  <p class="help">Computed from this card's current fields, active examples (including recovered legacy blocks), greetings, and lore keys.</p>
+  {% if card.macro_diagnostics.supported_active %}
+  <div class="character-field-block">
+    <h3>Active placeholders ({{ card.macro_diagnostics.supported_active | length }})</h3>
+    <ul class="character-warning-list">
+      {% for item in card.macro_diagnostics.supported_active %}
+      <li>{{ item.detail }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+  {% if card.macro_diagnostics.unsupported_literal %}
+  <div class="character-field-block">
+    <h3>Preserved literally ({{ card.macro_diagnostics.unsupported_literal | length }})</h3>
+    <ul class="character-warning-list">
+      {% for item in card.macro_diagnostics.unsupported_literal %}
+      <li>{{ item.detail }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+  {% if card.macro_diagnostics.lore_key_templates %}
+  <div class="character-field-block">
+    <h3>Request-dependent lore keys ({{ card.macro_diagnostics.lore_key_templates | length }})</h3>
+    <ul class="character-warning-list">
+      {% for item in card.macro_diagnostics.lore_key_templates %}
+      <li>{{ item.detail }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+  {% if card.macro_diagnostics.stored_only_greetings %}
+  <div class="character-field-block">
+    <h3>Stored-only greetings ({{ card.macro_diagnostics.stored_only_greetings | length }})</h3>
+    <ul class="character-warning-list">
+      {% for item in card.macro_diagnostics.stored_only_greetings %}
+      <li>{{ item.detail }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+  {% if card.macro_diagnostics.skipped_example_tokens %}
+  <div class="character-field-block">
+    <h3>Skipped example placeholders ({{ card.macro_diagnostics.skipped_example_tokens | length }})</h3>
+    <ul class="character-warning-list">
+      {% for item in card.macro_diagnostics.skipped_example_tokens %}
+      <li>{{ item.detail }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+
 {% if card.warnings %}
 <section class="card" aria-labelledby="character-warnings-heading" data-character-warnings>
-  <h2 id="character-warnings-heading" class="card-heading">Compatibility &amp; import warnings</h2>
+  <h2 id="character-warnings-heading" class="card-heading">Import history &amp; warnings</h2>
   <div class="alert alert-warn" role="status">
-    <strong>Compatibility warning:</strong> Some fields, version features, placeholders, or lorebook entries in this card were adapted or skipped during import.
+    <strong>Compatibility warning (import history):</strong> Historical warnings recorded when this card was imported. Current macro and example status is shown above.
   </div>
   <ul class="character-warning-list">
     {% for warning in card.warnings %}
@@ -131,10 +188,22 @@
 </section>
 {% endif %}
 
+{% if card.recovered_examples %}
+<section class="card" aria-labelledby="character-recovered-examples-heading" data-character-recovered-examples>
+  <h2 id="character-recovered-examples-heading" class="card-heading">Recovered example blocks ({{ card.recovered_examples | length }})</h2>
+  <p class="help">These imported legacy blocks are now active during prompt assembly and are shown read-only outside the editable textarea. Clearing the Example dialogue textarea clears editable blocks only. Recovery matches the current card name, so renaming the card changes which stored blocks become active.</p>
+  {% for block in card.recovered_examples %}
+  <div class="character-example-block">
+    <pre>{{ block.raw_text }}</pre>
+  </div>
+  {% endfor %}
+</section>
+{% endif %}
+
 {% if card.unrecognized_examples %}
 <section class="card" aria-labelledby="character-unrecognized-examples-heading" data-character-unrecognized-examples>
   <h2 id="character-unrecognized-examples-heading" class="card-heading">Unrecognized example blocks ({{ card.unrecognized_examples | length }})</h2>
-  <p class="help">These imported blocks did not match the supported turn format and are stored read-only for inspection.</p>
+  <p class="help">These imported blocks still did not match the supported turn format (or exceeded the 16-block cap) and remain skipped and read-only for inspection.</p>
   {% for raw_block in card.unrecognized_examples %}
   <div class="character-example-block">
     <pre>{{ raw_block }}</pre>

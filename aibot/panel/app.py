@@ -42,6 +42,7 @@ from aibot.core.character_cards import (
     CharacterCardRevisionConflictError,
     CharacterCardSaveResult,
     CharacterCardValidationError,
+    analyze_card_macro_compatibility,
     create_character_card,
     delete_character_card,
     get_character_card,
@@ -769,6 +770,72 @@ def _build_character_detail_view(card: CharacterCardRecord) -> dict[str, Any]:
         if isinstance(entry, dict)
     ]
 
+    diagnostics = analyze_card_macro_compatibility(card.name, defn)
+    recovered_examples_view = [
+        {
+            "raw_text": block.raw_text,
+            "turns": [
+                {
+                    "speaker": str(turn.get("speaker", "")),
+                    "content": str(turn.get("content", "")),
+                }
+                for turn in block.turns
+            ],
+        }
+        for block in diagnostics.recovered_examples
+    ]
+    macro_diagnostics_view = {
+        "has_findings": diagnostics.has_findings,
+        "supported_active": [
+            {
+                "token": item.token,
+                "field": item.field,
+                "status": item.status,
+                "detail": item.detail,
+            }
+            for item in diagnostics.supported_active
+        ],
+        "unsupported_literal": [
+            {
+                "token": item.token,
+                "field": item.field,
+                "status": item.status,
+                "detail": item.detail,
+            }
+            for item in diagnostics.unsupported_literal
+        ],
+        "stored_only_greetings": [
+            {
+                "token": item.token,
+                "field": item.field,
+                "status": item.status,
+                "detail": item.detail,
+            }
+            for item in diagnostics.stored_only_greetings
+        ],
+        "skipped_example_tokens": [
+            {
+                "token": item.token,
+                "field": item.field,
+                "status": item.status,
+                "detail": item.detail,
+            }
+            for item in diagnostics.skipped_example_tokens
+        ],
+        "lore_key_templates": [
+            {
+                "entry_index": item.entry_index,
+                "keys": list(item.keys),
+                "secondary_keys": list(item.secondary_keys),
+                "detail": item.detail,
+            }
+            for item in diagnostics.lore_key_templates
+        ],
+        "recovered_example_count": len(diagnostics.recovered_examples),
+        "still_unrecognized_example_count": len(diagnostics.still_unrecognized_examples),
+        "truncated": diagnostics.truncated,
+    }
+
     return {
         "id": card.id,
         "name": card.name,
@@ -785,7 +852,9 @@ def _build_character_detail_view(card: CharacterCardRecord) -> dict[str, Any]:
         "system_prompt": str(defn.get("system_prompt", "")),
         "post_history_instructions": str(defn.get("post_history_instructions", "")),
         "examples": examples_view,
-        "unrecognized_examples": [str(b) for b in defn.get("unrecognized_examples", [])],
+        "recovered_examples": recovered_examples_view,
+        "unrecognized_examples": list(diagnostics.still_unrecognized_examples),
+        "macro_diagnostics": macro_diagnostics_view,
         "greetings": {
             "first_mes": str(greetings.get("first_mes", "")),
             "alternate_greetings": [

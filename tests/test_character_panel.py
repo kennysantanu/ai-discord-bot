@@ -1880,5 +1880,158 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.provider.probe.assert_not_awaited()
 
 
+class TestCharacterMacroDiagnostics(unittest.TestCase):
+    """Pure view and template diagnostics tests requiring no app startup or migrations."""
+
+    def test_legacy_record_statuses_recovered_alias_warnings_lore_keys_and_unchanged_json(self) -> None:
+        from aibot.core.character_cards import CharacterCardRecord, analyze_card_macro_compatibility
+        from aibot.panel.app import _build_character_detail_view, _card_to_editor_values
+
+        definition = {
+            "description": "Active greeting for {{USER}} using {{personality}}.",
+            "personality": "Methodical.",
+            "scenario": "",
+            "system_prompt": "{{original}}\nStay concise.",
+            "post_history_instructions": "",
+            "examples": [
+                [
+                    {"speaker": "user", "content": "Editable turn"},
+                    {"speaker": "char", "content": "Editable reply"},
+                ]
+            ],
+            "unrecognized_examples": [
+                "<USER>: Check {{USER}}, {{time}}, and <BOT>\n<BOT>: Recovered alias reply",
+                "Narrator: Still skipped {{USER}} line",
+            ],
+            "greetings": {
+                "first_mes": "Welcome {{USER}}.",
+                "alternate_greetings": [],
+            },
+            "creator_metadata": {
+                "creator": "Archivist",
+                "character_version": "1.0",
+                "creator_notes": "",
+                "tags": [],
+                "nickname": "",
+            },
+            "lore_entries": [
+                {
+                    "keys": ["{{user}}"],
+                    "secondary_keys": ["{{char}}"],
+                    "content": "Lore mentions {{charVersion}}.",
+                    "enabled": True,
+                    "constant": False,
+                    "selective": True,
+                    "selective_logic": "AND_ANY",
+                    "case_sensitive": False,
+                    "match_whole_words": False,
+                    "scan_depth": 2,
+                    "use_probability": True,
+                    "probability": 100,
+                    "position": "after_char",
+                    "insertion_order": 10,
+                }
+            ],
+            "warnings": [
+                "Example block 1 was not recognized and will not be assembled.",
+                "Example block 2 was not recognized and will not be assembled.",
+            ],
+        }
+        original_json = json.dumps(definition, sort_keys=True)
+        card = CharacterCardRecord(
+            id=42,
+            name="Legacy Keeper",
+            source_spec="chara_card_v2",
+            normalizer_version=1,
+            definition=definition,
+            definition_json=original_json,
+            import_hash="c" * 64,
+            created_at="2026-12-08T00:00:00+00:00",
+            assignment_count=0,
+        )
+
+        direct = analyze_card_macro_compatibility(card.name, card.definition)
+        view = _build_character_detail_view(card)
+        editor_vals = _card_to_editor_values(card)
+
+        # Building the diagnostics and panel view leaves stored definition and JSON unchanged.
+        self.assertEqual(json.dumps(card.definition, sort_keys=True), original_json)
+        self.assertEqual(card.definition_json, original_json)
+
+        # Same supported token {{USER}} gets three distinct statuses across active text,
+        # stored-only greeting, and still-skipped example.
+        active_tokens = {(item["field"], item["token"], item["status"]) for item in view["macro_diagnostics"]["supported_active"]}
+        greeting_tokens = {(item["field"], item["token"], item["status"]) for item in view["macro_diagnostics"]["stored_only_greetings"]}
+        skipped_tokens = {(item["field"], item["token"], item["status"]) for item in view["macro_diagnostics"]["skipped_example_tokens"]}
+
+        self.assertIn(("description", "{{USER}}", "active"), active_tokens)
+        self.assertIn(("recovered_examples[0]", "{{USER}}", "active"), active_tokens)
+        self.assertIn(("system_prompt", "{{original}}", "active"), active_tokens)
+        self.assertIn(("lore_entries[0]", "{{charVersion}}", "active"), active_tokens)
+        self.assertIn(("first_mes", "{{USER}}", "stored_only_greeting"), greeting_tokens)
+        self.assertIn(("unrecognized_examples[0]", "{{USER}}", "skipped_example"), skipped_tokens)
+
+        # Recovered alias block scans parsed turn content (warning {{time}} and body <BOT>),
+        # NOT the <USER>: / <BOT>: speaker labels.
+        unsupported = {(item["field"], item["token"], item["status"]) for item in view["macro_diagnostics"]["unsupported_literal"]}
+        self.assertIn(("recovered_examples[0]", "{{time}}", "unsupported_literal"), unsupported)
+        self.assertIn(("recovered_examples[0]", "<BOT>", "unsupported_literal"), unsupported)
+        self.assertNotIn(("recovered_examples[0]", "<USER>", "unsupported_literal"), unsupported)
+
+        # Recovered legacy blocks stay outside the editable textarea and split cleanly by status.
+        self.assertEqual(len(view["recovered_examples"]), 1)
+        self.assertIn("<USER>: Check {{USER}}", view["recovered_examples"][0]["raw_text"])
+        self.assertEqual(view["unrecognized_examples"], ["Narrator: Still skipped {{USER}} line"])
+        self.assertEqual(editor_vals["examples"], "{{user}}: Editable turn\n{{char}}: Editable reply")
+
+        # Request-dependent lore key diagnostic states 128-byte limit and display-name sensitivity.
+        self.assertEqual(len(view["macro_diagnostics"]["lore_key_templates"]), 1)
+        lore_diag = view["macro_diagnostics"]["lore_key_templates"][0]
+        self.assertIn("request-dependent", lore_diag["detail"])
+        self.assertIn("128-byte rendered limit", lore_diag["detail"])
+        self.assertIn("display-name length", lore_diag["detail"])
+
+        # Historical import warnings remain preserved separately as import history.
+        self.assertEqual(view["warnings"], definition["warnings"])
+        self.assertEqual(len(direct.recovered_examples), 1)
+        self.assertEqual(direct.still_unrecognized_examples, ("Narrator: Still skipped {{USER}} line",))
+
+        # Pure Jinja template rendering confirms split headings and historical vs live labeling.
+        if HAS_PANEL_DEPS:
+            import jinja2
+            from aibot.panel.app import TEMPLATES_DIR
+
+            env = jinja2.Environment(
+                loader=jinja2.FileSystemLoader(str(TEMPLATES_DIR)),
+                autoescape=True,
+            )
+            html = env.get_template("character_detail.html").render(
+                card=view,
+                notice=None,
+                notice_class=None,
+                error=None,
+                stale_conflict=False,
+                stale_card_deleted=False,
+                latest_form_url="/characters/42",
+                error_summary=[],
+                field_errors={},
+                editor_heading="Edit character card",
+                editor_action="/characters/42/edit",
+                editor_revision=1,
+                editor_values=editor_vals,
+                editor_submit_label="Save changes",
+                editor_cancel_url="/characters",
+                csrf_token="test-csrf",
+                active_nav="characters",
+                is_authenticated=True,
+            )
+            self.assertIn("Recovered example blocks (1)", html)
+            self.assertIn("Recovery matches the current card name", html)
+            self.assertIn("Unrecognized example blocks (1)", html)
+            self.assertIn("Current macro &amp; example compatibility", html)
+            self.assertIn("Import history &amp; warnings", html)
+            self.assertIn("Leave blank to clear editable examples", html)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -231,13 +231,21 @@ All cards use the same server-rendered editor at `/characters/new` and
   values, normalizes line endings to LF, and enforces a 16 KiB UTF-8 limit per
   field.
 - **Example dialogue**: optional textarea. New or changed text enforces a 16 KiB
-  UTF-8 limit and at most 16 nonblank blocks. Start turns with `{{user}}:` or
-  `{{char}}:`, put continuation lines on following lines, and separate blocks
-  with `<START>` on its own line. Blank input clears active examples.
+  UTF-8 limit and at most 16 nonblank blocks. Start turns at column zero with
+  `{{user}}:`, `{{char}}:`, `<USER>:`, `<BOT>:` (ASCII case-insensitive), or the
+  exact card name followed immediately by `:` (explicit speaker prefixes take
+  precedence over a conflicting card name), put continuation lines on following
+  lines, and separate blocks with `<START>` in any ASCII case on its own line.
+  When editing existing examples, untouched blocks matching their stored
+  serialized form are reused verbatim so earlier continuation lines are not
+  re-split. Blank input clears editable examples only; recovered legacy example
+  blocks appear read-only outside the textarea. Recovery matches the current
+  card name, so renaming a card changes which stored blocks become active.
 - **Read-only metadata and lore**: stored lorebook entries, imported greetings,
-  creator metadata, unrecognized example blocks, and historical import warnings
-  are displayed read-only below the editor and preserved across edits. New
-  custom cards start unassigned with empty lore, greetings, and metadata.
+  creator metadata, recovered legacy example blocks, still-unrecognized example
+  blocks, current macro compatibility diagnostics, and historical import
+  warnings are displayed read-only below the editor and preserved across edits.
+  New custom cards start unassigned with empty lore, greetings, and metadata.
 
 On an edit with a current revision, untouched fields are compared against their
 rendered form text after line-ending normalization and reused verbatim before any
@@ -248,10 +256,13 @@ while retaining the submitted draft.
 
 Edits update the card in place and preserve its catalog key, original upload
 digest (if imported), and active assignments. Reuploading an equivalent PNG or
-JSON import redirects to the existing card and preserves saved edits. Uploading a
-file that matches the seeded **Assistant** creates and deduplicates its own
-digest-backed row while leaving the seeded card, its catalog key, and its
-assignments unchanged.
+JSON import whose normalized definition produces the same digest redirects to
+the existing card and preserves saved edits. Normalizer version `1` widens
+accepted syntax for portable example blocks and name-template lore keys without
+bumping the version globally, so only cards whose normalized definition changes
+receive a new digest and card ID on re-import. Uploading a file that matches the
+seeded **Assistant** creates and deduplicates its own digest-backed row while
+leaving the seeded card, its catalog key, and its assignments unchanged.
 
 Creating a card, saving a changed edit, or deleting a card runs under a
 compare-and-swap check on `chat_settings.revision` and records an audit entry
@@ -269,9 +280,10 @@ Inherited channels and threads add no direct references.
 
 A prompt-relevant edit that moves a card away from the factory **Assistant**
 definition (name `Assistant`, blank prompt fields after trimming, no active
-examples, and empty lore) activates bounded card assembly. Restoring those
-factory inputs restores stock prompt output. An imported card whose prompt inputs
-match the factory definition also uses stock prompt output.
+examples (neither stored recognized nor recovered legacy blocks), and empty lore)
+activates bounded card assembly. Restoring those factory inputs restores stock
+prompt output. An imported card whose prompt inputs match the factory definition
+also uses stock prompt output.
 
 A mention may use only part of a card's saved guidance and examples because the
 current user message, recent channel context, and active lore share the request
@@ -327,8 +339,9 @@ containing IDs and counts only.
 
 When **No card selected**, an explicit **Stock assistant** override, or a card
 whose prompt inputs match the factory **Assistant** definition (name
-`Assistant`, blank prompt fields after trimming, no active examples, and empty
-lore) is active and **Recent channel context** is `0`, the bot sends the
+`Assistant`, blank prompt fields after trimming, no active examples including
+recovered legacy blocks, and empty lore) is active and **Recent channel context**
+is `0`, the bot sends the
 unchanged two-message legacy payload (the static instruction plus up to 4,000
 characters of current user text), retaining the 4,000-code-point limit and
 bypassing the configured token estimate at every context setting. If a selected
@@ -347,17 +360,37 @@ messages). For bounded requests, the bot reserves the mandatory fixed system
 text (application instruction, context state guidance, and sanitized assistant
 name, up to `512` UTF-8 bytes) and the current user text (first capped at 4,000
 Unicode code points, prefixed with `DisplayName: ` when **Recent channel
-context** is above `0`, and trimmed if needed to fit). For a character card, it
-expands `{{char}}` and `{{user}}` once inside card fields, active lore, and
-examples only (never in Discord text); name matching ignores ASCII case, while
-spaced forms or non-ASCII look-alikes such as `{{uſer}}` stay literal. It drops
-or prefix-trims optional static fields in fixed order (`scenario`,
-`personality`, `description`, `reply_guidance`, `main_guidance`) when needed,
-fits whole recent channel transcript records newest first inside the system
-message (emitted oldest first as one-line compact JSON objects with `source`,
-`speaker`, and `text` between a fixed header and closing delimiter before
-`Reply guidance`), and admits recognized example dialogue blocks whole in order
-until the first overflow. When **Recent channel context** is above `0` and no
+context** is above `0`, and trimmed if needed to fit). For a character card, it expands supported card macros inside active card
+fields, active lore content, and example turn content only (never in Discord
+text, names, or mandatory instructions): `{{char}}` and `{{user}}` (sanitized
+names), six pre-fit field references (`{{description}}`, `{{personality}}`,
+`{{scenario}}`, `{{charPrompt}}`, `{{charJailbreak}}`, and `{{char_version}}` /
+`{{charVersion}}`), and scoped `{{original}}`. All supported tokens match ASCII
+case-insensitively with no interior whitespace; spaced forms, non-ASCII
+look-alikes such as `{{uſer}}`, unsupported placeholders such as
+`{{charInstruction}}`, and legacy `<USER>` / `<BOT>` aliases inside body text
+stay literal. Field references read the pre-fit raw field once per request,
+expand only `{{char}}` and `{{user}}` inside the base (capped at
+`24,576 - user_bytes`), and insert the result as an opaque span without
+re-scanning; direct self-references and cycles stay literal, and missing or
+blank bases yield empty text. Direct `{{original}}` resolves to empty text in
+`system_prompt` and `post_history_instructions` (the mandatory application
+instruction remains independent) and stays literal elsewhere or inside copied
+bases. Lore keys permit only `{{char}}` and `{{user}}` templates at import and
+render only the keys the matcher consults at runtime (none for constant entries,
+primary keys only for non-selective entries, primary and secondary for selective
+entries, and none when `scan_depth <= 0` or primary keys are empty), each capped
+at `128` UTF-8 bytes; any overflowing or blank consulted key rejects the whole
+entry, so name-keyed entries are request-dependent and can switch on and off
+with the author's display-name length. It drops or prefix-trims optional static
+fields in fixed order (`scenario`, `personality`, `description`,
+`reply_guidance`, `main_guidance`) when needed, fits whole recent channel
+transcript records newest first inside the system message (emitted oldest first
+as one-line compact JSON objects with `source`, `speaker`, and `text` between a
+fixed header and closing delimiter before `Reply guidance`), and admits whole
+active example dialogue blocks (stored recognized blocks first, followed by
+recovered legacy blocks within the 16-block cap) in order until the first
+overflow. When **Recent channel context** is above `0` and no
 record is admitted (blocked, failed, timed out, empty/all-skipped window, or
 newest record exceeds budget), the system message explicitly states that recent
 channel context is unavailable and omits the transcript section.

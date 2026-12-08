@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,7 +14,7 @@ import math
 import re
 import sqlite3
 import struct
-from typing import Any
+from typing import Any, Literal
 import unicodedata
 import uuid
 import zlib
@@ -84,6 +85,97 @@ SUPPORTED_NAME_MACRO_RE: re.Pattern[str] = re.compile(
     r"\{\{(char|user)\}\}",
     re.ASCII | re.IGNORECASE,
 )
+_FIELD_REF_MACRO_MAP: Mapping[str, str] = {
+    "description": "description",
+    "personality": "personality",
+    "scenario": "scenario",
+    "charprompt": "system_prompt",
+    "charjailbreak": "post_history_instructions",
+    "char_version": "character_version",
+    "charversion": "character_version",
+}
+_CARD_NON_NAME_MACRO_PATTERN = (
+    r"\{\{(?:" + "|".join((*_FIELD_REF_MACRO_MAP, "original")) + r")\}\}"
+)
+# Matches all recognized card template tokens (names, six field references, and scoped original)
+# by composing SUPPORTED_NAME_MACRO_RE.pattern with the non-name token alternatives.
+SUPPORTED_CARD_MACRO_RE: re.Pattern[str] = re.compile(
+    f"(?:{SUPPORTED_NAME_MACRO_RE.pattern}|{_CARD_NON_NAME_MACRO_PATTERN})",
+    re.ASCII | re.IGNORECASE,
+)
+# Legacy angle-bracket speaker aliases recognized at column 0 in examples; literal elsewhere.
+_EXAMPLE_START_RE = re.compile(r"<START>", re.ASCII | re.IGNORECASE)
+_EXAMPLE_ALIAS_SPEAKER_RE = re.compile(r"<(user|bot)>:", re.ASCII | re.IGNORECASE)
+_DIAGNOSTIC_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"\{\{[^{}]*\}\}|<(?:user|bot)>",
+    re.ASCII | re.IGNORECASE,
+)
+
+_VALID_EXAMPLE_SPEAKERS = frozenset({"user", "char"})
+
+MacroKind = Literal["name", "field_ref", "original", "unsupported"]
+
+
+@dataclass(frozen=True, slots=True)
+class ClassifiedMacro:
+    """Classification of a single ``{{...}}`` placeholder token."""
+
+    kind: MacroKind
+    raw: str
+    canonical: str | None = None
+
+
+def classify_macro_token(token: str) -> ClassifiedMacro:
+    """Classify one ``{{...}}`` token using ASCII case-insensitive exact rules."""
+    name_match = SUPPORTED_NAME_MACRO_RE.fullmatch(token)
+    if name_match is not None:
+        return ClassifiedMacro(kind="name", raw=token, canonical=name_match.group(1).lower())
+    card_match = SUPPORTED_CARD_MACRO_RE.fullmatch(token)
+    if card_match is not None:
+        lowered = token[2:-2].lower()
+        if lowered == "original":
+            return ClassifiedMacro(kind="original", raw=token, canonical="original")
+        target = _FIELD_REF_MACRO_MAP.get(lowered)
+        if target is not None:
+            return ClassifiedMacro(kind="field_ref", raw=token, canonical=target)
+    return ClassifiedMacro(kind="unsupported", raw=token, canonical=None)
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveredExampleBlock:
+    """Legacy raw example block recovered in memory into normalized turns."""
+
+    raw_text: str
+    turns: tuple[dict[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class EffectiveExamplesView:
+    """Read-only effective example view combining stored recognized and recovered blocks."""
+
+    stored_recognized: tuple[list[dict[str, str]], ...]
+    recovered: tuple[RecoveredExampleBlock, ...]
+    still_unrecognized: tuple[str, ...]
+
+    @property
+    def active_blocks(self) -> tuple[list[dict[str, str]], ...]:
+        return self.stored_recognized + tuple(list(block.turns) for block in self.recovered)
+
+
+def is_valid_example_block(block: object) -> bool:
+    """Return True when ``block`` is a non-empty list of valid speaker/content turns."""
+    if not isinstance(block, list) or not block:
+        return False
+    for turn in block:
+        if not isinstance(turn, dict):
+            return False
+        if turn.get("speaker") not in _VALID_EXAMPLE_SPEAKERS:
+            return False
+        if not isinstance(turn.get("content"), str):
+            return False
+    return True
+
+
 _DROPPED_V3_FIELDS = (
     "group_only_greetings",
     "creator_notes_multilingual",
@@ -775,16 +867,13 @@ def _validate_string_list(
     return result
 
 
-def _parse_example_blocks(
-    mes_example: str,
-    warnings: _WarningCollector,
-) -> tuple[list[list[dict[str, str]]], list[str]]:
-    if not mes_example.strip():
-        return ([], [])
-
+def _split_example_blocks(text: str) -> list[list[str]]:
+    """Split example text on standalone ASCII-case-insensitive ``<START>`` lines."""
+    if not text.strip():
+        return []
     raw_segments: list[list[str]] = [[]]
-    for line in mes_example.split("\n"):
-        if line.strip() == "<START>":
+    for line in text.split("\n"):
+        if _EXAMPLE_START_RE.fullmatch(line.strip()) is not None:
             raw_segments.append([])
         else:
             raw_segments[-1].append(line)
@@ -799,6 +888,79 @@ def _parse_example_blocks(
             end -= 1
         if start < end:
             nonblank_blocks.append(seg[start:end])
+    return nonblank_blocks
+
+
+def _match_example_speaker_line(
+    line: str,
+    *,
+    card_name: str | None = None,
+) -> tuple[str, str] | None:
+    """Match a column-zero example speaker prefix and return ``(speaker, first_line_content)``.
+
+    Explicit speaker tokens and ``<USER>:`` / ``<BOT>:`` take precedence over a
+    conflicting exact card-name prefix.
+    """
+    speaker_match = SUPPORTED_NAME_MACRO_RE.match(line)
+    if (
+        speaker_match is not None
+        and line[speaker_match.end() : speaker_match.end() + 1] == ":"
+    ):
+        return (
+            speaker_match.group(1).lower(),
+            line[speaker_match.end() + 1 :].lstrip(" \t"),
+        )
+
+    alias_match = _EXAMPLE_ALIAS_SPEAKER_RE.match(line)
+    if alias_match is not None:
+        speaker = "user" if alias_match.group(1).lower() == "user" else "char"
+        return (speaker, line[alias_match.end() :].lstrip(" \t"))
+
+    if card_name:
+        prefix = f"{card_name}:"
+        if line.startswith(prefix):
+            return ("char", line[len(prefix) :].lstrip(" \t"))
+
+    return None
+
+
+def _parse_example_block_lines(
+    lines: Sequence[str],
+    *,
+    card_name: str | None = None,
+) -> list[dict[str, str]] | None:
+    """Parse one nonblank example block into normalized turns, or return None if malformed."""
+    turns: list[tuple[str, list[str]]] = []
+    for line in lines:
+        matched = _match_example_speaker_line(line, card_name=card_name)
+        if matched is not None:
+            turns.append((matched[0], [matched[1]]))
+        elif turns:
+            turns[-1][1].append(line)
+        else:
+            return None
+
+    if not turns:
+        return None
+
+    normalized_turns: list[dict[str, str]] = []
+    for speaker, content_lines in turns:
+        text = "\n".join(content_lines).rstrip()
+        if not text.strip():
+            return None
+        normalized_turns.append({"speaker": speaker, "content": text})
+    return normalized_turns
+
+
+def _parse_example_blocks(
+    mes_example: str,
+    warnings: _WarningCollector,
+    *,
+    card_name: str | None = None,
+) -> tuple[list[list[dict[str, str]]], list[str]]:
+    nonblank_blocks = _split_example_blocks(mes_example)
+    if not nonblank_blocks:
+        return ([], [])
 
     if len(nonblank_blocks) > MAX_EXAMPLE_BLOCKS:
         warnings.add(
@@ -811,39 +973,8 @@ def _parse_example_blocks(
     unrecognized: list[str] = []
 
     for block_idx, lines in enumerate(nonblank_blocks):
-        turns: list[tuple[str, list[str]]] = []
-        valid_block = True
-
-        for line in lines:
-            speaker_match = SUPPORTED_NAME_MACRO_RE.match(line)
-            if (
-                speaker_match is not None
-                and line[speaker_match.end() : speaker_match.end() + 1] == ":"
-            ):
-                turns.append(
-                    (
-                        speaker_match.group(1).lower(),
-                        [line[speaker_match.end() + 1 :].lstrip(" \t")],
-                    )
-                )
-            elif turns:
-                turns[-1][1].append(line)
-            else:
-                valid_block = False
-                break
-
-        normalized_turns: list[dict[str, str]] = []
-        if valid_block and turns:
-            for speaker, content_lines in turns:
-                text = "\n".join(content_lines).rstrip()
-                if not text.strip():
-                    valid_block = False
-                    break
-                normalized_turns.append({"speaker": speaker, "content": text})
-        else:
-            valid_block = False
-
-        if valid_block:
+        normalized_turns = _parse_example_block_lines(lines, card_name=card_name)
+        if normalized_turns is not None:
             recognized.append(normalized_turns)
         else:
             unrecognized.append("\n".join(lines))
@@ -852,6 +983,57 @@ def _parse_example_blocks(
             )
 
     return (recognized, unrecognized)
+
+
+def resolve_effective_examples(
+    card_name: str,
+    definition: Mapping[str, Any],
+) -> EffectiveExamplesView:
+    """Build the read-only effective example view without mutating ``definition``.
+
+    Keeps stored recognized blocks first, then parses retained ``unrecognized_examples``
+    in stored order within the remaining ``MAX_EXAMPLE_BLOCKS`` cap.
+    """
+    raw_examples = definition.get("examples")
+    stored_recognized: list[list[dict[str, str]]] = []
+    if isinstance(raw_examples, list):
+        for block in raw_examples:
+            if is_valid_example_block(block):
+                stored_recognized.append(block)
+
+    remaining_cap = max(0, MAX_EXAMPLE_BLOCKS - len(stored_recognized))
+    recovered: list[RecoveredExampleBlock] = []
+    still_unrecognized: list[str] = []
+
+    raw_unrecognized = definition.get("unrecognized_examples")
+    effective_name = card_name if isinstance(card_name, str) and card_name else None
+    if isinstance(raw_unrecognized, list):
+        for raw_entry in raw_unrecognized:
+            if not isinstance(raw_entry, str):
+                continue
+            normalized_entry = _normalize_line_endings(raw_entry)
+            sub_blocks = _split_example_blocks(normalized_entry)
+            if not sub_blocks:
+                still_unrecognized.append(raw_entry)
+                continue
+            for lines in sub_blocks:
+                block_text = "\n".join(lines)
+                parsed = _parse_example_block_lines(lines, card_name=effective_name)
+                if parsed is not None and len(recovered) < remaining_cap:
+                    recovered.append(
+                        RecoveredExampleBlock(
+                            raw_text=block_text,
+                            turns=tuple(parsed),
+                        )
+                    )
+                else:
+                    still_unrecognized.append(block_text)
+
+    return EffectiveExamplesView(
+        stored_recognized=tuple(stored_recognized),
+        recovered=tuple(recovered),
+        still_unrecognized=tuple(still_unrecognized),
+    )
 
 
 def _as_exact_int(value: Any) -> int | None:
@@ -872,6 +1054,18 @@ def _as_finite_number(value: Any) -> int | float | None:
     if isinstance(value, float) and math.isfinite(value):
         return int(value) if value.is_integer() else value
     return None
+
+
+def is_valid_lore_key_template(key: str) -> bool:
+    """Return True when a lore key template is non-blank, non-regex, and uses only name macros."""
+    if not isinstance(key, str) or not key.strip():
+        return False
+    if _REGEX_KEY_RE.fullmatch(key) is not None:
+        return False
+    for match in _MACRO_RE.finditer(key):
+        if classify_macro_token(match.group(0)).kind != "name":
+            return False
+    return True
 
 
 def _validate_lore_key_list(
@@ -900,8 +1094,9 @@ def _validate_lore_key_list(
             return (None, f"{field_name} contains a key exceeding {MAX_LORE_KEY_BYTES} UTF-8 bytes")
         if _REGEX_KEY_RE.fullmatch(key):
             return (None, f"{field_name} contains a regex-pattern key")
-        if _MACRO_RE.search(key):
-            return (None, f"{field_name} contains a macro placeholder key")
+        for match in _MACRO_RE.finditer(key):
+            if classify_macro_token(match.group(0)).kind != "name":
+                return (None, f"{field_name} contains an unsupported macro placeholder key")
         cleaned_keys.append(key)
 
     return (tuple(cleaned_keys), None)
@@ -1173,9 +1368,12 @@ def _normalize_lore_entry(
         if err is not None:
             return _skip(err)
 
-    # Make literal compatibility visible when use_regex is true with regex metacharacters.
+    # Make literal compatibility visible when use_regex is true with regex metacharacters
+    # outside supported name-macro delimiters.
     if use_regex and any(
-        ch in _REGEX_META_CHARS for key in (*keys, *secondary_keys) for ch in key
+        ch in _REGEX_META_CHARS
+        for key in (*keys, *secondary_keys)
+        for ch in SUPPORTED_NAME_MACRO_RE.sub("", key)
     ):
         warnings.add(f"Lore entry {source_index}: use_regex key treated as literal.")
 
@@ -1250,26 +1448,373 @@ def _normalize_character_book(
     return accepted
 
 
-def _warn_unsupported_macros(
-    *,
-    field_texts: list[tuple[str, str]],
-    warnings: _WarningCollector,
-) -> None:
-    seen: set[tuple[str, str]] = set()
-    for field_label, text in field_texts:
-        if "{{" not in text:
+MacroDiagnosticStatus = Literal[
+    "active",
+    "unsupported_literal",
+    "stored_only_greeting",
+    "skipped_example",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class MacroTokenDiagnostic:
+    """One bounded diagnostic finding for a placeholder or legacy alias token."""
+
+    token: str
+    field: str
+    status: MacroDiagnosticStatus
+    detail: str
+    import_warning: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LoreKeyMacroDiagnostic:
+    """Request-dependent lore key diagnostic for one normalized lore entry."""
+
+    entry_index: int
+    keys: tuple[str, ...]
+    secondary_keys: tuple[str, ...]
+    detail: str
+    import_warning: str
+
+
+@dataclass(frozen=True, slots=True)
+class CardMacroDiagnostics:
+    """Pure, bounded macro and example compatibility summary for a stored card."""
+
+    supported_active: tuple[MacroTokenDiagnostic, ...]
+    unsupported_literal: tuple[MacroTokenDiagnostic, ...]
+    stored_only_greetings: tuple[MacroTokenDiagnostic, ...]
+    skipped_example_tokens: tuple[MacroTokenDiagnostic, ...]
+    lore_key_templates: tuple[LoreKeyMacroDiagnostic, ...]
+    recovered_examples: tuple[RecoveredExampleBlock, ...]
+    still_unrecognized_examples: tuple[str, ...]
+    truncated: bool = False
+
+    @property
+    def has_findings(self) -> bool:
+        return bool(
+            self.supported_active
+            or self.unsupported_literal
+            or self.stored_only_greetings
+            or self.skipped_example_tokens
+            or self.lore_key_templates
+            or self.recovered_examples
+            or self.still_unrecognized_examples
+        )
+
+    def import_warnings(self) -> tuple[str, ...]:
+        """Return warning messages to record during card import normalization."""
+        editable_fields = frozenset(_EDITABLE_TEXT_FIELDS)
+        out: list[str] = []
+        for item in self.unsupported_literal:
+            if item.import_warning and item.field in editable_fields:
+                out.append(item.import_warning)
+        for item in self.stored_only_greetings:
+            if item.import_warning:
+                out.append(item.import_warning)
+        for item in self.unsupported_literal:
+            if item.import_warning and item.field not in editable_fields:
+                out.append(item.import_warning)
+        for lore_item in self.lore_key_templates:
+            out.append(lore_item.import_warning)
+        return tuple(out)
+
+
+def _bound_diagnostic_text(message: str) -> str:
+    if len(message) <= MAX_WARNING_LENGTH:
+        return message
+    return f"{message[: MAX_WARNING_LENGTH - 3]}..."
+
+
+def analyze_card_macro_compatibility(
+    card_name: str,
+    definition: Mapping[str, Any],
+) -> CardMacroDiagnostics:
+    """Run a pure, bounded macro and example compatibility pass on ``definition``.
+
+    Uses the shared token classifier and effective example view without mutating
+    ``definition``. Scans parsed turn content rather than speaker labels.
+    """
+    effective_examples = resolve_effective_examples(card_name, definition)
+
+    supported_active: list[MacroTokenDiagnostic] = []
+    unsupported_literal: list[MacroTokenDiagnostic] = []
+    stored_only_greetings: list[MacroTokenDiagnostic] = []
+    skipped_example_tokens: list[MacroTokenDiagnostic] = []
+    lore_key_templates: list[LoreKeyMacroDiagnostic] = []
+    truncated = False
+
+    def _append_bounded(bucket: list[Any], item: Any) -> None:
+        nonlocal truncated
+        if len(bucket) < MAX_WARNINGS:
+            bucket.append(item)
+        else:
+            truncated = True
+
+    active_sources: list[tuple[str, str, str]] = []
+    for field_name in _EDITABLE_TEXT_FIELDS:
+        raw_val = definition.get(field_name)
+        if isinstance(raw_val, str) and raw_val:
+            active_sources.append((field_name, field_name, raw_val))
+
+    for block_idx, block in enumerate(effective_examples.stored_recognized):
+        for turn in block:
+            active_sources.append((f"examples[{block_idx}]", "example", turn["content"]))
+
+    for rec_idx, rec in enumerate(effective_examples.recovered):
+        for turn in rec.turns:
+            active_sources.append((f"recovered_examples[{rec_idx}]", "example", turn["content"]))
+
+    raw_lore = definition.get("lore_entries")
+    lore_list = raw_lore if isinstance(raw_lore, list) else []
+    for entry_idx, entry in enumerate(lore_list):
+        if isinstance(entry, Mapping):
+            content = entry.get("content")
+            if isinstance(content, str) and content:
+                active_sources.append((f"lore_entries[{entry_idx}]", "lore", content))
+
+    seen_active: set[tuple[str, str]] = set()
+    seen_unsupported: set[tuple[str, str]] = set()
+    for field_label, field_scope, text in active_sources:
+        if "{{" not in text and "<" not in text:
             continue
-        for match in _MACRO_RE.finditer(text):
-            placeholder = match.group(0)
-            if SUPPORTED_NAME_MACRO_RE.fullmatch(placeholder) is not None:
+        for match in _DIAGNOSTIC_TOKEN_RE.finditer(text):
+            token = match.group(0)
+            dedupe_key = (field_label, token)
+            if token.startswith("<"):
+                if dedupe_key in seen_unsupported:
+                    continue
+                seen_unsupported.add(dedupe_key)
+                _append_bounded(
+                    unsupported_literal,
+                    MacroTokenDiagnostic(
+                        token=token,
+                        field=field_label,
+                        status="unsupported_literal",
+                        detail=_bound_diagnostic_text(
+                            f"Legacy alias {token} in {field_label} body text stays literal at runtime."
+                        ),
+                        import_warning=_bound_diagnostic_text(
+                            f"Unsupported placeholder {token} in {field_label}; preserved literally."
+                        ),
+                    ),
+                )
                 continue
-            key = (field_label, placeholder)
-            if key in seen:
+
+            classified = classify_macro_token(token)
+            if classified.kind == "name":
+                if dedupe_key in seen_active:
+                    continue
+                seen_active.add(dedupe_key)
+                _append_bounded(
+                    supported_active,
+                    MacroTokenDiagnostic(
+                        token=token,
+                        field=field_label,
+                        status="active",
+                        detail=_bound_diagnostic_text(
+                            f"{token} in {field_label} expands to the sanitized {classified.canonical} name at runtime."
+                        ),
+                    ),
+                )
+            elif classified.kind == "field_ref" and classified.canonical is not None:
+                if classified.canonical == field_scope:
+                    if dedupe_key in seen_unsupported:
+                        continue
+                    seen_unsupported.add(dedupe_key)
+                    _append_bounded(
+                        unsupported_literal,
+                        MacroTokenDiagnostic(
+                            token=token,
+                            field=field_label,
+                            status="unsupported_literal",
+                            detail=_bound_diagnostic_text(
+                                f"Direct self-reference {token} in {field_label} stays literal at runtime."
+                            ),
+                            import_warning=_bound_diagnostic_text(
+                                f"Unsupported placeholder {token} in {field_label}; preserved literally."
+                            ),
+                        ),
+                    )
+                else:
+                    if dedupe_key in seen_active:
+                        continue
+                    seen_active.add(dedupe_key)
+                    _append_bounded(
+                        supported_active,
+                        MacroTokenDiagnostic(
+                            token=token,
+                            field=field_label,
+                            status="active",
+                            detail=_bound_diagnostic_text(
+                                f"{token} in {field_label} inserts the pre-fit {classified.canonical} base (name-only expanded) at runtime."
+                            ),
+                        ),
+                    )
+            elif classified.kind == "original":
+                if field_scope in ("system_prompt", "post_history_instructions"):
+                    if dedupe_key in seen_active:
+                        continue
+                    seen_active.add(dedupe_key)
+                    _append_bounded(
+                        supported_active,
+                        MacroTokenDiagnostic(
+                            token=token,
+                            field=field_label,
+                            status="active",
+                            detail=_bound_diagnostic_text(
+                                f"{token} in {field_label} resolves to empty text (mandatory application instructions stay independent)."
+                            ),
+                        ),
+                    )
+                else:
+                    if dedupe_key in seen_unsupported:
+                        continue
+                    seen_unsupported.add(dedupe_key)
+                    _append_bounded(
+                        unsupported_literal,
+                        MacroTokenDiagnostic(
+                            token=token,
+                            field=field_label,
+                            status="unsupported_literal",
+                            detail=_bound_diagnostic_text(
+                                f"Out-of-scope {token} in {field_label} stays literal at runtime."
+                            ),
+                            import_warning=_bound_diagnostic_text(
+                                f"Unsupported placeholder {token} in {field_label}; preserved literally."
+                            ),
+                        ),
+                    )
+            else:
+                if dedupe_key in seen_unsupported:
+                    continue
+                seen_unsupported.add(dedupe_key)
+                _append_bounded(
+                    unsupported_literal,
+                    MacroTokenDiagnostic(
+                        token=token,
+                        field=field_label,
+                        status="unsupported_literal",
+                        detail=_bound_diagnostic_text(
+                            f"Unsupported placeholder {token} in {field_label} stays literal at runtime."
+                        ),
+                        import_warning=_bound_diagnostic_text(
+                            f"Unsupported placeholder {token} in {field_label}; preserved literally."
+                        ),
+                    ),
+                )
+
+    raw_greetings = definition.get("greetings")
+    greetings_map = raw_greetings if isinstance(raw_greetings, Mapping) else {}
+    greeting_sources: list[tuple[str, str]] = []
+    first_mes_val = greetings_map.get("first_mes")
+    if isinstance(first_mes_val, str) and first_mes_val:
+        greeting_sources.append(("first_mes", first_mes_val))
+    alt_greetings_raw = greetings_map.get("alternate_greetings")
+    if isinstance(alt_greetings_raw, list):
+        for idx, greeting in enumerate(alt_greetings_raw):
+            if isinstance(greeting, str) and greeting:
+                greeting_sources.append((f"alternate_greetings[{idx}]", greeting))
+
+    seen_greetings: set[tuple[str, str]] = set()
+    for field_label, text in greeting_sources:
+        if "{{" not in text and "<" not in text:
+            continue
+        for match in _DIAGNOSTIC_TOKEN_RE.finditer(text):
+            token = match.group(0)
+            dedupe_key = (field_label, token)
+            if dedupe_key in seen_greetings:
                 continue
-            seen.add(key)
-            warnings.add(
-                f"Unsupported placeholder {placeholder} in {field_label}; preserved literally."
+            seen_greetings.add(dedupe_key)
+            is_supported_syntax = (
+                not token.startswith("<")
+                and classify_macro_token(token).kind in ("name", "field_ref", "original")
             )
+            _append_bounded(
+                stored_only_greetings,
+                MacroTokenDiagnostic(
+                    token=token,
+                    field=field_label,
+                    status="stored_only_greeting",
+                    detail=_bound_diagnostic_text(
+                        f"{token} in {field_label} is stored read-only; greetings are not assembled into prompts."
+                    ),
+                    import_warning=(
+                        None
+                        if is_supported_syntax
+                        else _bound_diagnostic_text(
+                            f"Unsupported placeholder {token} in {field_label}; preserved literally."
+                        )
+                    ),
+                ),
+            )
+
+    seen_skipped: set[tuple[str, str]] = set()
+    for idx, raw_block in enumerate(effective_examples.still_unrecognized):
+        if "{{" not in raw_block and "<" not in raw_block:
+            continue
+        field_label = f"unrecognized_examples[{idx}]"
+        for match in _DIAGNOSTIC_TOKEN_RE.finditer(raw_block):
+            token = match.group(0)
+            dedupe_key = (field_label, token)
+            if dedupe_key in seen_skipped:
+                continue
+            seen_skipped.add(dedupe_key)
+            _append_bounded(
+                skipped_example_tokens,
+                MacroTokenDiagnostic(
+                    token=token,
+                    field=field_label,
+                    status="skipped_example",
+                    detail=_bound_diagnostic_text(
+                        f"{token} in {field_label} is in a still-skipped example block and is not assembled."
+                    ),
+                ),
+            )
+
+    for entry_idx, entry in enumerate(lore_list):
+        if not isinstance(entry, Mapping):
+            continue
+        raw_keys = entry.get("keys")
+        raw_sec_keys = entry.get("secondary_keys")
+        templated_primary = [
+            key
+            for key in (raw_keys if isinstance(raw_keys, list) else ())
+            if isinstance(key, str) and SUPPORTED_NAME_MACRO_RE.search(key) is not None
+        ]
+        templated_secondary = [
+            key
+            for key in (raw_sec_keys if isinstance(raw_sec_keys, list) else ())
+            if isinstance(key, str) and SUPPORTED_NAME_MACRO_RE.search(key) is not None
+        ]
+        if templated_primary or templated_secondary:
+            msg = _bound_diagnostic_text(
+                f"Lore entry {entry_idx} uses request-dependent name-template keys "
+                f"({MAX_LORE_KEY_BYTES}-byte rendered limit; entries can switch on and off "
+                f"with the author's display-name length)."
+            )
+            _append_bounded(
+                lore_key_templates,
+                LoreKeyMacroDiagnostic(
+                    entry_index=entry_idx,
+                    keys=tuple(templated_primary),
+                    secondary_keys=tuple(templated_secondary),
+                    detail=msg,
+                    import_warning=msg,
+                ),
+            )
+
+    return CardMacroDiagnostics(
+        supported_active=tuple(supported_active),
+        unsupported_literal=tuple(unsupported_literal),
+        stored_only_greetings=tuple(stored_only_greetings),
+        skipped_example_tokens=tuple(skipped_example_tokens),
+        lore_key_templates=tuple(lore_key_templates),
+        recovered_examples=effective_examples.recovered,
+        still_unrecognized_examples=effective_examples.still_unrecognized,
+        truncated=truncated,
+    )
 
 
 def _extract_spec_and_data(
@@ -1476,26 +2021,11 @@ def normalize_character_card(raw_bytes: bytes) -> NormalizedCard:
         nickname = ""
         lore_entries = []
 
-    examples, unrecognized_examples = _parse_example_blocks(mes_example, warnings)
-
-    macro_scan_fields: list[tuple[str, str]] = [
-        ("description", description),
-        ("personality", personality),
-        ("scenario", scenario),
-        ("system_prompt", system_prompt),
-        ("post_history_instructions", post_history_instructions),
-        ("first_mes", first_mes),
-    ]
-    for idx, greeting in enumerate(alternate_greetings):
-        macro_scan_fields.append((f"alternate_greetings[{idx}]", greeting))
-    for block_idx, block in enumerate(examples):
-        for turn in block:
-            macro_scan_fields.append((f"examples[{block_idx}]", turn["content"]))
-    for entry_idx, entry in enumerate(lore_entries):
-        macro_scan_fields.append((f"lore_entries[{entry_idx}]", entry["content"]))
-    _warn_unsupported_macros(field_texts=macro_scan_fields, warnings=warnings)
-
-    final_warnings = warnings.finalize()
+    examples, unrecognized_examples = _parse_example_blocks(
+        mes_example,
+        warnings,
+        card_name=name,
+    )
 
     definition_core: dict[str, Any] = _normalize_canonical_numbers(
         {
@@ -1520,6 +2050,12 @@ def normalize_character_card(raw_bytes: bytes) -> NormalizedCard:
             "lore_entries": lore_entries,
         }
     )
+
+    macro_diagnostics = analyze_card_macro_compatibility(name, definition_core)
+    for diag_warning in macro_diagnostics.import_warnings():
+        warnings.add(diag_warning)
+
+    final_warnings = warnings.finalize()
 
     import_hash = compute_import_hash(
         normalizer_version=normalizer_version,
@@ -1705,26 +2241,29 @@ def card_kind(catalog_key: str, source_spec: str) -> str:
     return "imported"
 
 
+def _serialize_example_block_for_editor(block: Any) -> str | None:
+    """Serialize one valid recognized example block into editor textarea lines."""
+    if not isinstance(block, (list, tuple)) or not block:
+        return None
+    turn_lines: list[str] = []
+    for turn in block:
+        if not isinstance(turn, Mapping):
+            return None
+        speaker = turn.get("speaker")
+        content = turn.get("content")
+        if speaker not in ("user", "char") or not isinstance(content, str):
+            return None
+        turn_lines.append(f"{{{{{speaker}}}}}: {content}")
+    return "\n".join(turn_lines) if turn_lines else None
+
+
 def serialize_examples_for_editor(examples: Sequence[Any]) -> str:
     """Render normalized recognized example blocks into the editor textarea format."""
     rendered_blocks: list[str] = []
     for block in examples:
-        if not isinstance(block, (list, tuple)) or not block:
-            continue
-        turn_lines: list[str] = []
-        valid = True
-        for turn in block:
-            if not isinstance(turn, Mapping):
-                valid = False
-                break
-            speaker = turn.get("speaker")
-            content = turn.get("content")
-            if speaker not in ("user", "char") or not isinstance(content, str):
-                valid = False
-                break
-            turn_lines.append(f"{{{{{speaker}}}}}: {content}")
-        if valid and turn_lines:
-            rendered_blocks.append("\n".join(turn_lines))
+        serialized = _serialize_example_block_for_editor(block)
+        if serialized is not None:
+            rendered_blocks.append(serialized)
     return "\n<START>\n".join(rendered_blocks)
 
 
@@ -1745,7 +2284,31 @@ def render_textarea_value(stored_text: str) -> str:
     return expected
 
 
-def parse_editor_examples(raw_text: str) -> list[list[dict[str, str]]]:
+def _parse_editor_example_segment(
+    segment_text: str,
+    *,
+    card_name: str | None = None,
+) -> list[list[dict[str, str]]]:
+    """Parse one editor example segment using the shared portable syntax rules."""
+    nonblank_blocks = _split_example_blocks(segment_text)
+    parsed_blocks: list[list[dict[str, str]]] = []
+    for lines in nonblank_blocks:
+        parsed = _parse_example_block_lines(lines, card_name=card_name)
+        if parsed is None:
+            raise CharacterCardValidationError(
+                "malformed_example_block",
+                "Each example block must start with {{user}}:, {{char}}:, <USER>:, <BOT>:, "
+                "or the exact card name followed by ':' and have non-blank turn text.",
+            )
+        parsed_blocks.append(parsed)
+    return parsed_blocks
+
+
+def parse_editor_examples(
+    raw_text: str,
+    *,
+    card_name: str | None = None,
+) -> list[list[dict[str, str]]]:
     """Validate and parse editor example dialogue text into normalized blocks."""
     if not isinstance(raw_text, str):
         raise CharacterCardValidationError(
@@ -1762,31 +2325,90 @@ def parse_editor_examples(raw_text: str) -> list[list[dict[str, str]]]:
     if not normalized.strip():
         return []
 
+    nonblank_blocks = _split_example_blocks(normalized)
+    if len(nonblank_blocks) > MAX_EXAMPLE_BLOCKS:
+        raise CharacterCardValidationError(
+            "too_many_example_blocks",
+            f"Example dialogue has {len(nonblank_blocks)} blocks; at most {MAX_EXAMPLE_BLOCKS} blocks are allowed.",
+        )
+
+    return _parse_editor_example_segment(normalized, card_name=card_name)
+
+
+def _merge_editor_examples(
+    submitted_lf: str,
+    stored_examples: Sequence[Any],
+    *,
+    card_name: str | None = None,
+) -> list[list[dict[str, str]]]:
+    """Merge changed editor examples while reusing untouched stored blocks verbatim.
+
+    Splits on exact ``<START>`` lines (matching ``serialize_examples_for_editor``) so
+    continuation lines like ``<start>``, ``<BOT>:``, or the card name inside an
+    untouched stored block are not re-split or reparsed.
+    """
+    _validate_unicode_scalars(submitted_lf)
+    if len(submitted_lf.encode("utf-8")) > MAX_TEXT_FIELD_BYTES:
+        raise CharacterCardValidationError(
+            "text_field_too_large",
+            f"Example dialogue exceeds {MAX_TEXT_FIELD_BYTES} UTF-8 bytes.",
+        )
+    if not submitted_lf.strip():
+        return []
+
+    stored_queues: dict[str, deque[list[dict[str, str]]]] = {}
+    stored_templates: dict[str, list[dict[str, str]]] = {}
+    for block in stored_examples:
+        serialized = _serialize_example_block_for_editor(block)
+        if serialized is None or not isinstance(block, list):
+            continue
+        expected_key = expected_form_text(serialized)
+        copied = [{"speaker": str(turn["speaker"]), "content": str(turn["content"])} for turn in block]
+        stored_queues.setdefault(expected_key, deque()).append(copied)
+        stored_templates.setdefault(expected_key, copied)
+
     raw_segments: list[list[str]] = [[]]
-    for line in normalized.split("\n"):
+    for line in submitted_lf.split("\n"):
         if line.strip() == "<START>":
             raw_segments.append([])
         else:
             raw_segments[-1].append(line)
 
-    nonblank_count = 0
+    merged: list[list[dict[str, str]]] = []
     for seg in raw_segments:
-        if any(line.strip() for line in seg):
-            nonblank_count += 1
-    if nonblank_count > MAX_EXAMPLE_BLOCKS:
+        raw_seg_text = "\n".join(seg)
+        match_key: str | None = None
+        if raw_seg_text in stored_templates:
+            match_key = raw_seg_text
+        else:
+            start = 0
+            end = len(seg)
+            while start < end and not seg[start].strip():
+                start += 1
+            while end > start and not seg[end - 1].strip():
+                end -= 1
+            if start == end:
+                continue
+            trimmed_text = "\n".join(seg[start:end])
+            if trimmed_text in stored_templates:
+                match_key = trimmed_text
+
+        if match_key is not None:
+            queue = stored_queues.get(match_key)
+            if queue:
+                reused = queue.popleft()
+            else:
+                reused = [dict(turn) for turn in stored_templates[match_key]]
+            merged.append(reused)
+        else:
+            merged.extend(_parse_editor_example_segment(raw_seg_text, card_name=card_name))
+
+    if len(merged) > MAX_EXAMPLE_BLOCKS:
         raise CharacterCardValidationError(
             "too_many_example_blocks",
-            f"Example dialogue has {nonblank_count} blocks; at most {MAX_EXAMPLE_BLOCKS} blocks are allowed.",
+            f"Example dialogue has {len(merged)} blocks; at most {MAX_EXAMPLE_BLOCKS} blocks are allowed.",
         )
-
-    warnings = _WarningCollector()
-    recognized, unrecognized = _parse_example_blocks(normalized, warnings)
-    if unrecognized:
-        raise CharacterCardValidationError(
-            "malformed_example_block",
-            "Each example block must start with {{user}}: or {{char}}: and have non-blank turn text.",
-        )
-    return recognized
+    return merged
 
 
 def _validate_expected_revision(expected_revision: Any) -> int:
@@ -1994,7 +2616,10 @@ def create_character_card(
 
         validated_examples: list[list[dict[str, str]]] = []
         try:
-            validated_examples = parse_editor_examples(draft.examples_text)
+            validated_examples = parse_editor_examples(
+                draft.examples_text,
+                card_name=validated_name or None,
+            )
         except CharacterCardError as exc:
             field_errors["examples"] = str(exc)
 
@@ -2168,7 +2793,11 @@ def update_character_card(
             merged_examples = stored_examples
         else:
             try:
-                merged_examples = parse_editor_examples(submitted_examples_lf)
+                merged_examples = _merge_editor_examples(
+                    submitted_examples_lf,
+                    stored_examples,
+                    card_name=validated_name,
+                )
             except CharacterCardError as exc:
                 field_errors["examples"] = str(exc)
                 merged_examples = stored_examples

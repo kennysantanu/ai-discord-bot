@@ -13,8 +13,14 @@ import unicodedata
 from aibot.core.character_cards import (
     CharacterCardRecord,
     DEFAULT_LORE_SCAN_DEPTH,
+    MAX_LORE_KEY_BYTES,
     MAX_LORE_SCAN_DEPTH,
+    SUPPORTED_CARD_MACRO_RE,
     SUPPORTED_NAME_MACRO_RE,
+    classify_macro_token,
+    is_valid_example_block,
+    is_valid_lore_key_template,
+    resolve_effective_examples,
 )
 from aibot.core.chat_provider import (
     ChatMessage,
@@ -90,7 +96,7 @@ _OPTIONAL_CARD_TEXT_FIELDS = (
     "system_prompt",
     "post_history_instructions",
 )
-_STATIC_FIELD_SOURCE_KEYS: Mapping[str, str] = {
+_STATIC_FIELD_SOURCE_KEYS: Mapping[str, MacroField] = {
     "main_guidance": "system_prompt",
     "reply_guidance": "post_history_instructions",
     "description": "description",
@@ -101,6 +107,35 @@ _BEFORE_LORE_FIRST_FRAMING_BYTES = utf8_byte_length(f"\n\n{BEFORE_LORE_SECTION_H
 _AFTER_LORE_FIRST_FRAMING_BYTES = utf8_byte_length(f"\n\n{AFTER_LORE_SECTION_HEADER}\n")
 _EXAMPLE_SECTION_FIRST_FRAMING_BYTES = utf8_byte_length("\n\nExample dialogue:\n")
 _SECTION_ITEM_SEPARATOR_BYTES = utf8_byte_length("\n\n")
+
+MacroField = Literal[
+    "description",
+    "personality",
+    "scenario",
+    "system_prompt",
+    "post_history_instructions",
+    "lore",
+    "example",
+]
+_VALID_MACRO_FIELDS: frozenset[str] = frozenset(
+    {
+        "description",
+        "personality",
+        "scenario",
+        "system_prompt",
+        "post_history_instructions",
+        "lore",
+        "example",
+    }
+)
+_BASE_FIELD_KEYS: tuple[str, ...] = (
+    "description",
+    "personality",
+    "scenario",
+    "system_prompt",
+    "post_history_instructions",
+    "character_version",
+)
 
 ProfileSource = Literal[
     "builtin",
@@ -265,6 +300,123 @@ def _append_bounded_span(
     return (used, True)
 
 
+class _BoundedSpanWriter:
+    """Writes literal and replacement spans within ``max_bytes`` with optional edge trimming."""
+
+    __slots__ = (
+        "_max_bytes",
+        "_trim_edges",
+        "_chunks",
+        "bytes_used",
+        "overflow",
+        "_started",
+        "_pending_ws",
+        "_pending_ws_bytes",
+        "_pending_ws_overflow",
+    )
+
+    def __init__(self, max_bytes: int, *, trim_edges: bool) -> None:
+        self._max_bytes = max_bytes
+        self._trim_edges = trim_edges
+        self._chunks: list[str] = []
+        self.bytes_used = 0
+        self.overflow = False
+        self._started = False
+        self._pending_ws: list[str] = []
+        self._pending_ws_bytes = 0
+        self._pending_ws_overflow = False
+
+    def _buffer_whitespace(self, source: str, start: int, end: int) -> None:
+        if self._pending_ws_overflow or start >= end:
+            return
+        ws_remaining = self._max_bytes - self.bytes_used - self._pending_ws_bytes
+        added, ws_ov = _append_bounded_span(
+            source, start, end, ws_remaining, self._pending_ws
+        )
+        self._pending_ws_bytes += added
+        if ws_ov:
+            self._pending_ws_overflow = True
+
+    def _flush_pending_whitespace(self) -> bool:
+        if self._pending_ws:
+            self._chunks.extend(self._pending_ws)
+            self.bytes_used += self._pending_ws_bytes
+            self._pending_ws.clear()
+            self._pending_ws_bytes = 0
+        if self._pending_ws_overflow:
+            self._pending_ws_overflow = False
+            self.overflow = True
+            return True
+        return False
+
+    def write_span(self, source: str, start: int, end: int) -> bool:
+        """Append ``source[start:end]`` within budget; return True on overflow."""
+        if self.overflow or start >= end:
+            return self.overflow
+        if not self._trim_edges:
+            added, ov = _append_bounded_span(
+                source, start, end, self._max_bytes - self.bytes_used, self._chunks
+            )
+            self.bytes_used += added
+            self.overflow = ov
+            return ov
+
+        pos = start
+        if not self._started:
+            while pos < end and source[pos].isspace():
+                pos += 1
+            if pos >= end:
+                return False
+
+        tail = end
+        while tail > pos and source[tail - 1].isspace():
+            tail -= 1
+
+        if tail == pos:
+            # Entire span is whitespace after non-whitespace output; keep bounded pending buffer.
+            self._buffer_whitespace(source, pos, end)
+            return False
+
+        if self._flush_pending_whitespace():
+            return True
+
+        self._started = True
+        added, ov = _append_bounded_span(
+            source, pos, tail, self._max_bytes - self.bytes_used, self._chunks
+        )
+        self.bytes_used += added
+        if ov:
+            self.overflow = True
+            return True
+
+        if tail < end:
+            self._buffer_whitespace(source, tail, end)
+        return False
+
+    def write_opaque_expanded(self, expanded: ExpandedText) -> bool:
+        """Insert a pre-expanded base span and carry its overflow if the clipped end is reached."""
+        if self.write_span(expanded.text, 0, len(expanded.text)):
+            return True
+        if expanded.overflow:
+            if self._pending_ws:
+                self._chunks.extend(self._pending_ws)
+                self.bytes_used += self._pending_ws_bytes
+                self._pending_ws.clear()
+                self._pending_ws_bytes = 0
+                self._pending_ws_overflow = False
+            self.overflow = True
+            return True
+        return False
+
+    def result(self) -> ExpandedText:
+        result_text = self._chunks[0] if len(self._chunks) == 1 else "".join(self._chunks)
+        return ExpandedText(
+            text=result_text,
+            bytes_used=self.bytes_used,
+            overflow=self.overflow,
+        )
+
+
 def expand_macros(
     text: str,
     names: MacroNames,
@@ -282,39 +434,136 @@ def expand_macros(
     if not text:
         return ExpandedText(text="", bytes_used=0, overflow=False)
 
-    def _resolve_match(match: re.Match[str]) -> str:
-        return names.char if match.group(1).lower() == "char" else names.user
-
-    chunks: list[str] = []
-    bytes_used = 0
+    writer = _BoundedSpanWriter(max_bytes, trim_edges=False)
     pos = 0
-    overflow = False
 
     for match in SUPPORTED_NAME_MACRO_RE.finditer(text):
-        added, overflow = _append_bounded_span(
-            text, pos, match.start(), max_bytes - bytes_used, chunks
-        )
-        bytes_used += added
-        if overflow:
+        if writer.write_span(text, pos, match.start()):
             break
-
-        replacement = _resolve_match(match)
-        added, overflow = _append_bounded_span(
-            replacement, 0, len(replacement), max_bytes - bytes_used, chunks
-        )
-        bytes_used += added
+        replacement = names.char if match.group(1).lower() == "char" else names.user
         pos = match.end()
-        if overflow:
+        if writer.write_span(replacement, 0, len(replacement)):
             break
 
-    if not overflow:
-        added, overflow = _append_bounded_span(
-            text, pos, len(text), max_bytes - bytes_used, chunks
-        )
-        bytes_used += added
+    if not writer.overflow:
+        writer.write_span(text, pos, len(text))
 
-    result_text = chunks[0] if len(chunks) == 1 else "".join(chunks)
-    return ExpandedText(text=result_text, bytes_used=bytes_used, overflow=overflow)
+    return writer.result()
+
+
+class CardMacroEvaluator:
+    """Request-scoped evaluator for card name macros, six field references, and scoped overrides."""
+
+    __slots__ = ("_names", "_raw_bases", "_base_max_bytes", "_base_cache")
+
+    def __init__(
+        self,
+        *,
+        names: MacroNames,
+        raw_bases: Mapping[str, str],
+        base_max_bytes: int = MAX_MESSAGE_BYTES,
+    ) -> None:
+        if isinstance(base_max_bytes, bool) or not isinstance(base_max_bytes, int) or base_max_bytes < 0:
+            raise ValueError("base_max_bytes must be a non-negative integer.")
+        self._names = names
+        self._raw_bases: dict[str, str] = {key: raw_bases.get(key, "") for key in _BASE_FIELD_KEYS}
+        self._base_max_bytes = base_max_bytes
+        self._base_cache: dict[str, ExpandedText] = {}
+
+    @classmethod
+    def from_definition(
+        cls,
+        definition: Mapping[str, object],
+        names: MacroNames,
+        *,
+        base_max_bytes: int = MAX_MESSAGE_BYTES,
+    ) -> CardMacroEvaluator:
+        """Capture the six pre-fit raw base fields once for a card request."""
+        raw_bases: dict[str, str] = {}
+        for key in (
+            "description",
+            "personality",
+            "scenario",
+            "system_prompt",
+            "post_history_instructions",
+        ):
+            val = definition.get(key)
+            raw_bases[key] = val if isinstance(val, str) else ""
+        raw_creator = definition.get("creator_metadata")
+        raw_version = (
+            raw_creator.get("character_version") if isinstance(raw_creator, Mapping) else None
+        )
+        raw_bases["character_version"] = raw_version if isinstance(raw_version, str) else ""
+        return cls(names=names, raw_bases=raw_bases, base_max_bytes=base_max_bytes)
+
+    def _expand_base(self, base_key: str) -> ExpandedText:
+        raw = self._raw_bases.get(base_key, "")
+        if not raw or raw.isspace():
+            return ExpandedText(text="", bytes_used=0, overflow=False)
+        return expand_macros(raw, self._names, max_bytes=self._base_max_bytes)
+
+    def _resolve_base(self, base_key: str) -> ExpandedText:
+        cached = self._base_cache.get(base_key)
+        if cached is not None:
+            return cached
+        expanded = self._expand_base(base_key)
+        self._base_cache[base_key] = expanded
+        return expanded
+
+    def render(
+        self,
+        text: str,
+        *,
+        field: MacroField,
+        max_bytes: int,
+    ) -> ExpandedText:
+        """Render ``text`` for destination ``field`` within ``max_bytes`` UTF-8 bytes."""
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+            raise ValueError("max_bytes must be a non-negative integer.")
+        if field not in _VALID_MACRO_FIELDS:
+            raise ValueError(f"Unsupported macro destination field: {field!r}")
+        if not text:
+            return ExpandedText(text="", bytes_used=0, overflow=False)
+
+        writer = _BoundedSpanWriter(max_bytes, trim_edges=(field != "example"))
+        pos = 0
+
+        for match in SUPPORTED_CARD_MACRO_RE.finditer(text):
+            if writer.write_span(text, pos, match.start()):
+                break
+            token = match.group(0)
+            classified = classify_macro_token(token)
+            pos = match.end()
+
+            if classified.kind == "name":
+                replacement = (
+                    self._names.char if classified.canonical == "char" else self._names.user
+                )
+                if writer.write_span(replacement, 0, len(replacement)):
+                    break
+            elif classified.kind == "field_ref" and classified.canonical is not None:
+                if classified.canonical == field:
+                    # Direct self-references keep their original spelling.
+                    if writer.write_span(token, 0, len(token)):
+                        break
+                else:
+                    base_expanded = self._resolve_base(classified.canonical)
+                    if writer.write_opaque_expanded(base_expanded):
+                        break
+            elif classified.kind == "original":
+                if field in ("system_prompt", "post_history_instructions"):
+                    # Empty baseline in override fields; mandatory instruction stays independent.
+                    continue
+                if writer.write_span(token, 0, len(token)):
+                    break
+            else:
+                if writer.write_span(token, 0, len(token)):
+                    break
+
+        if not writer.overflow:
+            writer.write_span(text, pos, len(text))
+
+        return writer.result()
 
 
 def aggregate_content_bytes(messages: Sequence[ChatMessage]) -> int:
@@ -382,16 +631,7 @@ def fits_two_message_budget(
 
 
 def _is_valid_example_block(block: object) -> bool:
-    if not isinstance(block, list) or not block:
-        return False
-    for turn in block:
-        if not isinstance(turn, dict):
-            return False
-        if turn.get("speaker") not in _VALID_EXAMPLE_SPEAKERS:
-            return False
-        if not isinstance(turn.get("content"), str):
-            return False
-    return True
+    return is_valid_example_block(block)
 
 
 def _is_valid_card_snapshot(
@@ -778,9 +1018,31 @@ def _parse_lore_entry(
     )
 
 
+def _render_lore_key(raw_key: str, names: MacroNames) -> str | None:
+    """Validate one lore key template and expand supported name tokens within ``MAX_LORE_KEY_BYTES``."""
+    if not is_valid_lore_key_template(raw_key):
+        return None
+    expanded = expand_macros(raw_key, names, max_bytes=MAX_LORE_KEY_BYTES)
+    if expanded.overflow or not expanded.text or expanded.text.isspace():
+        return None
+    return expanded.text
+
+
+def _render_lore_keys(keys: Sequence[str], names: MacroNames) -> tuple[str, ...] | None:
+    """Render every consulted lore key once, rejecting the whole entry if any key is invalid."""
+    rendered: list[str] = []
+    for raw_key in keys:
+        rendered_key = _render_lore_key(raw_key, names)
+        if rendered_key is None:
+            return None
+        rendered.append(rendered_key)
+    return tuple(rendered)
+
+
 def _entry_matches_messages(
     entry: _ParsedLoreEntry,
     scan_messages: Sequence[str],
+    names: MacroNames,
 ) -> bool:
     if entry.constant:
         return True
@@ -789,6 +1051,9 @@ def _entry_matches_messages(
     window = scan_messages[: entry.scan_depth]
     if not window:
         return False
+    rendered_primary = _render_lore_keys(entry.keys, names)
+    if rendered_primary is None:
+        return False
     primary_matched = any(
         _key_matches_any_message(
             key,
@@ -796,12 +1061,15 @@ def _entry_matches_messages(
             case_sensitive=entry.case_sensitive,
             match_whole_words=entry.match_whole_words,
         )
-        for key in entry.keys
+        for key in rendered_primary
     )
     if not primary_matched:
         return False
     if not entry.selective or not entry.secondary_keys:
         return True
+    rendered_secondary = _render_lore_keys(entry.secondary_keys, names)
+    if rendered_secondary is None:
+        return False
     secondary_hits = [
         _key_matches_any_message(
             key,
@@ -809,7 +1077,7 @@ def _entry_matches_messages(
             case_sensitive=entry.case_sensitive,
             match_whole_words=entry.match_whole_words,
         )
-        for key in entry.secondary_keys
+        for key in rendered_secondary
     ]
     if entry.selective_logic == "AND_ANY":
         return any(secondary_hits)
@@ -833,6 +1101,7 @@ def select_lore(
     user_content: str,
     context_tokens: int,
     transcript_lines: Sequence[str] = (),
+    evaluator: CardMacroEvaluator | None = None,
 ) -> LoreSelection:
     """Match normalized lore entries against retained texts and fit before/after sections.
 
@@ -858,7 +1127,7 @@ def select_lore(
         parsed = _parse_lore_entry(raw_entry, source_index=source_index)
         if parsed is None:
             continue
-        if not _entry_matches_messages(parsed, scan_messages):
+        if not _entry_matches_messages(parsed, scan_messages, names):
             continue
         matched.append(parsed)
 
@@ -906,10 +1175,11 @@ def select_lore(
             skipped += 1
             continue
 
-        # Trimming source edges before expansion is equivalent to post-expansion strip
-        # because sanitized name replacements are nonblank with no edge whitespace.
-        expanded = expand_macros(entry.content.strip(), names, max_bytes=allowance)
-        if expanded.overflow:
+        if evaluator is not None:
+            expanded = evaluator.render(entry.content, field="lore", max_bytes=allowance)
+        else:
+            expanded = expand_macros(entry.content.strip(), names, max_bytes=allowance)
+        if expanded.overflow or not expanded.text:
             skipped += 1
             continue
 
@@ -978,6 +1248,7 @@ def _render_example_block(
     names: MacroNames,
     *,
     max_bytes: int,
+    evaluator: CardMacroEvaluator | None = None,
 ) -> tuple[str, int] | None:
     """Render one example block within ``max_bytes``, or return None on overflow."""
     if max_bytes < 0:
@@ -992,7 +1263,14 @@ def _render_example_block(
         turn_allowance = max_bytes - used_bytes - sep_bytes - prefix_bytes
         if turn_allowance < 0:
             return None
-        expanded = expand_macros(turn["content"], names, max_bytes=turn_allowance)
+        if evaluator is not None:
+            expanded = evaluator.render(
+                turn["content"],
+                field="example",
+                max_bytes=turn_allowance,
+            )
+        else:
+            expanded = expand_macros(turn["content"], names, max_bytes=turn_allowance)
         if expanded.overflow:
             return None
         lines.append(turn_prefix + expanded.text)
@@ -1043,8 +1321,9 @@ def is_factory_prompt_definition(
     """Return True when stored card prompt inputs match the factory stock definition.
 
     Checks the name ``Assistant``, the five prompt fields after trimming, the absence
-    of active example blocks, and empty ``lore_entries``. Catalog key, provenance,
-    greetings, creator metadata, unrecognized examples, and warnings are ignored.
+    of active example blocks (stored recognized or recovered legacy blocks), and empty
+    ``lore_entries``. Catalog key, provenance, greetings, creator metadata, still-unrecognized
+    examples, and warnings are ignored.
     """
     if not isinstance(name, str) or name != DEFAULT_CHAR_NAME:
         return False
@@ -1057,11 +1336,11 @@ def is_factory_prompt_definition(
         if not isinstance(val, str) or val.strip():
             return False
     raw_examples = definition.get("examples")
-    if raw_examples is not None:
-        if not isinstance(raw_examples, list):
-            return False
-        if any(_is_valid_example_block(block) for block in raw_examples):
-            return False
+    if raw_examples is not None and not isinstance(raw_examples, list):
+        return False
+    effective_examples = resolve_effective_examples(name, definition)
+    if effective_examples.stored_recognized or effective_examples.recovered:
+        return False
     raw_lore = definition.get("lore_entries")
     if raw_lore is not None:
         if not isinstance(raw_lore, list) or len(raw_lore) > 0:
@@ -1149,7 +1428,8 @@ def assemble_prompt(
         if not final_user_body or not final_user_body.strip():
             raise ValueError("Current user text cannot fit within the context budget.")
     final_user = user_prefix + final_user_body
-    system_limit = _system_byte_limit(utf8_byte_length(final_user), validated_context)
+    final_user_bytes = utf8_byte_length(final_user)
+    system_limit = _system_byte_limit(final_user_bytes, validated_context)
 
     # Step 2: Expand and fit static profile fields in reverse reduction order (card profiles only).
     active_fields: dict[str, str] = {
@@ -1161,19 +1441,28 @@ def assemble_prompt(
     }
     trimmed_fields: list[str] = []
     omitted_fields_rev: list[str] = []
+    evaluator: CardMacroEvaluator | None = None
 
     if not profile.is_builtin and card is not None:
         defn = card.definition
+        evaluator = CardMacroEvaluator.from_definition(
+            defn,
+            names,
+            base_max_bytes=max(0, MAX_MESSAGE_BYTES - final_user_bytes),
+        )
         committed_bytes = utf8_byte_length(
             _render_system_message(mandatory_reserve, active_fields, ())
         )
         overflowed = False
         for field_key in reversed(STATIC_REDUCTION_ORDER):
-            raw_template = str(defn.get(_STATIC_FIELD_SOURCE_KEYS[field_key]) or "").strip()
-            if not raw_template:
+            source_field = _STATIC_FIELD_SOURCE_KEYS[field_key]
+            raw_template = str(defn.get(source_field) or "")
+            if not raw_template or raw_template.isspace():
                 continue
             if overflowed:
-                omitted_fields_rev.append(field_key)
+                probe = evaluator.render(raw_template, field=source_field, max_bytes=0)
+                if probe.overflow:
+                    omitted_fields_rev.append(field_key)
                 continue
 
             framing_bytes = _static_field_framing_bytes(
@@ -1181,18 +1470,24 @@ def assemble_prompt(
             )
             allowance = system_limit - committed_bytes - framing_bytes
             if allowance <= 0:
-                omitted_fields_rev.append(field_key)
-                overflowed = True
+                probe = evaluator.render(raw_template, field=source_field, max_bytes=0)
+                if probe.overflow:
+                    omitted_fields_rev.append(field_key)
+                    overflowed = True
                 continue
 
-            expanded = expand_macros(raw_template, names, max_bytes=allowance)
+            expanded = evaluator.render(
+                raw_template,
+                field=source_field,
+                max_bytes=allowance,
+            )
             if not expanded.overflow:
                 if expanded.text:
                     active_fields[field_key] = expanded.text
                     committed_bytes += framing_bytes + expanded.bytes_used
             else:
                 overflowed = True
-                if expanded.text and expanded.text.strip():
+                if expanded.text and not expanded.text.isspace():
                     active_fields[field_key] = expanded.text
                     committed_bytes += framing_bytes + expanded.bytes_used
                     trimmed_fields.append(field_key)
@@ -1242,14 +1537,20 @@ def assemble_prompt(
         user_content=final_user,
         context_tokens=validated_context,
         transcript_lines=admitted_transcript_lines,
+        evaluator=evaluator,
     )
 
     raw_examples = defn.get("examples") if not profile.is_builtin else []
     if not isinstance(raw_examples, list):
         raw_examples = []
+    effective_examples_list: list[object] = list(raw_examples)
+    if not profile.is_builtin and card is not None:
+        recovered_view = resolve_effective_examples(card.name, defn)
+        for rec in recovered_view.recovered:
+            effective_examples_list.append(list(rec.turns))
     admitted_examples: list[str] = []
     skipped_examples = 0
-    if raw_examples:
+    if effective_examples_list:
         committed_system_bytes = utf8_byte_length(
             _render_system_message(
                 active_mandatory,
@@ -1260,7 +1561,7 @@ def assemble_prompt(
                 transcript_lines=admitted_transcript_lines,
             )
         )
-        for idx, block in enumerate(raw_examples):
+        for idx, block in enumerate(effective_examples_list):
             if not _is_valid_example_block(block):
                 skipped_examples += 1
                 continue
@@ -1270,13 +1571,18 @@ def assemble_prompt(
                 else _SECTION_ITEM_SEPARATOR_BYTES
             )
             block_allowance = system_limit - committed_system_bytes - block_framing
-            rendered = _render_example_block(block, names, max_bytes=block_allowance)
+            rendered = _render_example_block(
+                block,
+                names,
+                max_bytes=block_allowance,
+                evaluator=evaluator,
+            )
             if rendered is not None:
                 rendered_block, block_bytes = rendered
                 admitted_examples.append(rendered_block)
                 committed_system_bytes += block_framing + block_bytes
             else:
-                skipped_examples += len(raw_examples) - idx
+                skipped_examples += len(effective_examples_list) - idx
                 break
 
     # Step 5: Final validation before dispatch.

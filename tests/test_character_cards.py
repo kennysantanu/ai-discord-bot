@@ -39,6 +39,8 @@ from aibot.core.character_cards import (
     SOURCE_SPEC_V1,
     SOURCE_SPEC_V2,
     SOURCE_SPEC_V3,
+    SUPPORTED_CARD_MACRO_RE,
+    SUPPORTED_NAME_MACRO_RE,
     CharacterCardConflictError,
     CharacterCardDraft,
     CharacterCardFormValidationError,
@@ -46,6 +48,7 @@ from aibot.core.character_cards import (
     CharacterCardParseError,
     CharacterCardRevisionConflictError,
     CharacterCardValidationError,
+    _merge_editor_examples,
     canonical_definition_json,
     compute_import_hash,
     count_card_assignments,
@@ -681,15 +684,128 @@ class TestCardNormalizationAndLimits(unittest.TestCase):
             ),
         )
 
+    def test_portable_example_formats(self) -> None:
+        # Mixed upload with <start>, <USER>:, <BOT>:, exact stored card name, and canonical labels.
+        valid_mes_example = (
+            "<start>\n"
+            "<USER>: Ask about {{time}}\n"
+            "  continued line\n"
+            "<bot>: Reply from alias\n"
+            "<StArT>\n"
+            "Clockwork Archivist: Exact name turn\n"
+            "{{USER}}: Canonical turn\n"
+            "<START>\n"
+            "<user>: Lowercase alias\n"
+            "<BOT>: Uppercase bot alias"
+        )
+        mixed_upload = valid_mes_example + "\n<start>\nclockwork archivist: Wrong case name is malformed"
+        norm = normalize_character_card(_json_bytes(_v1_card(mes_example=mixed_upload)))
+        expected_valid = [
+            [
+                {"speaker": "user", "content": "Ask about {{time}}\n  continued line"},
+                {"speaker": "char", "content": "Reply from alias"},
+            ],
+            [
+                {"speaker": "char", "content": "Exact name turn"},
+                {"speaker": "user", "content": "Canonical turn"},
+            ],
+            [
+                {"speaker": "user", "content": "Lowercase alias"},
+                {"speaker": "char", "content": "Uppercase bot alias"},
+            ],
+        ]
+        self.assertEqual(norm.definition["examples"], expected_valid)
+        self.assertEqual(
+            norm.definition["unrecognized_examples"],
+            ["clockwork archivist: Wrong case name is malformed"],
+        )
+        self.assertIn(
+            "Unsupported placeholder {{time}} in examples[0]; preserved literally.",
+            norm.warnings,
+        )
+        self.assertIn(
+            "Example block 3 was not recognized and will not be assembled.",
+            norm.warnings,
+        )
+
+        # Feed the same valid text through the editor parser with the card name.
+        self.assertEqual(
+            parse_editor_examples(valid_mes_example, card_name="Clockwork Archivist"),
+            expected_valid,
+        )
+
+        # Explicit speaker prefixes take precedence over a conflicting card name prefix.
+        collision_card = _v1_card(
+            name="<USER>",
+            mes_example="<start>\n<USER>: Spoken by user\n{{char}}: Spoken by char",
+        )
+        collision_norm = normalize_character_card(_json_bytes(collision_card))
+        self.assertEqual(
+            collision_norm.definition["examples"],
+            [
+                [
+                    {"speaker": "user", "content": "Spoken by user"},
+                    {"speaker": "char", "content": "Spoken by char"},
+                ]
+            ],
+        )
+
+        collision_macro_card = _v1_card(
+            name="{{user}}",
+            mes_example="<start>\n{{user}}: Still user\n<BOT>: Bot reply",
+        )
+        collision_macro_norm = normalize_character_card(_json_bytes(collision_macro_card))
+        self.assertEqual(
+            collision_macro_norm.definition["examples"],
+            [
+                [
+                    {"speaker": "user", "content": "Still user"},
+                    {"speaker": "char", "content": "Bot reply"},
+                ]
+            ],
+        )
+
+        # Cap boundary: 17 blocks separated by mixed-case <start> -> first 16 imported.
+        cap_blocks = "\n".join(
+            f"<start>\n<USER>: Q{i}\nClockwork Archivist: A{i}"
+            for i in range(MAX_EXAMPLE_BLOCKS + 1)
+        )
+        cap_norm = normalize_character_card(_json_bytes(_v1_card(mes_example=cap_blocks)))
+        self.assertEqual(len(cap_norm.definition["examples"]), MAX_EXAMPLE_BLOCKS)
+        self.assertEqual(cap_norm.definition["examples"][0][0]["content"], "Q0")
+        self.assertEqual(
+            cap_norm.definition["examples"][MAX_EXAMPLE_BLOCKS - 1][0]["content"],
+            f"Q{MAX_EXAMPLE_BLOCKS - 1}",
+        )
+        self.assertTrue(any("first 16" in w for w in cap_norm.warnings))
+
+    def test_supported_card_macro_re_shares_name_recognizer_rules(self) -> None:
+        self.assertIn(SUPPORTED_NAME_MACRO_RE.pattern, SUPPORTED_CARD_MACRO_RE.pattern)
+        for accepted in ("{{char}}", "{{Char}}", "{{USER}}", "{{user}}", "{{CHAR}}", "{{User}}"):
+            with self.subTest(accepted=accepted):
+                self.assertIsNotNone(SUPPORTED_NAME_MACRO_RE.fullmatch(accepted))
+                self.assertIsNotNone(SUPPORTED_CARD_MACRO_RE.fullmatch(accepted))
+        for rejected in ("{{ user }}", "{{uſer}}"):
+            with self.subTest(rejected=rejected):
+                self.assertIsNone(SUPPORTED_NAME_MACRO_RE.fullmatch(rejected))
+                self.assertIsNone(SUPPORTED_CARD_MACRO_RE.fullmatch(rejected))
+
     def test_unsupported_macro_placeholders_preserved_and_warned(self) -> None:
         card = _v2_card(
             {
                 "system_prompt": (
-                    "Keep {{original}}, {{ user }}, and {{uſer}} and greet {{USER}} "
-                    "as {{Char}} ({{user}}/{{char}})."
+                    "Keep {{original}}, {{ user }}, {{uſer}}, and {{charInstruction}} "
+                    "and greet {{USER}} as {{Char}} ({{user}}/{{char}} {{description}} {{charVersion}})."
                 ),
-                "description": "Time is {{time}} for {{User}} and {{CHAR}}.",
-                "mes_example": "<START>\n{{USER}}: Hello {{Char}}!\n{{Char}}: Welcome back, {{USER}}.",
+                "description": (
+                    "Time is {{time}} with {{original}}, {{description}}, and <BOT> for {{User}} and {{CHAR}}."
+                ),
+                "first_mes": "Greeting keeps {{bad_greeting}} literal.",
+                "mes_example": (
+                    "<START>\n"
+                    "{{USER}}: Hello {{Char}} and {{bad_example}}!\n"
+                    "{{Char}}: Welcome back, {{USER}}."
+                ),
             }
         )
         norm = normalize_character_card(_json_bytes(card))
@@ -705,7 +821,7 @@ class TestCardNormalizationAndLimits(unittest.TestCase):
             norm.definition["examples"],
             [
                 [
-                    {"speaker": "user", "content": "Hello {{Char}}!"},
+                    {"speaker": "user", "content": "Hello {{Char}} and {{bad_example}}!"},
                     {"speaker": "char", "content": "Welcome back, {{USER}}."},
                 ]
             ],
@@ -715,9 +831,14 @@ class TestCardNormalizationAndLimits(unittest.TestCase):
             norm.warnings,
             (
                 "Unsupported placeholder {{time}} in description; preserved literally.",
-                "Unsupported placeholder {{original}} in system_prompt; preserved literally.",
+                "Unsupported placeholder {{original}} in description; preserved literally.",
+                "Unsupported placeholder {{description}} in description; preserved literally.",
+                "Unsupported placeholder <BOT> in description; preserved literally.",
                 "Unsupported placeholder {{ user }} in system_prompt; preserved literally.",
                 "Unsupported placeholder {{uſer}} in system_prompt; preserved literally.",
+                "Unsupported placeholder {{charInstruction}} in system_prompt; preserved literally.",
+                "Unsupported placeholder {{bad_greeting}} in first_mes; preserved literally.",
+                "Unsupported placeholder {{bad_example}} in examples[0]; preserved literally.",
             ),
         )
 
@@ -1019,9 +1140,9 @@ class TestNormalizedLoreContract(unittest.TestCase):
                             "use_regex": True,
                             "insertion_order": 4,
                         },
-                        # 5: use_regex=True with macro placeholder still skips the whole entry.
+                        # 5: use_regex=True with unsupported macro placeholder still skips the whole entry.
                         {
-                            "keys": ["{{char}}"],
+                            "keys": ["{{time}}"],
                             "content": "Skipped macro key.",
                             "enabled": True,
                             "use_regex": True,
@@ -1054,7 +1175,7 @@ class TestNormalizedLoreContract(unittest.TestCase):
                 "Lore entry 0: use_regex key treated as literal.",
                 "Lore entry 1: use_regex key treated as literal.",
                 "Lore entry 4 skipped: keys contains a regex-pattern key.",
-                "Lore entry 5 skipped: keys contains a macro placeholder key.",
+                "Lore entry 5 skipped: keys contains an unsupported macro placeholder key.",
             ),
         )
 
@@ -1083,6 +1204,82 @@ class TestNormalizedLoreContract(unittest.TestCase):
                     meta_norm.warnings,
                     ("Lore entry 0: use_regex key treated as literal.",),
                 )
+
+    def test_lore_keys_permit_name_tokens_and_reject_unsupported_tokens(self) -> None:
+        card = _v3_card(
+            {
+                "character_book": {
+                    "entries": [
+                        # Accepted selective entry with mixed-case name tokens in both key lists.
+                        {
+                            "keys": ["{{Char}}", "guild {{USER}}"],
+                            "secondary_keys": ["ask {{user}}", "{{CHAR}} seal"],
+                            "content": "Name-keyed selective entry.",
+                            "enabled": True,
+                            "selective": True,
+                            "insertion_order": 10,
+                            "extensions": {"selectiveLogic": 3},
+                        },
+                        # Rejected: unsupported placeholder in primary keys.
+                        {
+                            "keys": ["{{char}}", "{{description}}"],
+                            "secondary_keys": ["{{user}}"],
+                            "content": "Rejected primary.",
+                            "enabled": True,
+                            "selective": True,
+                            "insertion_order": 9,
+                        },
+                        # Rejected: unsupported placeholder in secondary_keys.
+                        {
+                            "keys": ["{{char}}"],
+                            "secondary_keys": ["{{original}}"],
+                            "content": "Rejected secondary.",
+                            "enabled": True,
+                            "selective": True,
+                            "insertion_order": 8,
+                        },
+                        # Rejected: spaced and non-ASCII lookalike in keys.
+                        {
+                            "keys": ["{{ user }}"],
+                            "content": "Rejected spaced.",
+                            "enabled": True,
+                            "insertion_order": 7,
+                        },
+                        {
+                            "keys": ["{{uſer}}"],
+                            "content": "Rejected lookalike.",
+                            "enabled": True,
+                            "insertion_order": 6,
+                        },
+                    ]
+                }
+            }
+        )
+        norm = normalize_character_card(_json_bytes(card))
+        self.assertEqual(len(norm.definition["lore_entries"]), 1)
+        self.assertEqual(
+            norm.definition["lore_entries"][0]["keys"],
+            ["{{Char}}", "guild {{USER}}"],
+        )
+        self.assertEqual(
+            norm.definition["lore_entries"][0]["secondary_keys"],
+            ["ask {{user}}", "{{CHAR}} seal"],
+        )
+        self.assertTrue(
+            any("Lore entry 1 skipped: keys contains an unsupported macro placeholder key." == w for w in norm.warnings)
+        )
+        self.assertTrue(
+            any(
+                "Lore entry 2 skipped: secondary_keys contains an unsupported macro placeholder key." == w
+                for w in norm.warnings
+            )
+        )
+        self.assertTrue(
+            any("Lore entry 3 skipped: keys contains an unsupported macro placeholder key." == w for w in norm.warnings)
+        )
+        self.assertTrue(
+            any("Lore entry 4 skipped: keys contains an unsupported macro placeholder key." == w for w in norm.warnings)
+        )
 
     def test_all_lore_skip_rules_and_book_warnings(self) -> None:
         base_entry = lambda **kw: {
@@ -1136,10 +1333,13 @@ class TestNormalizedLoreContract(unittest.TestCase):
             (base_entry(keys=["good", "/comet/i"]), "keys contains a regex-pattern key"),
             # 11: Regex key in secondary_keys
             (base_entry(secondary_keys=["/^night$/gim"]), "secondary_keys contains a regex-pattern key"),
-            # 12: Macro placeholder in primary keys
-            (base_entry(keys=["{{char}}"]), "keys contains a macro placeholder key"),
-            # 13: Macro placeholder in secondary_keys
-            (base_entry(secondary_keys=["hello {{user}}"]), "secondary_keys contains a macro placeholder key"),
+            # 12: Unsupported macro placeholder in primary keys
+            (base_entry(keys=["{{description}}"]), "keys contains an unsupported macro placeholder key"),
+            # 13: Unsupported macro placeholder in secondary_keys
+            (
+                base_entry(secondary_keys=["hello {{time}}"]),
+                "secondary_keys contains an unsupported macro placeholder key",
+            ),
             # 14: Blank key
             (base_entry(keys=["valid", "   "]), "keys contains a blank key"),
             # 15: > 16 keys
@@ -2498,6 +2698,158 @@ class TestEditableCharacterCardMutations(unittest.TestCase):
         self.assertTrue(preserved_ex.changed)
         self.assertEqual(preserved_ex.changed_fields, ("description",))
         self.assertEqual(preserved_ex.card.definition["examples"], compact_card.definition["examples"])
+
+
+    def test_editor_save_reuses_untouched_blocks_with_continuation_markers_and_rename(self) -> None:
+        # Build a stored card directly whose block 0 holds continuation lines that look like
+        # <start>, the card name, and <BOT>: (as swallowed by earlier imports), filling all 16 slots.
+        legacy_block = [
+            {
+                "speaker": "user",
+                "content": "First line\n<start>\nKeeper: swallowed name line\n<BOT>: swallowed alias line",
+            },
+            {"speaker": "char", "content": "Original reply."},
+        ]
+        stored_blocks: list[list[dict[str, str]]] = [legacy_block]
+        for idx in range(1, MAX_EXAMPLE_BLOCKS):
+            stored_blocks.append(
+                [
+                    {"speaker": "user", "content": f"Question {idx}"},
+                    {"speaker": "char", "content": f"Answer {idx}"},
+                ]
+            )
+        defn = factory_character_definition()
+        defn["examples"] = stored_blocks
+        defn_json = canonical_definition_json(defn)
+        with transaction(self.conn):
+            cursor = self.conn.execute(
+                "INSERT INTO character_cards "
+                "(name, source_spec, normalizer_version, definition_json, import_hash, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("Keeper", SOURCE_SPEC_V2, NORMALIZER_VERSION, defn_json, "b" * 64, "2026-12-08T00:00:00+00:00"),
+            )
+            card_id = int(cursor.lastrowid)
+
+        # Edit only the last block while leaving block 0 untouched.
+        rev0 = self._rev()
+        edited_blocks_text = serialize_examples_for_editor(stored_blocks[:-1]) + (
+            "\n<START>\n<USER>: Updated question 15\nKeeper: Updated answer 15"
+        )
+        res1 = update_character_card(
+            self.conn,
+            card_id,
+            CharacterCardDraft(name="Keeper", examples_text=edited_blocks_text),
+            expected_revision=rev0,
+            actor="admin",
+        )
+        self.assertTrue(res1.changed)
+        self.assertEqual(len(res1.card.definition["examples"]), MAX_EXAMPLE_BLOCKS)
+        # Untouched block 0 must remain byte-identical without splitting or erroring.
+        self.assertEqual(res1.card.definition["examples"][0], legacy_block)
+        self.assertEqual(
+            res1.card.definition["examples"][-1],
+            [
+                {"speaker": "user", "content": "Updated question 15"},
+                {"speaker": "char", "content": "Updated answer 15"},
+            ],
+        )
+
+        # Repeat with a card rename plus an example edit using the new card name as speaker prefix.
+        renamed_text = serialize_examples_for_editor(res1.card.definition["examples"][:-1]) + (
+            "\n<START>\n<USER>: Renamed check\nArchivist Prime: Spoken under new name"
+        )
+        res2 = update_character_card(
+            self.conn,
+            card_id,
+            CharacterCardDraft(name="Archivist Prime", examples_text=renamed_text),
+            expected_revision=res1.revision,
+            actor="admin",
+        )
+        self.assertTrue(res2.changed)
+        self.assertEqual(res2.card.name, "Archivist Prime")
+        self.assertEqual(res2.card.definition["examples"][0], legacy_block)
+        self.assertEqual(
+            res2.card.definition["examples"][-1],
+            [
+                {"speaker": "user", "content": "Renamed check"},
+                {"speaker": "char", "content": "Spoken under new name"},
+            ],
+        )
+
+    def test_update_character_card_merge_rejects_too_many_blocks_and_malformed_segment(self) -> None:
+        legacy_block = [
+            {
+                "speaker": "user",
+                "content": "First line\n<start>\nKeeper: swallowed name line\n<BOT>: swallowed alias line",
+            },
+            {"speaker": "char", "content": "Original reply."},
+        ]
+        stored_blocks: list[list[dict[str, str]]] = [legacy_block]
+        for idx in range(1, MAX_EXAMPLE_BLOCKS - 1):
+            stored_blocks.append(
+                [
+                    {"speaker": "user", "content": f"Question {idx}"},
+                    {"speaker": "char", "content": f"Answer {idx}"},
+                ]
+            )
+        self.assertEqual(len(stored_blocks), MAX_EXAMPLE_BLOCKS - 1)
+        defn = factory_character_definition()
+        defn["examples"] = stored_blocks
+        defn_json = canonical_definition_json(defn)
+        with transaction(self.conn):
+            cursor = self.conn.execute(
+                "INSERT INTO character_cards "
+                "(name, source_spec, normalizer_version, definition_json, import_hash, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("Keeper", SOURCE_SPEC_V2, NORMALIZER_VERSION, defn_json, "d" * 64, "2026-12-08T00:00:00+00:00"),
+            )
+            card_id = int(cursor.lastrowid)
+
+        rev0 = self._rev()
+        # 15 untouched stored blocks + 1 changed segment containing lowercase <start> (2 blocks) = 17 merged blocks.
+        overflow_examples_text = (
+            serialize_examples_for_editor(stored_blocks)
+            + "\n<START>\n<USER>: Block 16\nKeeper: Reply 16\n<start>\n<USER>: Block 17\nKeeper: Reply 17"
+        )
+        with self.assertRaises(CharacterCardValidationError) as cm_merge_cap:
+            _merge_editor_examples(overflow_examples_text, stored_blocks, card_name="Keeper")
+        self.assertEqual(cm_merge_cap.exception.category, "too_many_example_blocks")
+
+        with self.assertRaises(CharacterCardFormValidationError) as cm_save_cap:
+            update_character_card(
+                self.conn,
+                card_id,
+                CharacterCardDraft(name="Keeper", examples_text=overflow_examples_text),
+                expected_revision=rev0,
+                actor="admin",
+            )
+        self.assertIn("examples", cm_save_cap.exception.field_errors)
+        self.assertIn(f"{MAX_EXAMPLE_BLOCKS + 1} blocks", cm_save_cap.exception.field_errors["examples"])
+        self.assertEqual(self._rev(), rev0)
+        unchanged = get_character_card(self.conn, card_id)
+        assert unchanged is not None
+        self.assertEqual(unchanged.definition["examples"], stored_blocks)
+
+        # Keep untouched block 0 and submit a malformed changed segment (invalid speaker and blank turn).
+        for bad_segment in (
+            "Narrator: invalid speaker label",
+            "{{user}}:   ",
+        ):
+            with self.subTest(bad_segment=bad_segment):
+                malformed_text = serialize_examples_for_editor(stored_blocks[:1]) + "\n<START>\n" + bad_segment
+                with self.assertRaises(CharacterCardFormValidationError) as cm_bad:
+                    update_character_card(
+                        self.conn,
+                        card_id,
+                        CharacterCardDraft(name="Keeper", examples_text=malformed_text),
+                        expected_revision=rev0,
+                        actor="admin",
+                    )
+                self.assertIn("examples", cm_bad.exception.field_errors)
+                self.assertEqual(self._rev(), rev0)
+                still_unchanged = get_character_card(self.conn, card_id)
+                assert still_unchanged is not None
+                self.assertEqual(still_unchanged.definition["examples"], stored_blocks)
 
 
 if __name__ == "__main__":
