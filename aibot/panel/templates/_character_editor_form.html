@@ -70,7 +70,7 @@
         rows="5"
         {% if field_errors.get('description') %}aria-invalid="true" aria-describedby="character-description-error character-description-help"{% else %}aria-describedby="character-description-help"{% endif %}
       >{{ editor_values.description }}</textarea>
-      <p id="character-description-help" class="help">Optional multiline plain text, up to 16 KiB of UTF-8. Supports {% raw %}<code>{{char}}</code> and <code>{{user}}</code>{% endraw %} placeholders.</p>
+      <p id="character-description-help" class="help">Optional multiline plain text, up to 16 KiB of UTF-8. Supports {% raw %}<code>{{char}}</code>, <code>{{user}}</code>, <code>{{description}}</code>, <code>{{personality}}</code>, <code>{{scenario}}</code>, <code>{{charPrompt}}</code>, <code>{{charJailbreak}}</code>, and <code>{{char_version}}</code> / <code>{{charVersion}}</code>{% endraw %} (ASCII case-insensitive, no padding; direct self-references stay literal).</p>
       {% if field_errors.get('description') %}
       <p id="character-description-error" class="field-error" role="alert">{{ field_errors.get('description') }}</p>
       {% endif %}
@@ -112,7 +112,7 @@
         rows="5"
         {% if field_errors.get('system_prompt') %}aria-invalid="true" aria-describedby="character-system_prompt-error character-system_prompt-help"{% else %}aria-describedby="character-system_prompt-help"{% endif %}
       >{{ editor_values.system_prompt }}</textarea>
-      <p id="character-system_prompt-help" class="help">Optional multiline plain text, up to 16 KiB of UTF-8.</p>
+      <p id="character-system_prompt-help" class="help">Optional multiline plain text, up to 16 KiB of UTF-8. Direct {% raw %}<code>{{original}}</code>{% endraw %} resolves to empty text here while the mandatory application instruction stays independent.</p>
       {% if field_errors.get('system_prompt') %}
       <p id="character-system_prompt-error" class="field-error" role="alert">{{ field_errors.get('system_prompt') }}</p>
       {% endif %}
@@ -126,7 +126,7 @@
         rows="4"
         {% if field_errors.get('post_history_instructions') %}aria-invalid="true" aria-describedby="character-post_history_instructions-error character-post_history_instructions-help"{% else %}aria-describedby="character-post_history_instructions-help"{% endif %}
       >{{ editor_values.post_history_instructions }}</textarea>
-      <p id="character-post_history_instructions-help" class="help">Optional multiline plain text, up to 16 KiB of UTF-8.</p>
+      <p id="character-post_history_instructions-help" class="help">Optional multiline plain text, up to 16 KiB of UTF-8. Direct {% raw %}<code>{{original}}</code>{% endraw %} resolves to empty text here while the mandatory application instruction stays independent.</p>
       {% if field_errors.get('post_history_instructions') %}
       <p id="character-post_history_instructions-error" class="field-error" role="alert">{{ field_errors.get('post_history_instructions') }}</p>
       {% endif %}
@@ -140,7 +140,7 @@
         rows="6"
         {% if field_errors.get('examples') %}aria-invalid="true" aria-describedby="character-examples-error character-examples-help"{% else %}aria-describedby="character-examples-help"{% endif %}
       >{{ editor_values.examples }}</textarea>
-      <p id="character-examples-help" class="help">Optional, up to 16 KiB of UTF-8 and at most 16 nonblank blocks. Start each turn with {% raw %}<code>{{user}}:</code> or <code>{{char}}:</code>{% endraw %}, place continuation lines on following lines, and separate blocks with <code>&lt;START&gt;</code> on its own line. Leave blank to clear active examples.</p>
+      <p id="character-examples-help" class="help">Optional, up to 16 KiB of UTF-8 and at most 16 nonblank blocks. Start turns with {% raw %}<code>{{user}}:</code>, <code>{{char}}:</code>, <code>&lt;USER&gt;:</code>, <code>&lt;BOT&gt;:</code>{% endraw %}, or the exact card name followed by <code>:</code>, place continuation lines on following lines, and separate blocks with <code>&lt;START&gt;</code> (any ASCII case) on its own line. Leave blank to clear editable examples (recovered legacy blocks remain read-only).</p>
       {% if field_errors.get('examples') %}
       <p id="character-examples-error" class="field-error" role="alert">{{ field_errors.get('examples') }}</p>
       {% endif %}

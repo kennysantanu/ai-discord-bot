@@ -6,6 +6,7 @@ import json
 import math
 import tracemalloc
 import unittest
+from unittest import mock
 
 from aibot.core.character_cards import CharacterCardRecord, normalize_character_card
 from aibot.core.chat_prompt import (
@@ -22,6 +23,7 @@ from aibot.core.chat_prompt import (
     MAX_MANDATORY_SYSTEM_BYTES,
     TRANSCRIPT_SECTION_FOOTER,
     TRANSCRIPT_SECTION_HEADER,
+    CardMacroEvaluator,
     ExpandedText,
     LoreSelection,
     MacroNames,
@@ -29,6 +31,8 @@ from aibot.core.chat_prompt import (
     TranscriptRecord,
     _build_mandatory_system_text,
     _render_example_block,
+    _render_lore_key,
+    _render_lore_keys,
     _system_byte_limit,
     aggregate_content_bytes,
     assemble_prompt,
@@ -208,6 +212,372 @@ class TestSanitizationAndMacros(unittest.TestCase):
         finally:
             if not was_tracing:
                 tracemalloc.stop()
+
+    def test_card_macro_evaluator_field_references_cycles_and_bounds(self) -> None:
+        definition: dict[str, object] = {
+            "description": "Desc for {{user}} with {{personality}}",
+            "personality": "Calm {{char}} referencing {{description}}",
+            "scenario": "Observatory dome",
+            "system_prompt": "Guide {{char}} and {{original}}",
+            "post_history_instructions": "Brief reply for {{user}}",
+            "creator_metadata": {"character_version": "v2.4 for {{char}}"},
+        }
+        names = MacroNames(char="Nova", user="Alice")
+        evaluator = CardMacroEvaluator.from_definition(definition, names)
+
+        # Table-test all six base mappings plus the charVersion alias and unsupported charInstruction.
+        mapping_cases = [
+            ("{{description}}", "lore", "Desc for Alice with {{personality}}"),
+            ("{{DESCRIPTION}}", "lore", "Desc for Alice with {{personality}}"),
+            ("{{personality}}", "lore", "Calm Nova referencing {{description}}"),
+            ("{{scenario}}", "lore", "Observatory dome"),
+            ("{{charPrompt}}", "lore", "Guide Nova and {{original}}"),
+            ("{{CHARPROMPT}}", "lore", "Guide Nova and {{original}}"),
+            ("{{charJailbreak}}", "lore", "Brief reply for Alice"),
+            ("{{char_version}}", "lore", "v2.4 for Nova"),
+            ("{{charVersion}}", "lore", "v2.4 for Nova"),
+            ("{{CHARVERSION}}", "lore", "v2.4 for Nova"),
+            ("{{charInstruction}}", "lore", "{{charInstruction}}"),
+            ("{{ description }}", "lore", "{{ description }}"),
+        ]
+        for template, field, expected in mapping_cases:
+            with self.subTest(template=template, field=field):
+                res = evaluator.render(template, field=field, max_bytes=256)  # type: ignore[arg-type]
+                self.assertEqual(
+                    res,
+                    ExpandedText(
+                        text=expected,
+                        bytes_used=utf8_byte_length(expected),
+                        overflow=False,
+                    ),
+                )
+
+        # Direct self-references keep their original spelling.
+        self_ref_cases = [
+            ("{{Description}}", "description", "{{Description}}"),
+            ("{{personality}}", "personality", "{{personality}}"),
+            ("{{SCENARIO}}", "scenario", "{{SCENARIO}}"),
+            ("{{CharPrompt}}", "system_prompt", "{{CharPrompt}}"),
+            ("{{charJailbreak}}", "post_history_instructions", "{{charJailbreak}}"),
+        ]
+        for template, field, expected in self_ref_cases:
+            with self.subTest(self_ref=template, field=field):
+                res = evaluator.render(template, field=field, max_bytes=256)  # type: ignore[arg-type]
+                self.assertEqual(res.text, expected)
+                self.assertFalse(res.overflow)
+
+        # Two-field cycle: references inside an inserted base stay literal.
+        desc_res = evaluator.render("D={{personality}}", field="description", max_bytes=256)
+        pers_res = evaluator.render("P={{description}}", field="personality", max_bytes=256)
+        self.assertEqual(desc_res.text, "D=Calm Nova referencing {{description}}")
+        self.assertEqual(pers_res.text, "P=Desc for Alice with {{personality}}")
+
+        # Names containing field-reference tokens stay literal.
+        tricky_names = MacroNames(char="{{description}}", user="{{scenario}}")
+        tricky_eval = CardMacroEvaluator.from_definition(definition, tricky_names)
+        self.assertEqual(
+            tricky_eval.render("Hi {{user}} from {{char}}", field="lore", max_bytes=256).text,
+            "Hi {{scenario}} from {{description}}",
+        )
+
+        # Missing or whitespace-only bases yield empty text; whitespace exposed by empty
+        # substitutions does not consume headroom or trigger false overflow.
+        empty_eval = CardMacroEvaluator.from_definition(
+            {
+                "description": "",
+                "personality": "   \n\t  ",
+                "scenario": "ok",
+                "creator_metadata": {},
+            },
+            names,
+        )
+        self.assertEqual(
+            empty_eval.render("{{personality}}   Hello   {{description}} {{charVersion}}", field="scenario", max_bytes=5),
+            ExpandedText(text="Hello", bytes_used=5, overflow=False),
+        )
+        self.assertEqual(
+            empty_eval.render("{{personality}}   Hello   {{description}}", field="scenario", max_bytes=4),
+            ExpandedText(text="Hell", bytes_used=4, overflow=True),
+        )
+        # Example turns retain literal label framing with an empty substitution.
+        self.assertEqual(
+            _render_example_block(
+                [{"speaker": "char", "content": "{{personality}}"}],
+                names,
+                max_bytes=64,
+                evaluator=empty_eval,
+            ),
+            ("Nova: ", utf8_byte_length("Nova: ")),
+        )
+
+        # Carry overflow from a clipped cached base when destination reaches its clipped end.
+        clipped_eval = CardMacroEvaluator.from_definition(
+            {"description": "🌟" * 10},
+            names,
+            base_max_bytes=10,  # Clips to 2 emojis (8 bytes) with overflow=True.
+        )
+        clipped_res = clipped_eval.render("{{description}}", field="lore", max_bytes=20)
+        self.assertEqual(clipped_res, ExpandedText(text="🌟🌟", bytes_used=8, overflow=True))
+
+        # 16 KiB whitespace-only base referenced 1,000 times: scanned once and within stated peak bound.
+        ws_base = " " * 16384
+        user_bytes = 64
+        base_cap = MAX_MESSAGE_BYTES - user_bytes
+        stated_peak_bound = (6 * base_cap) + 16384
+        ws_eval = CardMacroEvaluator.from_definition(
+            {"personality": ws_base, "scenario": "tail"},
+            names,
+            base_max_bytes=base_cap,
+        )
+        template_1000 = ("{{personality}}" * 1000) + "  done  "
+        orig_expand = CardMacroEvaluator._expand_base
+        scan_calls: list[str] = []
+
+        def _counting_expand(self_eval: CardMacroEvaluator, base_key: str) -> ExpandedText:
+            scan_calls.append(base_key)
+            return orig_expand(self_eval, base_key)
+
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        try:
+            with mock.patch.object(CardMacroEvaluator, "_expand_base", _counting_expand):
+                tracemalloc.reset_peak()
+                base_mem = tracemalloc.get_traced_memory()[0]
+                ws_res = ws_eval.render(template_1000, field="description", max_bytes=4)
+                peak_mem = tracemalloc.get_traced_memory()[1]
+            self.assertEqual(scan_calls, ["personality"])
+            self.assertEqual(ws_res, ExpandedText(text="done", bytes_used=4, overflow=False))
+            self.assertLess(peak_mem - base_mem, stated_peak_bound)
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+    def test_card_macro_evaluator_large_non_whitespace_base_memory_bound(self) -> None:
+        names = MacroNames(char="Nova", user="A" * 64)
+        user_bytes = 64
+        base_cap = MAX_MESSAGE_BYTES - user_bytes
+        six_base_bound = 6 * base_cap
+
+        # Case 1: 16 KiB non-whitespace base referenced 1,000 times stays within 6 * base_cap.
+        large_base = "X" * 16384
+        eval_16k = CardMacroEvaluator.from_definition(
+            {"personality": large_base},
+            names,
+            base_max_bytes=base_cap,
+        )
+        template_1000 = "{{personality}}" * 1000
+
+        # Case 2: base expanding past base_cap clips to base_cap once and stays within 6 * base_cap.
+        expanding_base = "{{user}}" * 2000  # 128,000 bytes if unbounded; capped at base_cap.
+        eval_clipped = CardMacroEvaluator.from_definition(
+            {"description": expanding_base},
+            names,
+            base_max_bytes=base_cap,
+        )
+        template_clipped = "{{description}}" * 1000
+
+        orig_expand = CardMacroEvaluator._expand_base
+        for label, evaluator, field_key, template, expected_prefix in (
+            ("16k_literal", eval_16k, "personality", template_1000, large_base),
+            ("clipped_24k", eval_clipped, "description", template_clipped, "A" * base_cap),
+        ):
+            with self.subTest(case=label):
+                scan_calls: list[str] = []
+
+                def _counting_expand(self_eval: CardMacroEvaluator, base_key: str) -> ExpandedText:
+                    scan_calls.append(base_key)
+                    return orig_expand(self_eval, base_key)
+
+                was_tracing = tracemalloc.is_tracing()
+                if not was_tracing:
+                    tracemalloc.start()
+                try:
+                    with mock.patch.object(CardMacroEvaluator, "_expand_base", _counting_expand):
+                        tracemalloc.reset_peak()
+                        base_mem = tracemalloc.get_traced_memory()[0]
+                        res = evaluator.render(template, field="scenario", max_bytes=base_cap)
+                        peak_mem = tracemalloc.get_traced_memory()[1]
+                    self.assertEqual(scan_calls, [field_key])
+                    self.assertTrue(res.overflow)
+                    self.assertEqual(res.bytes_used, base_cap)
+                    self.assertTrue(res.text.startswith(expected_prefix))
+                    self.assertLess(peak_mem - base_mem, six_base_bound)
+                finally:
+                    if not was_tracing:
+                        tracemalloc.stop()
+
+    def test_select_lore_and_render_example_block_without_evaluator_expand_names_only(self) -> None:
+        names = MacroNames(char="Nova", user="Alice")
+        mandatory = _build_mandatory_system_text("Nova")
+        lore_entries = [
+            _lore_entry(
+                keys=["ping"],
+                content="  Hello {{USER}} from {{Char}}: {{description}} {{personality}} {{original}}  ",
+                insertion_order=1,
+            )
+        ]
+        sel = select_lore(
+            lore_entries,
+            current_user_text="ping",
+            names=names,
+            mandatory_system=mandatory,
+            fields={},
+            user_content="ping",
+            context_tokens=DEFAULT_CONTEXT_TOKENS,
+        )
+        self.assertEqual(
+            sel.after_char,
+            ("Hello Alice from Nova: {{description}} {{personality}} {{original}}",),
+        )
+
+        rendered_example = _render_example_block(
+            [
+                {
+                    "speaker": "user",
+                    "content": "Ask {{Char}} about {{description}} and {{original}}",
+                },
+                {
+                    "speaker": "char",
+                    "content": "Hi {{USER}}, {{personality}} stays literal.",
+                },
+            ],
+            names,
+            max_bytes=256,
+        )
+        expected_example = (
+            "Alice: Ask Nova about {{description}} and {{original}}\n"
+            "Nova: Hi Alice, {{personality}} stays literal."
+        )
+        self.assertEqual(rendered_example, (expected_example, utf8_byte_length(expected_example)))
+
+    def test_original_macro_scoped_to_override_fields_and_mandatory_independent(self) -> None:
+        definition: dict[str, object] = {
+            "description": "Desc keeps {{original}} literal; prompt copy: {{charPrompt}}.",
+            "personality": "Pers keeps {{ORIGINAL}} literal.",
+            "scenario": "Scene keeps {{Original}} literal.",
+            "system_prompt": "{{original}}\nStay concise. Copy desc: {{description}}",
+            "post_history_instructions": "Brief reply. {{ORIGINAL}}",
+        }
+        names = MacroNames(char="Nova", user="Alice")
+        evaluator = CardMacroEvaluator.from_definition(definition, names)
+
+        # Override fields resolve direct {{original}} to empty text, while copied bases stay literal.
+        sys_res = evaluator.render(
+            str(definition["system_prompt"]),
+            field="system_prompt",
+            max_bytes=512,
+        )
+        self.assertEqual(
+            sys_res.text,
+            "Stay concise. Copy desc: Desc keeps {{original}} literal; prompt copy: {{charPrompt}}.",
+        )
+        self.assertFalse(sys_res.overflow)
+
+        reply_res = evaluator.render(
+            str(definition["post_history_instructions"]),
+            field="post_history_instructions",
+            max_bytes=512,
+        )
+        self.assertEqual(reply_res, ExpandedText(text="Brief reply.", bytes_used=12, overflow=False))
+
+        # Out-of-scope fields keep {{original}} literal, including inside a copied system_prompt base.
+        desc_res = evaluator.render(
+            str(definition["description"]),
+            field="description",
+            max_bytes=512,
+        )
+        self.assertEqual(
+            desc_res.text,
+            "Desc keeps {{original}} literal; prompt copy: {{original}}\nStay concise. Copy desc: {{description}}.",
+        )
+        for other_field in ("personality", "scenario", "lore", "example"):
+            res = evaluator.render("Keep {{original}} here", field=other_field, max_bytes=128)  # type: ignore[arg-type]
+            self.assertEqual(res.text, "Keep {{original}} here")
+
+        # Full prompt assembly under tight budget: {{original}}-only overrides omit empty optional
+        # sections while keeping the exact mandatory prefix independent.
+        tight_card = _make_card_record(
+            name="Nova",
+            system_prompt="  {{original}}  ",
+            post_history_instructions="{{ORIGINAL}}",
+            description="Keep {{original}} in description.",
+            personality="",
+            scenario="",
+            mes_example="",
+        )
+        tight_profile = ResolvedProfile(is_builtin=False, card=tight_card, card_id=tight_card.id)
+        for ctx_msgs, expected_instr in (
+            (0, CARD_APPLICATION_INSTRUCTION),
+            (3, CONTEXT_UNAVAILABLE_INSTRUCTION),
+        ):
+            with self.subTest(context_messages=ctx_msgs, budget="description_fits"):
+                assembled = assemble_prompt(
+                    profile=tight_profile,
+                    user_text="u" * 1300,
+                    author_name="Alice",
+                    context_tokens=MIN_CONTEXT_TOKENS,
+                    context_messages=ctx_msgs,
+                )
+                sys_text = assembled.messages[0].content
+                expected_mandatory = f"{expected_instr}\n\nAssistant: Nova"
+                self.assertTrue(sys_text.startswith(expected_mandatory))
+                self.assertNotIn("System guidance:", sys_text)
+                self.assertNotIn("Reply guidance:", sys_text)
+                self.assertNotIn("main_guidance", assembled.omitted_fields)
+                self.assertNotIn("reply_guidance", assembled.omitted_fields)
+                self.assertIn("Description:\nKeep {{original}} in description.", sys_text)
+                self.assertTrue(
+                    fits_two_message_budget(
+                        sys_text,
+                        assembled.messages[1].content,
+                        MIN_CONTEXT_TOKENS,
+                    )
+                )
+            with self.subTest(context_messages=ctx_msgs, budget="mandatory_only"):
+                ultra_tight = assemble_prompt(
+                    profile=tight_profile,
+                    user_text="u" * 1900,
+                    author_name="Alice",
+                    context_tokens=MIN_CONTEXT_TOKENS,
+                    context_messages=ctx_msgs,
+                )
+                self.assertEqual(
+                    ultra_tight.messages[0].content,
+                    f"{expected_instr}\n\nAssistant: Nova",
+                )
+                self.assertEqual(ultra_tight.omitted_fields, ("description",))
+                self.assertTrue(
+                    fits_two_message_budget(
+                        ultra_tight.messages[0].content,
+                        ultra_tight.messages[1].content,
+                        MIN_CONTEXT_TOKENS,
+                    )
+                )
+
+    def test_field_reference_reads_pre_fit_base_even_when_target_section_omitted(self) -> None:
+        # Scenario is omitted under tight budget at 2048, yet main_guidance referencing {{scenario}}
+        # still sees the pre-fit scenario value.
+        card = _make_card_record(
+            name="RefBot",
+            system_prompt="Scene summary: {{scenario}}.",
+            post_history_instructions="R" * 900,
+            description="D" * 900,
+            personality="P" * 400,
+            scenario="Moonlit roof",
+            mes_example="",
+        )
+        profile = ResolvedProfile(is_builtin=False, card=card, card_id=card.id)
+        assembled = assemble_prompt(
+            profile=profile,
+            user_text="hello",
+            author_name="Alex",
+            context_tokens=MIN_CONTEXT_TOKENS,
+        )
+        sys_text = assembled.messages[0].content
+        self.assertIn("System guidance:\nScene summary: Moonlit roof.", sys_text)
+        self.assertNotIn("Scenario:\n", sys_text)
+        self.assertIn("scenario", assembled.omitted_fields)
 
 
 class TestProfileResolution(unittest.TestCase):
@@ -397,7 +767,7 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
             f"{CARD_APPLICATION_INSTRUCTION}\n\n"
             "Assistant: Brass Librarian\n\n"
             "System guidance:\n"
-            "Stay grounded as Brass Librarian. Keep {{original}} literal.\n\n"
+            "Stay grounded as Brass Librarian. Keep  literal.\n\n"
             "Description:\n"
             "Keeper of the clockwork archive for Alice.\n\n"
             "Personality:\n"
@@ -911,6 +1281,104 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
                 max_bytes=no_macro_allowance,
             )
         )
+
+    def test_legacy_example_recovery_ordering_unchanged_json_and_overflow(self) -> None:
+        # Build a stored row directly with recognized, recoverable, and malformed raw blocks.
+        definition = {
+            "description": "Short desc.",
+            "personality": "",
+            "scenario": "",
+            "system_prompt": "",
+            "post_history_instructions": "",
+            "examples": [
+                [
+                    {"speaker": "user", "content": "Stored recognized first."},
+                    {"speaker": "char", "content": "Stored reply."},
+                ]
+            ],
+            "unrecognized_examples": [
+                "Narrator: still malformed raw block",
+                "<start>\n<USER>: Recovered first.\nExBot: Recovered reply.",
+                "<USER>: Recovered second.\n<BOT>: Recovered second reply.",
+            ],
+            "greetings": {"first_mes": "", "alternate_greetings": []},
+            "creator_metadata": {
+                "creator": "",
+                "character_version": "",
+                "creator_notes": "",
+                "tags": [],
+                "nickname": "",
+            },
+            "lore_entries": [],
+            "warnings": [],
+        }
+        original_json = json.dumps(definition, sort_keys=True)
+        card = CharacterCardRecord(
+            id=1,
+            name="ExBot",
+            source_spec="chara_card_v2",
+            normalizer_version=1,
+            definition=definition,
+            definition_json=original_json,
+            import_hash="legacy-recovery-card",
+            created_at="2026-12-08T00:00:00+00:00",
+            assignment_count=0,
+        )
+        profile = ResolvedProfile(is_builtin=False, card=card, card_id=1)
+        assembled = assemble_prompt(
+            profile=profile,
+            user_text="hello",
+            author_name="Sam",
+            context_tokens=DEFAULT_CONTEXT_TOKENS,
+        )
+        sys_text = assembled.messages[0].content
+        # Recognized stored blocks come before recovered legacy blocks in stored order.
+        idx_stored = sys_text.index("Sam: Stored recognized first.\nExBot: Stored reply.")
+        idx_rec1 = sys_text.index("Sam: Recovered first.\nExBot: Recovered reply.")
+        idx_rec2 = sys_text.index("Sam: Recovered second.\nExBot: Recovered second reply.")
+        self.assertLess(idx_stored, idx_rec1)
+        self.assertLess(idx_rec1, idx_rec2)
+        self.assertNotIn("Narrator: still malformed", sys_text)
+        self.assertEqual(assembled.admitted_examples, 3)
+        self.assertEqual(assembled.skipped_examples, 0)
+        # Stored definition and JSON remain untouched.
+        self.assertEqual(json.dumps(card.definition, sort_keys=True), original_json)
+        self.assertEqual(card.definition_json, original_json)
+
+        # Overflow in a recovered block's later turn drops the whole block and its successors.
+        long_emoji_user = "🌟" * 64  # 256 UTF-8 bytes
+        overflow_def = json.loads(original_json)
+        overflow_def["unrecognized_examples"] = [
+            "Narrator: still malformed raw block",
+            "<USER>: Opening turn fits.\nExBot: " + ("{{USER}}" * 6),
+            "<USER>: Tiny successor.\n<BOT>: Ok.",
+        ]
+        overflow_json = json.dumps(overflow_def, sort_keys=True)
+        overflow_card = CharacterCardRecord(
+            id=2,
+            name="ExBot",
+            source_spec="chara_card_v2",
+            normalizer_version=1,
+            definition=overflow_def,
+            definition_json=overflow_json,
+            import_hash="legacy-recovery-overflow",
+            created_at="2026-12-08T00:00:00+00:00",
+            assignment_count=0,
+        )
+        overflow_assembled = assemble_prompt(
+            profile=ResolvedProfile(is_builtin=False, card=overflow_card, card_id=2),
+            user_text="hello",
+            author_name=long_emoji_user,
+            context_tokens=MIN_CONTEXT_TOKENS,
+        )
+        ov_sys = overflow_assembled.messages[0].content
+        self.assertEqual(overflow_assembled.admitted_examples, 1)
+        # Effective list has 3 blocks (1 stored + 2 recovered); recovered block 0 overflowed, dropping it + successor.
+        self.assertEqual(overflow_assembled.skipped_examples, 2)
+        self.assertIn("Stored recognized first.", ov_sys)
+        self.assertNotIn("Opening turn fits.", ov_sys)
+        self.assertNotIn("Tiny successor.", ov_sys)
+        self.assertEqual(json.dumps(overflow_card.definition, sort_keys=True), overflow_json)
 
     def test_mandatory_system_reserve_within_512_bytes(self) -> None:
         emoji_name = "🦊" * 64  # 256 UTF-8 bytes
@@ -1463,7 +1931,7 @@ class TestEmbeddedLoreActivation(unittest.TestCase):
             f"{CONTEXT_AVAILABLE_INSTRUCTION}\n\n"
             "Assistant: Brass Librarian\n\n"
             "System guidance:\n"
-            "Stay grounded as Brass Librarian. Keep {{original}} literal.\n\n"
+            "Stay grounded as Brass Librarian. Keep  literal.\n\n"
             f"{BEFORE_LORE_SECTION_HEADER}\n"
             "Before earliest order.\n\n"
             "Before tied first for Alice.\n\n"
@@ -1662,6 +2130,242 @@ class TestEmbeddedLoreActivation(unittest.TestCase):
             ),
             (),
         )
+
+    def test_lore_key_name_templates_literal_matching_caps_and_selective_safety(self) -> None:
+        mandatory = _build_mandatory_system_text("Archivist")
+
+        def run(
+            entries: list[dict[str, object]],
+            user_text: str,
+            *,
+            names: MacroNames,
+            history: tuple[TranscriptRecord, ...] = (),
+            evaluator: CardMacroEvaluator | None = None,
+        ) -> tuple[str, ...]:
+            sel = select_lore(
+                entries,
+                current_user_text=user_text,
+                retained_history_newest_first=history,
+                names=names,
+                mandatory_system=mandatory,
+                fields={},
+                user_content=user_text,
+                context_tokens=DEFAULT_CONTEXT_TOKENS,
+                evaluator=evaluator,
+            )
+            return sel.after_char
+
+        # 1. Card name containing a macro ("A {{user}}") or regex lookalike ("/comet/i") matches
+        # only literally; syntax checks apply to the template, never the rendered value.
+        macro_name = MacroNames(char="A {{user}}", user="Alice")
+        literal_entries = [
+            _lore_entry(keys=["{{Char}}"], content="literal-name-hit", insertion_order=1),
+        ]
+        self.assertEqual(run(literal_entries, "Talk to A Alice now.", names=macro_name), ())
+        self.assertEqual(
+            run(literal_entries, "Talk to A {{user}} now.", names=macro_name),
+            ("literal-name-hit",),
+        )
+        regex_like_name = MacroNames(char="/comet/i", user="Alice")
+        self.assertEqual(
+            run(literal_entries, "Look at /comet/i literally.", names=regex_like_name),
+            ("literal-name-hit",),
+        )
+
+        # 2. Exact 128 UTF-8 bytes fits; 129 UTF-8 bytes overflows and rejects the whole entry.
+        exact_128 = "🌟" * 32  # 128 UTF-8 bytes
+        over_129 = exact_128 + "a"  # 129 UTF-8 bytes
+        self.assertEqual(utf8_byte_length(exact_128), 128)
+        self.assertEqual(utf8_byte_length(over_129), 129)
+        key_entries = [_lore_entry(keys=["{{USER}}"], content="user-key-hit", insertion_order=1)]
+        self.assertEqual(
+            run(key_entries, f"ping {exact_128} here", names=MacroNames(char="Bot", user=exact_128)),
+            ("user-key-hit",),
+        )
+        self.assertEqual(
+            run(key_entries, f"ping {over_129} here", names=MacroNames(char="Bot", user=over_129)),
+            (),
+        )
+
+        # 3. Blank output at the key helper is rejected cleanly.
+        self.assertIsNone(_render_lore_key("   ", MacroNames(char="Bot", user="Alice")))
+        self.assertIsNone(_render_lore_keys(("ok", "   "), MacroNames(char="Bot", user="Alice")))
+        self.assertIsNone(_render_lore_key("{{description}}", MacroNames(char="Bot", user="Alice")))
+        self.assertIsNone(_render_lore_key("/regex/i", MacroNames(char="Bot", user="Alice")))
+
+        # 4. Oversized secondary key under NOT_ANY MUST reject the whole entry (not activate it).
+        long_user = MacroNames(char="Bot", user="🌟" * 64)  # 256 UTF-8 bytes (> 128)
+        not_any_entry = [
+            _lore_entry(
+                keys=["trigger"],
+                secondary_keys=["{{user}}"],
+                selective=True,
+                selective_logic="NOT_ANY",
+                content="must-not-activate",
+                insertion_order=1,
+            )
+        ]
+        self.assertEqual(run(not_any_entry, "trigger without ban word", names=long_user), ())
+        # With a short user name, NOT_ANY activates normally when the secondary key is absent.
+        self.assertEqual(
+            run(not_any_entry, "trigger without ban word", names=MacroNames(char="Bot", user="Alice")),
+            ("must-not-activate",),
+        )
+
+        # 5. Constant entry with an overflowing key still loads (consults no keys).
+        const_entry = [
+            _lore_entry(
+                keys=["{{user}}"],
+                secondary_keys=["{{user}}"],
+                constant=True,
+                selective=True,
+                content="constant-still-loads",
+                insertion_order=1,
+            )
+        ]
+        self.assertEqual(run(const_entry, "anything", names=long_user), ("constant-still-loads",))
+
+        # 6. Non-selective entry whose secondary key overflows must not vanish (consults primary only).
+        non_selective_entry = [
+            _lore_entry(
+                keys=["{{char}}"],
+                secondary_keys=["{{user}}"],
+                selective=False,
+                content="non-selective-survives",
+                insertion_order=1,
+            )
+        ]
+        self.assertEqual(
+            run(non_selective_entry, "hello Bot", names=long_user),
+            ("non-selective-survives",),
+        )
+
+        # 7. Consulted keys are rendered once per entry per request, not once per scanned message.
+        import aibot.core.chat_prompt as cp_mod
+
+        multi_msg_entry = [
+            _lore_entry(
+                keys=["{{char}}"],
+                secondary_keys=["{{user}}"],
+                selective=True,
+                selective_logic="AND_ALL",
+                scan_depth=4,
+                content="multi-hit",
+                insertion_order=1,
+            )
+        ]
+        history = (
+            TranscriptRecord(source="member", speaker="Bob", text="no match one"),
+            TranscriptRecord(source="member", speaker="Cara", text="Alice mentions Bot"),
+            TranscriptRecord(source="member", speaker="Dan", text="no match three"),
+        )
+        with mock.patch.object(cp_mod, "expand_macros", wraps=cp_mod.expand_macros) as expand_spy:
+            res = run(
+                multi_msg_entry,
+                "opening message",
+                names=MacroNames(char="Bot", user="Alice"),
+                history=history,
+                evaluator=CardMacroEvaluator.from_definition({}, MacroNames(char="Bot", user="Alice")),
+            )
+        self.assertEqual(res, ("multi-hit",))
+        # 1 primary key + 1 secondary key rendered once each across 4 scanned messages.
+        self.assertEqual(expand_spy.call_count, 2)
+
+    def test_lore_unconsulted_keys_at_scan_depth_zero_and_empty_primary_keys(self) -> None:
+        import aibot.core.chat_prompt as cp_mod
+
+        raw_card = json.dumps(
+            {
+                "spec": "chara_card_v2",
+                "spec_version": "2.0",
+                "data": {
+                    "name": "Archivist",
+                    "description": "",
+                    "personality": "",
+                    "scenario": "",
+                    "first_mes": "",
+                    "mes_example": "",
+                    "character_book": {
+                        "entries": [
+                            {
+                                "keys": ["trigger"],
+                                "secondary_keys": ["{{user}}"],
+                                "content": "scan-depth-zero-entry",
+                                "enabled": True,
+                                "constant": False,
+                                "selective": True,
+                                "insertion_order": 10,
+                                "extensions": {
+                                    "scan_depth": 0,
+                                    "selectiveLogic": 2,  # NOT_ANY
+                                },
+                            },
+                            {
+                                "keys": [],
+                                "secondary_keys": ["{{user}}"],
+                                "content": "empty-primary-not-any",
+                                "enabled": True,
+                                "constant": False,
+                                "selective": True,
+                                "insertion_order": 20,
+                                "extensions": {
+                                    "scan_depth": 2,
+                                    "selectiveLogic": 2,  # NOT_ANY
+                                },
+                            },
+                            {
+                                "keys": [],
+                                "secondary_keys": ["{{user}}"],
+                                "content": "empty-primary-and-any",
+                                "enabled": True,
+                                "constant": False,
+                                "selective": True,
+                                "insertion_order": 30,
+                                "extensions": {
+                                    "scan_depth": 2,
+                                    "selectiveLogic": 0,  # AND_ANY
+                                },
+                            },
+                        ]
+                    },
+                },
+            }
+        ).encode("utf-8")
+        normalized = normalize_character_card(raw_card)
+        lore_entries = normalized.definition["lore_entries"]
+        self.assertEqual(len(lore_entries), 3)
+        self.assertEqual(lore_entries[0]["scan_depth"], 0)
+        self.assertEqual(lore_entries[0]["secondary_keys"], ["{{user}}"])
+        self.assertEqual(lore_entries[1]["keys"], [])
+        self.assertEqual(lore_entries[1]["secondary_keys"], ["{{user}}"])
+        self.assertEqual(lore_entries[2]["keys"], [])
+        self.assertEqual(lore_entries[2]["secondary_keys"], ["{{user}}"])
+
+        mandatory = _build_mandatory_system_text("Archivist")
+        for label, names, message_text in (
+            ("oversized_secondary", MacroNames(char="Archivist", user="🌟" * 64), "trigger"),
+            ("short_matching_secondary", MacroNames(char="Archivist", user="Alice"), "trigger Alice"),
+        ):
+            with self.subTest(case=label):
+                with (
+                    mock.patch.object(cp_mod, "_render_lore_key", wraps=cp_mod._render_lore_key) as key_spy,
+                    mock.patch.object(cp_mod, "expand_macros", wraps=cp_mod.expand_macros) as expand_spy,
+                ):
+                    sel = select_lore(
+                        lore_entries,
+                        current_user_text=message_text,
+                        names=names,
+                        mandatory_system=mandatory,
+                        fields={},
+                        user_content=message_text,
+                        context_tokens=DEFAULT_CONTEXT_TOKENS,
+                        evaluator=CardMacroEvaluator.from_definition(normalized.definition, names),
+                    )
+                self.assertEqual(sel.admitted, 0)
+                self.assertEqual(sel.before_char, ())
+                self.assertEqual(sel.after_char, ())
+                self.assertEqual(key_spy.call_count, 0)
+                self.assertEqual(expand_spy.call_count, 0)
 
     def test_scan_depths_clipped_current_dropped_ambient_and_framing_isolation(self) -> None:
         # 1. Scan depth 0, 1, 2 (default), 3, 4 including other members and bot prior text.
@@ -2122,7 +2826,18 @@ class TestFactoryPromptEquivalence(unittest.TestCase):
                 "warnings": ["Some historical import warning."],
             }
         )
+        # Unrecoverable raw example blocks remain ignored for factory equivalence.
         self.assertTrue(is_factory_prompt_definition("Assistant", metadata_rich))
+
+        # Recoverable legacy example blocks make an otherwise stock Assistant card active (not factory).
+        for recoverable_block in (
+            "<USER>: Hi\n<BOT>: Hello",
+            "<start>\n<user>: Question\nAssistant: Reply",
+        ):
+            with self.subTest(recoverable_block=recoverable_block):
+                recoverable_def = dict(metadata_rich)
+                recoverable_def["unrecognized_examples"] = ["stray raw line", recoverable_block]
+                self.assertFalse(is_factory_prompt_definition("Assistant", recoverable_def))
 
         # Non-matching names fail.
         for bad_name in ("assistant", "ASSISTANT", " Assistant ", "Guide", "", "   "):
