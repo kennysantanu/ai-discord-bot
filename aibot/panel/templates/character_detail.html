@@ -2,10 +2,10 @@
 {% block title %}{{ card.name }} | Characters | Bot Admin{% endblock %}
 {% block page_title %}Characters{% endblock %}
 {% block content %}
-<div class="page-header">
+<div class="page-header character-page-header">
   <div class="page-header-text">
-    <h1>{{ card.name }}</h1>
-    <p class="page-subtitle muted">Normalized character card details.</p>
+    <h1 class="character-page-title">{{ card.name }}</h1>
+    <p class="page-subtitle muted">Edit this character card and review its read-only metadata.</p>
   </div>
   <div class="page-header-actions">
     <a href="/characters" class="btn btn-secondary">Back to characters</a>
@@ -20,19 +20,7 @@
 <div class="alert alert-error" role="alert">{{ error }}</div>
 {% endif %}
 
-{% if card.warnings %}
-<section class="card" aria-labelledby="character-warnings-heading" data-character-warnings>
-  <h2 id="character-warnings-heading" class="card-heading">Compatibility &amp; import warnings</h2>
-  <div class="alert alert-warn" role="status">
-    <strong>Compatibility warning:</strong> Some fields, version features, placeholders, or lorebook entries in this card were adapted or skipped during import.
-  </div>
-  <ul class="character-warning-list">
-    {% for warning in card.warnings %}
-    <li>{{ warning }}</li>
-    {% endfor %}
-  </ul>
-</section>
-{% endif %}
+{% include "_character_editor_form.html" %}
 
 <section class="card" aria-labelledby="character-overview-heading" data-character-overview>
   <h2 id="character-overview-heading" class="card-heading">Overview</h2>
@@ -60,65 +48,34 @@
     </div>
     {% endif %}
   </dl>
+  <p class="help character-meta-note">
+    {% if card.has_upload_hash %}Reuploading the original import file opens this card and preserves saved edits. {% endif %}A card whose name is <code>Assistant</code> with blank prompt fields, no active examples, and no lore uses the stock prompt output.
+  </p>
 </section>
 
-<section class="card" aria-labelledby="character-prompts-heading" data-character-prompts>
-  <h2 id="character-prompts-heading" class="card-heading">Prompt fields</h2>
-
-  <div class="character-field-block">
-    <h3>Description</h3>
-    {% if card.description %}
-    <pre class="character-pre">{{ card.description }}</pre>
-    {% else %}
-    <p class="muted">None</p>
-    {% endif %}
+{% if card.warnings %}
+<section class="card" aria-labelledby="character-warnings-heading" data-character-warnings>
+  <h2 id="character-warnings-heading" class="card-heading">Compatibility &amp; import warnings</h2>
+  <div class="alert alert-warn" role="status">
+    <strong>Compatibility warning:</strong> Some fields, version features, placeholders, or lorebook entries in this card were adapted or skipped during import.
   </div>
+  <ul class="character-warning-list">
+    {% for warning in card.warnings %}
+    <li>{{ warning }}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
 
-  <div class="character-field-block">
-    <h3>Personality</h3>
-    {% if card.personality %}
-    <pre class="character-pre">{{ card.personality }}</pre>
-    {% else %}
-    <p class="muted">None</p>
-    {% endif %}
-  </div>
-
-  <div class="character-field-block">
-    <h3>Scenario</h3>
-    {% if card.scenario %}
-    <pre class="character-pre">{{ card.scenario }}</pre>
-    {% else %}
-    <p class="muted">None</p>
-    {% endif %}
-  </div>
-
-  <div class="character-field-block">
-    <h3>System prompt</h3>
-    {% if card.system_prompt %}
-    <pre class="character-pre">{{ card.system_prompt }}</pre>
-    {% else %}
-    <p class="muted">None</p>
-    {% endif %}
-  </div>
-
-  <div class="character-field-block">
-    <h3>Post-history instructions</h3>
-    {% if card.post_history_instructions %}
-    <pre class="character-pre">{{ card.post_history_instructions }}</pre>
-    {% else %}
-    <p class="muted">None</p>
-    {% endif %}
-  </div>
-
+{% if card.greetings.first_mes or card.greetings.alternate_greetings %}
+<section class="card" aria-labelledby="character-greetings-heading" data-character-greetings>
+  <h2 id="character-greetings-heading" class="card-heading">Imported greetings (read-only)</h2>
+  {% if card.greetings.first_mes %}
   <div class="character-field-block">
     <h3>First message</h3>
-    {% if card.greetings.first_mes %}
     <pre class="character-pre">{{ card.greetings.first_mes }}</pre>
-    {% else %}
-    <p class="muted">None</p>
-    {% endif %}
   </div>
-
+  {% endif %}
   {% if card.greetings.alternate_greetings %}
   <div class="character-field-block">
     <h3>Alternate greetings ({{ card.greetings.alternate_greetings | length }})</h3>
@@ -130,10 +87,11 @@
   </div>
   {% endif %}
 </section>
+{% endif %}
 
 {% if card.has_creator_metadata %}
 <section class="card" aria-labelledby="character-creator-heading" data-character-creator>
-  <h2 id="character-creator-heading" class="card-heading">Creator metadata</h2>
+  <h2 id="character-creator-heading" class="card-heading">Creator metadata (read-only)</h2>
   <dl class="character-meta-grid">
     {% if card.creator_metadata.creator %}
     <div class="character-meta-item">
@@ -173,40 +131,17 @@
 </section>
 {% endif %}
 
-<section class="card" aria-labelledby="character-examples-heading" data-character-examples>
-  <h2 id="character-examples-heading" class="card-heading">Examples ({{ card.examples | length }})</h2>
-  {% if card.examples %}
-    {% for block in card.examples %}
-    <div class="character-example-block">
-      <div class="character-badge-row">
-        <span class="badge badge-disabled">block {{ loop.index }}</span>
-      </div>
-      {% for turn in block %}
-      <div class="character-example-turn">
-        <div class="character-badge-row">
-          <span class="badge {{ 'badge-ok' if turn.speaker == 'char' else 'badge-disabled' }}">{{ turn.speaker }}</span>
-        </div>
-        <pre>{{ turn.content }}</pre>
-      </div>
-      {% endfor %}
-    </div>
-    {% endfor %}
-  {% else %}
-  <p class="muted">No recognized example dialogue blocks.</p>
-  {% endif %}
-
-  {% if card.unrecognized_examples %}
-  <div class="character-field-block character-subsection">
-    <h3>Unrecognized example blocks ({{ card.unrecognized_examples | length }})</h3>
-    <p class="help">These blocks did not match the supported turn format and are stored for inspection only.</p>
-    {% for raw_block in card.unrecognized_examples %}
-    <div class="character-example-block">
-      <pre>{{ raw_block }}</pre>
-    </div>
-    {% endfor %}
+{% if card.unrecognized_examples %}
+<section class="card" aria-labelledby="character-unrecognized-examples-heading" data-character-unrecognized-examples>
+  <h2 id="character-unrecognized-examples-heading" class="card-heading">Unrecognized example blocks ({{ card.unrecognized_examples | length }})</h2>
+  <p class="help">These imported blocks did not match the supported turn format and are stored read-only for inspection.</p>
+  {% for raw_block in card.unrecognized_examples %}
+  <div class="character-example-block">
+    <pre>{{ raw_block }}</pre>
   </div>
-  {% endif %}
+  {% endfor %}
 </section>
+{% endif %}
 
 <section class="card" aria-labelledby="character-lore-heading" data-character-lore>
   <h2 id="character-lore-heading" class="card-heading">Normalized lore ({{ card.lore_entries | length }})</h2>

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}New character | Characters | Bot Admin{% endblock %}
+{% block page_title %}Characters{% endblock %}
+{% block content %}
+<div class="page-header character-page-header">
+  <div class="page-header-text">
+    <h1 class="character-page-title">New character</h1>
+    <p class="page-subtitle muted">Create an unassigned custom character card in the local catalog. New custom cards start with empty lore, greetings, and metadata.</p>
+  </div>
+  <div class="page-header-actions">
+    <a href="/characters" class="btn btn-secondary">Back to characters</a>
+  </div>
+</div>
+
+{% if error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+{% include "_character_editor_form.html" %}
+{% endblock %}

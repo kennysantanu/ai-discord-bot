@@ -1,9 +1,10 @@
 # Chat backlog
 
-These features are outside mention chat v1:
+These features remain deferred:
 
 - Slash chat commands.
-- Conversation history and configurable persona instructions for chat.
+- Persistent cross-restart conversation memory and stored user personas.
+- Character card cloning, version history, inline lore editing, and bulk reassignment.
 - Streaming and multi-message replies.
-- Cards, embeds, and search.
+- Rich embeds and search.
 - Tools, attachment processing, and retrieval.

@@ -12,7 +12,8 @@ import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
+from urllib.parse import urlencode
 import zlib
 
 try:
@@ -25,6 +26,7 @@ except ModuleNotFoundError:
 
 from aibot.core.character_cards import (
     BUILTIN_DEFAULT_CATALOG_KEY,
+    MAX_TEXT_FIELD_BYTES,
     MAX_UPLOAD_BYTES,
     PNG_SIGNATURE,
     get_character_card,
@@ -32,6 +34,7 @@ from aibot.core.character_cards import (
     import_character_card,
     is_upload_import_hash,
     list_character_cards,
+    serialize_examples_for_editor,
 )
 from aibot.core.chat_settings import load_chat_settings_row
 from aibot.core.config import Config, Secret
@@ -350,7 +353,10 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         ) as anon:
             for method, path, kwargs in (
                 (anon.get, "/characters", {}),
+                (anon.get, "/characters/new", {}),
+                (anon.post, "/characters/new", {"data": {}}),
                 (anon.get, f"/characters/{main_imported_id}", {}),
+                (anon.post, f"/characters/{main_imported_id}", {"data": {}}),
                 (
                     anon.post,
                     "/characters/import",
@@ -377,10 +383,22 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                 transport=httpx.ASGITransport(app=fresh_app),
                 base_url="http://test",
             ) as fresh_client:
-                for path in ("/characters", f"/characters/{fresh_imported_id}"):
+                for path in ("/characters", "/characters/new", f"/characters/{fresh_imported_id}"):
                     r = await fresh_client.get(path, follow_redirects=False)
                     self.assertEqual(r.status_code, 303)
                     self.assertEqual(r.headers["location"], "/setup")
+                r_new_post = await fresh_client.post(
+                    "/characters/new",
+                    data={},
+                    follow_redirects=False,
+                )
+                self.assertEqual(r_new_post.status_code, 403)
+                r_edit_post = await fresh_client.post(
+                    f"/characters/{fresh_imported_id}",
+                    data={},
+                    follow_redirects=False,
+                )
+                self.assertEqual(r_edit_post.status_code, 403)
                 r_imp = await fresh_client.post(
                     "/characters/import",
                     files={"file": ("card.json", _json_bytes(_v1_card()), "application/json")},
@@ -419,14 +437,19 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         resp_non_mp = await self.client.post("/characters/import", data={})
         self.assertEqual(resp_non_mp.status_code, 403)
 
-        # Missing and wrong CSRF on delete.
-        for label, payload in (
-            ("missing", {}),
-            ("wrong", {"csrf_token": "0" * 32}),
+        # Missing and wrong CSRF on create, edit, and delete.
+        for endpoint, path in (
+            ("create", "/characters/new"),
+            ("edit", f"/characters/{card_id}"),
+            ("delete", f"/characters/{card_id}/delete"),
         ):
-            with self.subTest(endpoint="delete", case=label):
-                resp = await self.client.post(f"/characters/{card_id}/delete", data=payload)
-                self.assertEqual(resp.status_code, 403)
+            for label, payload in (
+                ("missing", {"revision": "0", "name": "Blocked"}),
+                ("wrong", {"csrf_token": "0" * 32, "revision": "0", "name": "Blocked"}),
+            ):
+                with self.subTest(endpoint=endpoint, case=label):
+                    resp = await self.client.post(path, data=payload)
+                    self.assertEqual(resp.status_code, 403)
 
         # Catalog unchanged and csrf.rejected audit rows written.
         self.assertEqual(len(self._imported_cards()), 1)
@@ -435,7 +458,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         csrf_audits = self.conn.execute(
             "SELECT COUNT(*) FROM audit_log WHERE action = 'csrf.rejected'"
         ).fetchone()[0]
-        self.assertEqual(csrf_audits, 5)
+        self.assertEqual(csrf_audits, 9)
         self.provider.probe.assert_not_awaited()
 
     async def test_valid_v1_json_v2_png_and_v3_json_imports_and_navigation(self) -> None:
@@ -663,6 +686,95 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("alert-error", page.text)
         self.assertEqual(len(self._imported_cards()), 1)
         self.assertEqual(len(list_character_cards(self.conn)), 2)
+
+        # Edit the imported card, then reupload the original file: redirects to same ID and preserves the saved edit.
+        rev_before_edit = self._current_revision()
+        edited = await self.client.post(
+            f"/characters/{card_id}",
+            data={
+                "csrf_token": self.csrf,
+                "revision": str(rev_before_edit),
+                "name": "Duplicate Fixture Edited",
+                "description": "Local edited description preserved across reimport.",
+                "personality": "Edited personality.",
+                "scenario": "Edited scenario.",
+                "system_prompt": "Edited system guidance.",
+                "post_history_instructions": "Edited reply guidance.",
+                "examples": "{{user}}: Ping\n{{char}}: Pong edited",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(edited.status_code, 303, edited.text)
+        self.assertEqual(edited.headers["location"], f"/characters/{card_id}?notice=saved")
+
+        reupload = await self._import_upload(_json_bytes(card), filename="reupload.json")
+        self.assertEqual(reupload.status_code, 303)
+        self.assertEqual(reupload.headers["location"], f"/characters/{card_id}?notice=duplicate")
+        after_reupload = get_character_card(self.conn, card_id)
+        assert after_reupload is not None
+        self.assertEqual(after_reupload.name, "Duplicate Fixture Edited")
+        self.assertEqual(
+            after_reupload.definition["description"],
+            "Local edited description preserved across reimport.",
+        )
+        self.assertEqual(len(self._imported_cards()), 1)
+
+        # Seeded card: edit seed first, then submit a valid matching upload twice through /characters/import.
+        seed = self._seed_card()
+        seed_edit_rev = self._current_revision()
+        seed_edited = await self.client.post(
+            f"/characters/{seed.id}",
+            data={
+                "csrf_token": self.csrf,
+                "revision": str(seed_edit_rev),
+                "name": "Assistant",
+                "description": "Seed custom guidance stays intact.",
+                "personality": "",
+                "scenario": "",
+                "system_prompt": "",
+                "post_history_instructions": "",
+                "examples": "",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(seed_edited.status_code, 303, seed_edited.text)
+        seed_before_uploads = get_character_card(self.conn, seed.id)
+        assert seed_before_uploads is not None
+        self.assertEqual(seed_before_uploads.assignment_count, 1)
+
+        matching_seed_upload = _json_bytes(
+            {
+                "name": "Assistant",
+                "description": "",
+                "personality": "",
+                "scenario": "",
+                "first_mes": "",
+                "mes_example": "",
+            }
+        )
+        seed_up1 = await self._import_upload(matching_seed_upload, filename="assistant-1.json")
+        self.assertEqual(seed_up1.status_code, 303)
+        self.assertRegex(seed_up1.headers["location"], r"^/characters/\d+\?notice=imported$")
+        uploaded_seed_id = int(seed_up1.headers["location"].split("/characters/", 1)[1].split("?", 1)[0])
+        self.assertNotEqual(uploaded_seed_id, seed.id)
+        uploaded_seed_row = get_character_card(self.conn, uploaded_seed_id)
+        assert uploaded_seed_row is not None
+        self.assertTrue(is_upload_import_hash(uploaded_seed_row.import_hash))
+
+        seed_up2 = await self._import_upload(matching_seed_upload, filename="assistant-2.json")
+        self.assertEqual(seed_up2.status_code, 303)
+        self.assertEqual(
+            seed_up2.headers["location"],
+            f"/characters/{uploaded_seed_id}?notice=duplicate",
+        )
+
+        # Both uploads preserve the seed's saved definition, catalog key, and assignments.
+        seed_after_uploads = get_character_card(self.conn, seed.id)
+        assert seed_after_uploads is not None
+        self.assertEqual(seed_after_uploads.import_hash, BUILTIN_DEFAULT_CATALOG_KEY)
+        self.assertEqual(seed_after_uploads.definition, seed_before_uploads.definition)
+        self.assertEqual(seed_after_uploads.assignment_count, 1)
+        self.assertEqual(load_chat_settings_row(self.conn).default_character_id, seed.id)
 
     async def test_invalid_uploads_rejected_without_500(self) -> None:
         # 1. Unsupported spec family.
@@ -1257,15 +1369,515 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.assertIn("probability: 100%", detail.text)
         self.assertIn("case sensitive", detail.text)
         self.assertIn("whole words", detail.text)
-        # Detail page contains only the layout logout form and card delete form (no new controls).
+        # Detail page contains the layout logout form, the card editor form, and the card delete form.
+        # Lore metadata remains read-only with zero controls inside data-character-lore.
         card_id = next(c.id for c in list_character_cards(self.conn) if c.name == "Lore Metadata Viewer")
         dom = _inspect(detail.text)
         self.assertFalse(dom.has_inline_script)
         self.assertEqual(
             [f["attrs"].get("action") for f in dom.forms],
-            ["/logout", f"/characters/{card_id}/delete"],
+            ["/logout", f"/characters/{card_id}", f"/characters/{card_id}/delete"],
         )
-        self.assertTrue(dom.forms[1]["inside_confirm_disclosure"])
+        self.assertTrue(dom.forms[2]["inside_confirm_disclosure"])
+        lore_start = detail.text.index("data-character-lore")
+        lore_end = detail.text.index("data-character-delete", lore_start)
+        lore_html = detail.text[lore_start:lore_end]
+        for forbidden_control in ("<form", "<input", "<textarea", "<select", "<button"):
+            self.assertNotIn(forbidden_control, lore_html)
+
+    async def test_route_declaration_order_and_catalog_new_button(self) -> None:
+        character_routes = [
+            (method, route.path)
+            for route in self.app.routes
+            if hasattr(route, "path") and hasattr(route, "methods") and route.path.startswith("/characters")
+            for method in sorted(m for m in route.methods if m in ("GET", "POST"))
+        ]
+        self.assertEqual(
+            character_routes,
+            [
+                ("GET", "/characters"),
+                ("GET", "/characters/new"),
+                ("POST", "/characters/new"),
+                ("POST", "/characters/import"),
+                ("GET", "/characters/{card_id}"),
+                ("POST", "/characters/{card_id}"),
+                ("POST", "/characters/{card_id}/delete"),
+            ],
+        )
+
+        list_resp = await self.client.get("/characters")
+        self.assertEqual(list_resp.status_code, 200)
+        self.assertIn('href="/characters/new"', list_resp.text)
+        self.assertIn("New character", list_resp.text)
+
+        new_resp = await self.client.get("/characters/new")
+        self.assertEqual(new_resp.status_code, 200)
+        self.assertEqual(new_resp.headers["cache-control"], "no-store")
+        self.assertIn("New character", new_resp.text)
+        self.assertIn('action="/characters/new"', new_resp.text)
+        self.assertIn("share the request budget", new_resp.text)
+        self.assertIn("{{user}}:", new_resp.text)
+        self.assertIn("{{char}}:", new_resp.text)
+        self.assertIn("&lt;START&gt;", new_resp.text)
+
+    async def test_create_edit_validation_422_escaped_redisplay_stale_409_and_zero_secret_access(
+        self,
+    ) -> None:
+        # Ensure chat is off, provider settings are incomplete, and encryption key reads would fail if touched.
+        before_settings = load_chat_settings_row(self.conn)
+        self.assertFalse(before_settings.enabled)
+        self.assertIsNone(before_settings.base_url)
+        self.assertIsNone(before_settings.model)
+
+        with patch(
+            "aibot.core.chat_settings._load_fernet",
+            side_effect=AssertionError("character routes must never read encryption key"),
+        ):
+            # 1. Invalid create fields return 422 with linked error summary, inline errors, and escaped redisplay.
+            rev0 = self._current_revision()
+            invalid_create = await self.client.post(
+                "/characters/new",
+                data={
+                    "csrf_token": self.csrf,
+                    "revision": str(rev0),
+                    "name": "Bad\x07<script>alert(1)</script>",
+                    "description": "a" * (MAX_TEXT_FIELD_BYTES + 1),
+                    "personality": '<img src=x onerror="p()">',
+                    "scenario": "\nLeading line preserved",
+                    "system_prompt": "<b>sys</b>",
+                    "post_history_instructions": "<i>post</i>",
+                    "examples": "not a valid speaker line",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(invalid_create.status_code, 422)
+            self.assertIn("data-error-summary", invalid_create.text)
+            self.assertIn('href="#character-name"', invalid_create.text)
+            self.assertIn('href="#character-description"', invalid_create.text)
+            self.assertIn('href="#character-examples"', invalid_create.text)
+            self.assertIn('id="character-name-error"', invalid_create.text)
+            self.assertIn('id="character-description-error"', invalid_create.text)
+            self.assertIn('id="character-examples-error"', invalid_create.text)
+            self.assertIn('aria-invalid="true"', invalid_create.text)
+            self.assertIn(
+                'aria-describedby="character-name-error character-name-help"',
+                invalid_create.text,
+            )
+            # Escaped redisplay without raw HTML or double-escaping.
+            self.assertNotIn("<script>alert(1)</script>", invalid_create.text)
+            self.assertNotIn('<img src=x onerror="p()">', invalid_create.text)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", invalid_create.text)
+            self.assertIn("&lt;img src=x onerror=&#34;p()&#34;&gt;", invalid_create.text)
+            self.assertNotIn("&amp;lt;script&amp;gt;", invalid_create.text)
+            # Leading newline preserved via render_textarea_value (extra leading newline emitted).
+            self.assertIn(">\n\nLeading line preserved</textarea>", invalid_create.text)
+            self.assertEqual(self._current_revision(), rev0)
+
+            # 2. Malformed form structure (missing/extra/duplicate/non-string field, invalid revision) returns 400.
+            valid_create_items = [
+                ("csrf_token", self.csrf),
+                ("revision", str(rev0)),
+                ("name", "Ok"),
+                ("description", ""),
+                ("personality", ""),
+                ("scenario", ""),
+                ("system_prompt", ""),
+                ("post_history_instructions", ""),
+                ("examples", ""),
+            ]
+            for bad_items in (
+                [pair for pair in valid_create_items if pair[0] != "description"],
+                [*valid_create_items, ("extra", "1")],
+                [*valid_create_items, ("name", "B")],
+                [
+                    (k, "nope" if k == "revision" else v)
+                    for k, v in valid_create_items
+                ],
+                [
+                    (k, "-1" if k == "revision" else v)
+                    for k, v in valid_create_items
+                ],
+            ):
+                bad_resp = await self.client.post(
+                    "/characters/new",
+                    content=urlencode(bad_items).encode("utf-8"),
+                    headers={"content-type": "application/x-www-form-urlencoded"},
+                )
+                self.assertEqual(bad_resp.status_code, 400, bad_items)
+                self.assertIn("Invalid character submission. Reload and try again.", bad_resp.text)
+            non_string_create = await self.client.post(
+                "/characters/new",
+                data={
+                    "csrf_token": self.csrf,
+                    "revision": str(rev0),
+                    "name": "Ok",
+                    "personality": "",
+                    "scenario": "",
+                    "system_prompt": "",
+                    "post_history_instructions": "",
+                    "examples": "",
+                },
+                files={"description": ("desc.txt", b"not a string", "text/plain")},
+                follow_redirects=False,
+            )
+            self.assertEqual(non_string_create.status_code, 400)
+            self.assertIn("Invalid character submission. Reload and try again.", non_string_create.text)
+            self.assertEqual(self._current_revision(), rev0)
+
+            # 3. Valid custom creation redirects 303 to detail with unassigned card, empty lore/metadata, and redacted audit.
+            secret_prompt = "PRIVATE_CUSTOM_PROMPT_TEXT"
+            secret_example = "{{user}}: PRIVATE_EXAMPLE_Q\n{{char}}: PRIVATE_EXAMPLE_A"
+            created = await self.client.post(
+                "/characters/new",
+                data={
+                    "csrf_token": self.csrf,
+                    "revision": str(rev0),
+                    "name": "Custom Guide",
+                    "description": "\nFirst line with leading break.",
+                    "personality": "Steady and clear.",
+                    "scenario": "Workshop desk.",
+                    "system_prompt": secret_prompt,
+                    "post_history_instructions": "Be concise.",
+                    "examples": secret_example,
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(created.status_code, 303, created.text)
+            self.assertRegex(created.headers["location"], r"^/characters/\d+\?notice=created$")
+            custom_id = int(created.headers["location"].split("/characters/", 1)[1].split("?", 1)[0])
+            self.assertEqual(self._current_revision(), rev0 + 1)
+
+            detail = await self.client.get(created.headers["location"])
+            self.assertEqual(detail.status_code, 200)
+            self.assertIn("Character card created.", detail.text)
+            self.assertIn("Custom Guide", detail.text)
+            self.assertIn("<code>custom</code>", detail.text)
+            self.assertIn("No normalized lore entries.", detail.text)
+            self.assertNotIn("Original import hash", detail.text)
+            self.assertNotIn("data-character-warnings", detail.text)
+            self.assertNotIn("data-character-greetings", detail.text)
+            self.assertNotIn("data-character-creator", detail.text)
+            self.assertIn(">\n\nFirst line with leading break.</textarea>", detail.text)
+
+            create_audit = self.conn.execute(
+                "SELECT action, target, change_json FROM audit_log "
+                "WHERE action = 'character.card.create' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            assert create_audit is not None
+            self.assertEqual(create_audit["target"], f"character_card:{custom_id}")
+            audit_payload_text = str(create_audit["change_json"])
+            for sensitive in ("Custom Guide", secret_prompt, "PRIVATE_EXAMPLE_Q", "PRIVATE_EXAMPLE_A"):
+                self.assertNotIn(sensitive, audit_payload_text)
+            audit_data = json.loads(audit_payload_text)
+            self.assertEqual(audit_data["card_id"], custom_id)
+            self.assertEqual(audit_data["kind"], "custom")
+            self.assertEqual(audit_data["revision"], rev0 + 1)
+
+            # 4. Stale create returns 409 and preserves draft for copying with link to /characters/new.
+            stale_create = await self.client.post(
+                "/characters/new",
+                data={
+                    "csrf_token": self.csrf,
+                    "revision": str(rev0),
+                    "name": "Stale Custom Draft",
+                    "description": "Keep this draft visible for copy.",
+                    "personality": "",
+                    "scenario": "",
+                    "system_prompt": "",
+                    "post_history_instructions": "",
+                    "examples": "",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(stale_create.status_code, 409)
+            self.assertIn("data-stale-conflict", stale_create.text)
+            self.assertIn("Stale Custom Draft", stale_create.text)
+            self.assertIn("Keep this draft visible for copy.", stale_create.text)
+            self.assertIn('href="/characters/new"', stale_create.text)
+            self.assertIn(f'name="revision" value="{rev0}"', stale_create.text)
+
+            # 5. Normalized no-op edit with current revision succeeds without bumping revision or writing update audit.
+            rev_after_create = self._current_revision()
+            custom_card = get_character_card(self.conn, custom_id)
+            assert custom_card is not None
+            noop_edit = await self.client.post(
+                f"/characters/{custom_id}",
+                data={
+                    "csrf_token": self.csrf,
+                    "revision": str(rev_after_create),
+                    "name": "  Custom Guide  ",
+                    "description": "\r\nFirst line with leading break.",
+                    "personality": "Steady and clear.",
+                    "scenario": "Workshop desk.",
+                    "system_prompt": secret_prompt,
+                    "post_history_instructions": "Be concise.",
+                    "examples": serialize_examples_for_editor(custom_card.definition["examples"]),
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(noop_edit.status_code, 303)
+            self.assertEqual(noop_edit.headers["location"], f"/characters/{custom_id}?notice=unchanged")
+            self.assertEqual(self._current_revision(), rev_after_create)
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'character.card.update'"
+                ).fetchone()[0],
+                0,
+            )
+
+            # 6. Edit validation failure -> 422, retains draft, does not bump revision.
+            bad_edit = await self.client.post(
+                f"/characters/{custom_id}",
+                data={
+                    "csrf_token": self.csrf,
+                    "revision": str(rev_after_create),
+                    "name": "   ",
+                    "description": "<script>kept_draft()</script>",
+                    "personality": "",
+                    "scenario": "",
+                    "system_prompt": "",
+                    "post_history_instructions": "",
+                    "examples": "{{user}}: valid\n<START>\nmalformed block",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(bad_edit.status_code, 422)
+            self.assertIn("data-error-summary", bad_edit.text)
+            self.assertIn('href="#character-name"', bad_edit.text)
+            self.assertIn('href="#character-examples"', bad_edit.text)
+            self.assertNotIn("<script>kept_draft()</script>", bad_edit.text)
+            self.assertIn("&lt;script&gt;kept_draft()&lt;/script&gt;", bad_edit.text)
+            self.assertEqual(self._current_revision(), rev_after_create)
+
+            # 7. Valid edit -> 303 saved, bumps revision, metadata-only audit, then stale edit -> 409.
+            updated = await self.client.post(
+                f"/characters/{custom_id}",
+                data={
+                    "csrf_token": self.csrf,
+                    "revision": str(rev_after_create),
+                    "name": "Custom Guide Revised",
+                    "description": "Updated description text.",
+                    "personality": "Steady and clear.",
+                    "scenario": "Workshop desk.",
+                    "system_prompt": "UPDATED_SECRET_SYSTEM_PROMPT",
+                    "post_history_instructions": "Be concise.",
+                    "examples": "",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(updated.status_code, 303)
+            self.assertEqual(updated.headers["location"], f"/characters/{custom_id}?notice=saved")
+            self.assertEqual(self._current_revision(), rev_after_create + 1)
+            reloaded_custom = get_character_card(self.conn, custom_id)
+            assert reloaded_custom is not None
+            self.assertEqual(reloaded_custom.name, "Custom Guide Revised")
+            self.assertEqual(reloaded_custom.definition["examples"], [])
+
+            update_audit = self.conn.execute(
+                "SELECT change_json FROM audit_log WHERE action = 'character.card.update' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            assert update_audit is not None
+            self.assertNotIn("Custom Guide Revised", update_audit["change_json"])
+            self.assertNotIn("UPDATED_SECRET_SYSTEM_PROMPT", update_audit["change_json"])
+
+            stale_edit = await self.client.post(
+                f"/characters/{custom_id}",
+                data={
+                    "csrf_token": self.csrf,
+                    "revision": str(rev_after_create),
+                    "name": "Other Tab Draft <tag>",
+                    "description": "Unsaved draft text to copy.",
+                    "personality": "",
+                    "scenario": "",
+                    "system_prompt": "",
+                    "post_history_instructions": "",
+                    "examples": "",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(stale_edit.status_code, 409)
+            self.assertIn("data-stale-conflict", stale_edit.text)
+            self.assertIn("Other Tab Draft &lt;tag&gt;", stale_edit.text)
+            self.assertIn("Unsaved draft text to copy.", stale_edit.text)
+            self.assertIn(f'href="/characters/{custom_id}"', stale_edit.text)
+            self.assertIn(f'name="revision" value="{rev_after_create}"', stale_edit.text)
+
+            # 8. Missing card with current revision -> 404.
+            missing_edit = await self.client.post(
+                "/characters/999999",
+                data={
+                    "csrf_token": self.csrf,
+                    "revision": str(self._current_revision()),
+                    "name": "Missing",
+                    "description": "",
+                    "personality": "",
+                    "scenario": "",
+                    "system_prompt": "",
+                    "post_history_instructions": "",
+                    "examples": "",
+                },
+                follow_redirects=False,
+            )
+            self.assertEqual(missing_edit.status_code, 404)
+
+        self.provider.probe.assert_not_awaited()
+
+    async def test_incomplete_edit_missing_description_returns_400_and_preserves_definition(self) -> None:
+        imp = await self._import_upload(_json_bytes(_v1_card(name="Complete Card")))
+        self.assertEqual(imp.status_code, 303)
+        card_id = int(imp.headers["location"].split("/characters/", 1)[1].split("?", 1)[0])
+
+        before = get_character_card(self.conn, card_id)
+        assert before is not None
+        self.assertTrue(before.definition["description"])
+        rev_before = self._current_revision()
+
+        resp = await self.client.post(
+            f"/characters/{card_id}",
+            data={
+                "csrf_token": self.csrf,
+                "revision": str(rev_before),
+                "name": "Should Not Save",
+                "personality": "Changed personality",
+                "scenario": "Changed scenario",
+                "system_prompt": "Changed system prompt",
+                "post_history_instructions": "Changed post history",
+                "examples": "",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Invalid character submission. Reload and try again.", resp.text)
+        self.assertEqual(self._current_revision(), rev_before)
+
+        after = get_character_card(self.conn, card_id)
+        assert after is not None
+        self.assertEqual(after.name, before.name)
+        self.assertEqual(after.definition, before.definition)
+        self.assertEqual(after, before)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'character.card.update'"
+            ).fetchone()[0],
+            0,
+        )
+        self.provider.probe.assert_not_awaited()
+
+    async def test_seed_and_imported_card_share_edit_save_and_delete_ui_flow(self) -> None:
+        seed = self._seed_card()
+        imp = await self._import_upload(_json_bytes(_v1_card(name="Imported Parity Card")))
+        self.assertEqual(imp.status_code, 303)
+        imported_id = int(imp.headers["location"].split("/characters/", 1)[1].split("?", 1)[0])
+
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO bot_status (id, started_at, last_beat_at, gateway_connected, guild_id, command_count, version) "
+                "VALUES (1, '2026-12-07T00:00:00+00:00', '2026-12-07T00:00:00+00:00', 1, '7', 0, 'test') "
+                "ON CONFLICT(id) DO UPDATE SET guild_id = excluded.guild_id"
+            )
+            self.conn.execute(
+                "INSERT INTO guild_channels (guild_id, channel_id, name, kind, category_id, category_name, updated_at) "
+                "VALUES ('7', '10', 'general', 'text', NULL, NULL, '2026-12-07T00:00:00+00:00')"
+            )
+            self.conn.execute(
+                "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('7', '10', '2026-12-07T00:00:00+00:00', 'test')"
+            )
+
+        for label, card_id, new_name in (
+            ("seed", seed.id, "Seed Edited In Place"),
+            ("imported", imported_id, "Imported Edited In Place"),
+        ):
+            with self.subTest(kind=label):
+                # Assign as global default via Chat profiles form.
+                rev = self._current_revision()
+                assign = await self.client.post(
+                    "/chat/profiles",
+                    data={
+                        "csrf_token": self.csrf,
+                        "revision": str(rev),
+                        "guild_id": "7",
+                        "default_character_id": str(card_id),
+                        "context_tokens": "4096",
+                        "context_messages": "0",
+                        "channel_override:10": "inherit",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(assign.status_code, 303, assign.text)
+
+                # Open detail editor, verify editor and delete forms are both present.
+                detail_before = await self.client.get(f"/characters/{card_id}")
+                self.assertEqual(detail_before.status_code, 200)
+                self.assertIn(f'action="/characters/{card_id}"', detail_before.text)
+                self.assertIn(f'action="/characters/{card_id}/delete"', detail_before.text)
+                self.assertIn("1 assignment(s)", detail_before.text)
+
+                # Edit and save via the shared editor form.
+                edit_rev = self._current_revision()
+                saved = await self.client.post(
+                    f"/characters/{card_id}",
+                    data={
+                        "csrf_token": self.csrf,
+                        "revision": str(edit_rev),
+                        "name": new_name,
+                        "description": f"Edited description for {label}.",
+                        "personality": "Focused.",
+                        "scenario": "",
+                        "system_prompt": f"Guidance for {label}.",
+                        "post_history_instructions": "",
+                        "examples": "{{user}}: Hi\n{{char}}: Ready.",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(saved.status_code, 303, saved.text)
+                self.assertEqual(saved.headers["location"], f"/characters/{card_id}?notice=saved")
+
+                # Assignment preserved and catalog shows updated name + assignment count 1.
+                detail_after = await self.client.get(saved.headers["location"])
+                self.assertEqual(detail_after.status_code, 200)
+                self.assertIn("Character card saved.", detail_after.text)
+                self.assertIn(new_name, detail_after.text)
+                self.assertIn("1 assignment(s)", detail_after.text)
+
+                # Blocked delete while assigned -> 409 directing admin to Chat.
+                blocked_rev = self._current_revision()
+                blocked = await self.client.post(
+                    f"/characters/{card_id}/delete",
+                    data={"csrf_token": self.csrf, "revision": str(blocked_rev)},
+                    follow_redirects=False,
+                )
+                self.assertEqual(blocked.status_code, 409)
+                self.assertIn("Chat", blocked.text)
+                self.assertIsNotNone(get_character_card(self.conn, card_id))
+
+                # Clear assignment in Chat -> delete succeeds with 303.
+                clear_resp = await self.client.post(
+                    "/chat/profiles",
+                    data={
+                        "csrf_token": self.csrf,
+                        "revision": str(blocked_rev),
+                        "guild_id": "7",
+                        "default_character_id": "",
+                        "context_tokens": "4096",
+                        "context_messages": "0",
+                        "channel_override:10": "inherit",
+                    },
+                    follow_redirects=False,
+                )
+                self.assertEqual(clear_resp.status_code, 303, clear_resp.text)
+
+                del_rev = self._current_revision()
+                deleted = await self.client.post(
+                    f"/characters/{card_id}/delete",
+                    data={"csrf_token": self.csrf, "revision": str(del_rev)},
+                    follow_redirects=False,
+                )
+                self.assertEqual(deleted.status_code, 303)
+                self.assertEqual(deleted.headers["location"], "/characters?notice=deleted")
+                self.assertIsNone(get_character_card(self.conn, card_id))
+
+        self.provider.probe.assert_not_awaited()
 
 
 if __name__ == "__main__":

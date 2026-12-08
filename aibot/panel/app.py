@@ -32,19 +32,26 @@ from aibot.core.character_cards import (
     DEFAULT_LORE_SCAN_DEPTH,
     MAX_UPLOAD_BYTES,
     CharacterCardConflictError,
+    CharacterCardDraft,
     CharacterCardError,
+    CharacterCardFormValidationError,
     CharacterCardImportResult,
     CharacterCardNotFoundError,
     CharacterCardParseError,
     CharacterCardRecord,
     CharacterCardRevisionConflictError,
+    CharacterCardSaveResult,
     CharacterCardValidationError,
+    create_character_card,
     delete_character_card,
     get_character_card,
     import_character_card,
     is_upload_import_hash,
     list_character_cards,
     load_character_card_snapshot,
+    render_textarea_value,
+    serialize_examples_for_editor,
+    update_character_card,
 )
 from aibot.core.config import Config
 from aibot.core.chat_prompt import estimate_usable_content_bytes
@@ -73,7 +80,7 @@ from aibot.core.chat_settings import (
     prepare_chat_settings_update,
     update_chat_profiles,
 )
-from aibot.core.db import connect, transaction
+from aibot.core.db import connect, read_transaction, transaction
 from aibot.core.logging import get_logger
 from aibot.core.migrate import MigrationError, current_version, latest_migration_version
 from aibot.core.registry import (
@@ -173,7 +180,36 @@ _CHARACTER_DETAIL_NOTICES: dict[str, tuple[str, str]] = {
         "This character card is already in the catalog. Showing the existing card.",
         "alert-info",
     ),
+    "created": ("Character card created.", "alert-success"),
+    "saved": ("Character card saved.", "alert-success"),
+    "unchanged": ("No changes to save.", "alert-info"),
 }
+_CHARACTER_EDITOR_ALLOWED_FIELDS = frozenset(
+    {
+        "csrf_token",
+        "revision",
+        "name",
+        "description",
+        "personality",
+        "scenario",
+        "system_prompt",
+        "post_history_instructions",
+        "examples",
+    }
+)
+_CHARACTER_EDITOR_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("name", "character-name", "Name"),
+    ("description", "character-description", "Description"),
+    ("personality", "character-personality", "Personality"),
+    ("scenario", "character-scenario", "Scenario"),
+    ("system_prompt", "character-system_prompt", "System prompt"),
+    (
+        "post_history_instructions",
+        "character-post_history_instructions",
+        "Post-history instructions",
+    ),
+    ("examples", "character-examples", "Example dialogue"),
+)
 
 
 def connect_panel(db_path: Path) -> sqlite3.Connection:
@@ -563,6 +599,113 @@ def _load_characters_list_view(conn: sqlite3.Connection) -> list[dict[str, Any]]
         }
         for item in list_character_cards(conn)
     ]
+
+
+def _load_character_editor_revision(conn: sqlite3.Connection) -> int:
+    with read_transaction(conn):
+        row = conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()
+        if row is None:
+            raise CharacterCardError("settings_missing", "Chat settings row is missing.")
+        return int(row["revision"])
+
+
+def _blank_character_editor_values() -> dict[str, str]:
+    return {
+        "name": "",
+        "description": "",
+        "personality": "",
+        "scenario": "",
+        "system_prompt": "",
+        "post_history_instructions": "",
+        "examples": "",
+    }
+
+
+def _card_to_editor_values(card: CharacterCardRecord) -> dict[str, str]:
+    defn = card.definition if isinstance(card.definition, dict) else {}
+    raw_examples = defn.get("examples", [])
+    examples_list = raw_examples if isinstance(raw_examples, list) else []
+    return {
+        "name": card.name,
+        "description": render_textarea_value(str(defn.get("description", ""))),
+        "personality": render_textarea_value(str(defn.get("personality", ""))),
+        "scenario": render_textarea_value(str(defn.get("scenario", ""))),
+        "system_prompt": render_textarea_value(str(defn.get("system_prompt", ""))),
+        "post_history_instructions": render_textarea_value(
+            str(defn.get("post_history_instructions", ""))
+        ),
+        "examples": render_textarea_value(serialize_examples_for_editor(examples_list)),
+    }
+
+
+def _draft_to_editor_values(draft: CharacterCardDraft) -> dict[str, str]:
+    return {
+        "name": draft.name,
+        "description": render_textarea_value(draft.description),
+        "personality": render_textarea_value(draft.personality),
+        "scenario": render_textarea_value(draft.scenario),
+        "system_prompt": render_textarea_value(draft.system_prompt),
+        "post_history_instructions": render_textarea_value(draft.post_history_instructions),
+        "examples": render_textarea_value(draft.examples_text),
+    }
+
+
+def _parse_character_editor_form(items: list[tuple[str, Any]]) -> tuple[int, CharacterCardDraft]:
+    seen: dict[str, str] = {}
+    for key, value in items:
+        if (
+            key not in _CHARACTER_EDITOR_ALLOWED_FIELDS
+            or key in seen
+            or not isinstance(value, str)
+        ):
+            raise ValueError("Invalid character form submission")
+        seen[key] = value
+    if seen.keys() != _CHARACTER_EDITOR_ALLOWED_FIELDS:
+        raise ValueError("Invalid character form submission")
+    revision = _parse_strict_int(seen["revision"])
+    if revision < 0:
+        raise ValueError("Negative revision")
+    draft = CharacterCardDraft(
+        name=seen["name"],
+        description=seen["description"],
+        personality=seen["personality"],
+        scenario=seen["scenario"],
+        system_prompt=seen["system_prompt"],
+        post_history_instructions=seen["post_history_instructions"],
+        examples_text=seen["examples"],
+    )
+    return revision, draft
+
+
+def _build_character_error_summary(
+    raw_errors: dict[str, str],
+) -> tuple[dict[str, str], list[dict[str, str | None]]]:
+    field_errors: dict[str, str] = {}
+    summary: list[dict[str, str | None]] = []
+    if "__all__" in raw_errors:
+        msg = _truncate_panel_error(raw_errors["__all__"])
+        field_errors["__all__"] = msg
+        summary.append(
+            {
+                "field": "__all__",
+                "id": None,
+                "label": "Character card",
+                "message": msg,
+            }
+        )
+    for field_key, input_id, label in _CHARACTER_EDITOR_FIELDS:
+        if field_key in raw_errors:
+            msg = _truncate_panel_error(raw_errors[field_key])
+            field_errors[field_key] = msg
+            summary.append(
+                {
+                    "field": field_key,
+                    "id": input_id,
+                    "label": label,
+                    "message": msg,
+                }
+            )
+    return field_errors, summary
 
 
 def _build_character_detail_view(card: CharacterCardRecord) -> dict[str, Any]:
@@ -2303,18 +2446,78 @@ def create_app(
             status_code=status_code,
         )
 
+    def _character_new_page(
+        request: Request,
+        *,
+        editor_values: dict[str, str] | None = None,
+        editor_revision: int | None = None,
+        field_errors: dict[str, str] | None = None,
+        error_summary: list[dict[str, str | None]] | None = None,
+        error: str | None = None,
+        stale_conflict: bool = False,
+        stale_card_deleted: bool = False,
+        latest_form_url: str = "/characters/new",
+        status_code: int = 200,
+    ) -> Response:
+        revision = editor_revision
+        if revision is None:
+            try:
+                with db_lock:
+                    revision = _load_character_editor_revision(active_conn)
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+            except (CharacterCardError, sqlite3.Error):
+                return PlainTextResponse("Character catalog unavailable.", status_code=503)
+        return templates.TemplateResponse(
+            request,
+            "character_new.html",
+            _template_ctx(
+                request,
+                editor_values=(
+                    editor_values if editor_values is not None else _blank_character_editor_values()
+                ),
+                editor_revision=revision,
+                editor_action="/characters/new",
+                editor_heading="Character details",
+                editor_submit_label="Create character",
+                editor_cancel_url="/characters",
+                field_errors=field_errors or {},
+                error_summary=error_summary or [],
+                error=_truncate_panel_error(error) if error is not None else None,
+                stale_conflict=stale_conflict,
+                stale_card_deleted=stale_card_deleted,
+                latest_form_url=latest_form_url,
+            ),
+            status_code=status_code,
+        )
+
     def _character_detail_page(
         request: Request,
         card_id: int,
         *,
+        editor_values: dict[str, str] | None = None,
+        editor_revision: int | None = None,
+        field_errors: dict[str, str] | None = None,
+        error_summary: list[dict[str, str | None]] | None = None,
         error: str | None = None,
         notice: str | None = None,
         notice_class: str | None = None,
+        stale_conflict: bool = False,
         status_code: int = 200,
         missing_status_code: int = 404,
         missing_error: str = "Character card not found.",
     ) -> Response:
         if card_id < 1 or card_id > _SQLITE_INT64_MAX:
+            if stale_conflict and editor_values is not None:
+                return _character_new_page(
+                    request,
+                    editor_values=editor_values,
+                    editor_revision=editor_revision if editor_revision is not None else 0,
+                    stale_conflict=True,
+                    stale_card_deleted=True,
+                    latest_form_url="/characters/new",
+                    status_code=status_code,
+                )
             return _characters_list_page(
                 request,
                 error=missing_error,
@@ -2328,6 +2531,16 @@ def create_app(
         except (CharacterCardError, sqlite3.Error):
             return PlainTextResponse("Character catalog unavailable.", status_code=503)
         if card is None:
+            if stale_conflict and editor_values is not None:
+                return _character_new_page(
+                    request,
+                    editor_values=editor_values,
+                    editor_revision=editor_revision if editor_revision is not None else revision,
+                    stale_conflict=True,
+                    stale_card_deleted=True,
+                    latest_form_url="/characters/new",
+                    status_code=status_code,
+                )
             return _characters_list_page(
                 request,
                 error=missing_error,
@@ -2340,9 +2553,22 @@ def create_app(
                 request,
                 card=_build_character_detail_view(card),
                 revision=revision,
+                editor_values=(
+                    editor_values if editor_values is not None else _card_to_editor_values(card)
+                ),
+                editor_revision=editor_revision if editor_revision is not None else revision,
+                editor_action=f"/characters/{card.id}",
+                editor_heading="Character details",
+                editor_submit_label="Save changes",
+                editor_cancel_url=None,
+                field_errors=field_errors or {},
+                error_summary=error_summary or [],
                 error=_truncate_panel_error(error) if error is not None else None,
                 notice=notice,
                 notice_class=notice_class,
+                stale_conflict=stale_conflict,
+                stale_card_deleted=False,
+                latest_form_url=f"/characters/{card.id}",
             ),
             status_code=status_code,
         )
@@ -2358,6 +2584,83 @@ def create_app(
             notice=notice,
             notice_class=notice_class,
         )
+
+    @app.get("/characters/new")
+    async def character_new_get(request: Request) -> Response:
+        return await run_in_threadpool(_character_new_page, request)
+
+    @app.post("/characters/new")
+    async def character_new_post(request: Request) -> Response:
+        try:
+            form = await request.form()
+        except (HTTPException, MultiPartException, ValueError):
+            return PlainTextResponse("Malformed form data", status_code=400)
+        try:
+            csrf_error = _check_csrf(request, form.get("csrf_token"))
+            if csrf_error is not None:
+                return csrf_error
+            items = list(form.multi_items())
+        finally:
+            await form.close()
+
+        try:
+            revision, draft = _parse_character_editor_form(items)
+        except ValueError:
+            return await run_in_threadpool(
+                _character_new_page,
+                request,
+                error="Invalid character submission. Reload and try again.",
+                status_code=400,
+            )
+
+        def _do_create() -> CharacterCardSaveResult:
+            with db_lock:
+                return create_character_card(
+                    active_conn,
+                    draft,
+                    expected_revision=revision,
+                    actor=PANEL_ACTOR,
+                    now=clock(),
+                )
+
+        try:
+            result = await run_in_threadpool(_do_create)
+        except CharacterCardFormValidationError as exc:
+            field_errors, error_summary = _build_character_error_summary(exc.field_errors)
+            return await run_in_threadpool(
+                _character_new_page,
+                request,
+                editor_values=_draft_to_editor_values(draft),
+                editor_revision=revision,
+                field_errors=field_errors,
+                error_summary=error_summary,
+                status_code=422,
+            )
+        except CharacterCardRevisionConflictError:
+            return await run_in_threadpool(
+                _character_new_page,
+                request,
+                editor_values=_draft_to_editor_values(draft),
+                editor_revision=revision,
+                stale_conflict=True,
+                latest_form_url="/characters/new",
+                status_code=409,
+            )
+        except CharacterCardValidationError as exc:
+            return await run_in_threadpool(
+                _character_new_page,
+                request,
+                editor_values=_draft_to_editor_values(draft),
+                editor_revision=revision,
+                error=_truncate_panel_error(str(exc)),
+                status_code=400,
+            )
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+        except (CharacterCardError, sqlite3.Error):
+            return PlainTextResponse("Character catalog unavailable.", status_code=503)
+
+        return RedirectResponse(f"/characters/{result.card.id}?notice=created", status_code=303)
 
     @app.post("/characters/import")
     async def characters_import_post(request: Request) -> Response:
@@ -2487,6 +2790,95 @@ def create_app(
             notice=notice,
             notice_class=notice_class,
         )
+
+    @app.post("/characters/{card_id}")
+    async def character_edit_post(request: Request, card_id: int) -> Response:
+        try:
+            form = await request.form()
+        except (HTTPException, MultiPartException, ValueError):
+            return PlainTextResponse("Malformed form data", status_code=400)
+        try:
+            csrf_error = _check_csrf(request, form.get("csrf_token"))
+            if csrf_error is not None:
+                return csrf_error
+            items = list(form.multi_items())
+        finally:
+            await form.close()
+
+        try:
+            revision, draft = _parse_character_editor_form(items)
+        except ValueError:
+            return await run_in_threadpool(
+                _character_detail_page,
+                request,
+                card_id,
+                error="Invalid character submission. Reload and try again.",
+                status_code=400,
+                missing_status_code=400,
+                missing_error="Invalid character submission. Reload and try again.",
+            )
+
+        def _do_update() -> CharacterCardSaveResult:
+            with db_lock:
+                return update_character_card(
+                    active_conn,
+                    card_id,
+                    draft,
+                    expected_revision=revision,
+                    actor=PANEL_ACTOR,
+                    now=clock(),
+                )
+
+        try:
+            result = await run_in_threadpool(_do_update)
+        except CharacterCardFormValidationError as exc:
+            field_errors, error_summary = _build_character_error_summary(exc.field_errors)
+            return await run_in_threadpool(
+                _character_detail_page,
+                request,
+                card_id,
+                editor_values=_draft_to_editor_values(draft),
+                editor_revision=revision,
+                field_errors=field_errors,
+                error_summary=error_summary,
+                status_code=422,
+            )
+        except CharacterCardRevisionConflictError:
+            return await run_in_threadpool(
+                _character_detail_page,
+                request,
+                card_id,
+                editor_values=_draft_to_editor_values(draft),
+                editor_revision=revision,
+                stale_conflict=True,
+                status_code=409,
+            )
+        except CharacterCardNotFoundError:
+            return await run_in_threadpool(
+                _characters_list_page,
+                request,
+                error="Character card not found.",
+                status_code=404,
+            )
+        except CharacterCardValidationError as exc:
+            return await run_in_threadpool(
+                _character_detail_page,
+                request,
+                card_id,
+                editor_values=_draft_to_editor_values(draft),
+                editor_revision=revision,
+                error=_truncate_panel_error(str(exc)),
+                status_code=400,
+                missing_status_code=400,
+                missing_error=_truncate_panel_error(str(exc)),
+            )
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+        except (CharacterCardError, sqlite3.Error):
+            return PlainTextResponse("Character catalog unavailable.", status_code=503)
+
+        notice_key = "saved" if result.changed else "unchanged"
+        return RedirectResponse(f"/characters/{card_id}?notice={notice_key}", status_code=303)
 
     @app.post("/characters/{card_id}/delete")
     async def character_delete_post(request: Request, card_id: int) -> Response:

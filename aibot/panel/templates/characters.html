@@ -2,10 +2,13 @@
 {% block title %}Characters | Bot Admin{% endblock %}
 {% block page_title %}Characters{% endblock %}
 {% block content %}
-<div class="page-header">
+<div class="page-header character-page-header">
   <div class="page-header-text">
     <h1>Characters</h1>
-    <p class="page-subtitle muted">Import and inspect character cards stored in the local catalog.</p>
+    <p class="page-subtitle muted">Create, import, and edit character cards stored in the local catalog.</p>
+  </div>
+  <div class="page-header-actions">
+    <a href="/characters/new" class="btn btn-primary">New character</a>
   </div>
 </div>
 
@@ -57,7 +60,7 @@
     <tbody>
       {% for card in cards %}
       <tr>
-        <td data-label="Name">
+        <td data-label="Name" class="character-catalog-name">
           <a href="/characters/{{ card.id }}">{{ card.name }}</a>
         </td>
         <td data-label="Source Spec">
@@ -68,7 +71,7 @@
         </td>
         <td data-label="Assignments">{{ card.assignment_count }}</td>
         <td data-label="Actions">
-          <a href="/characters/{{ card.id }}" class="btn btn-secondary">View</a>
+          <a href="/characters/{{ card.id }}" class="btn btn-secondary">Edit</a>
         </td>
       </tr>
       {% endfor %}

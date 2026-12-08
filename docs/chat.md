@@ -214,6 +214,79 @@ backup and its matching Fernet key file, and start both previous images.
 Changes saved after the backup are lost on restore. Do not delete rows from
 `schema_migrations` or manually alter the database to bypass the version check.
 
+## Manage and edit characters
+
+The **Characters** page (`/characters`) manages every character card in one catalog:
+the seeded **Assistant** card, imported V1/V2/V3 PNG or JSON cards, and custom cards
+created with **New character** (`/characters/new`). Each row shows the card name,
+provenance (`source_spec`), creation time, and direct assignment count.
+
+All cards use the same server-rendered editor at `/characters/new` and
+`/characters/{card_id}`:
+
+- **Name**: required, single line, trimmed of surrounding whitespace, rejecting
+  control and format characters, up to 64 Unicode code points.
+- **Description, Personality, Scenario, System prompt, Post-history instructions**:
+  optional multiline plain text. New or changed text validates Unicode scalar
+  values, normalizes line endings to LF, and enforces a 16 KiB UTF-8 limit per
+  field.
+- **Example dialogue**: optional textarea. New or changed text enforces a 16 KiB
+  UTF-8 limit and at most 16 nonblank blocks. Start turns with `{{user}}:` or
+  `{{char}}:`, put continuation lines on following lines, and separate blocks
+  with `<START>` on its own line. Blank input clears active examples.
+- **Read-only metadata and lore**: stored lorebook entries, imported greetings,
+  creator metadata, unrecognized example blocks, and historical import warnings
+  are displayed read-only below the editor and preserved across edits. New
+  custom cards start unassigned with empty lore, greetings, and metadata.
+
+On an edit with a current revision, untouched fields are compared against their
+rendered form text after line-ending normalization and reused verbatim before any
+16 KiB measurement or example parsing. Combined canonical card JSON is limited to
+64 KiB of UTF-8, and HTTP form bodies are limited to 512 KiB before parsing.
+Invalid fields return `422` with a linked error summary and inline field errors
+while retaining the submitted draft.
+
+Edits update the card in place and preserve its catalog key, original upload
+digest (if imported), and active assignments. Reuploading an equivalent PNG or
+JSON import redirects to the existing card and preserves saved edits. Uploading a
+file that matches the seeded **Assistant** creates and deduplicates its own
+digest-backed row while leaving the seeded card, its catalog key, and its
+assignments unchanged.
+
+Creating a card, saving a changed edit, or deleting a card runs under a
+compare-and-swap check on `chat_settings.revision` and records an audit entry
+containing metadata only (never card names, prompt text, or examples). A
+normalized no-op edit with a current revision succeeds without bumping the
+revision or writing a mutation audit entry. A stale submission returns `409` and
+preserves the submitted draft for copying alongside a link to open the latest
+form with a fresh revision. Character routes use SQLite and rendering only; they
+never probe the provider or read the encryption key file.
+
+Deletion uses the same confirmation and revision check for every card, including
+the seeded **Assistant**. Direct references (the global default or an explicit
+channel override) block deletion with `409` until cleared on **Chat settings**.
+Inherited channels and threads add no direct references.
+
+A prompt-relevant edit that moves a card away from the factory **Assistant**
+definition (name `Assistant`, blank prompt fields after trimming, no active
+examples, and empty lore) activates bounded card assembly. Restoring those
+factory inputs restores stock prompt output. An imported card whose prompt inputs
+match the factory definition also uses stock prompt output.
+
+A mention may use only part of a card's saved guidance and examples because the
+current user message, recent channel context, and active lore share the request
+budget (`24,576` UTF-8 bytes aggregate cap and `context_tokens - 1024` estimated
+input tokens for bounded assembly).
+
+Saved character changes reach the next eligible mention without restarting the
+bot. Because creates, changed edits, and deletes bump `chat_settings.revision`,
+any in-flight turn started before the save stops at its next revision gate
+(before history fetch, before provider dispatch, or before sending the reply). A
+provider request already sent can still finish, and the bot discards its reply if
+the save committed before the final send check. A reply already being sent to
+Discord may still post. The shared revision also invalidates unrelated in-flight
+turns, including a chat-off fallback reply.
+
 ## Assistant profiles and context
 
 After migrations 007 through 010, **Chat settings** includes an **Assistant profiles
