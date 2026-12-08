@@ -14,6 +14,7 @@ from aibot.core.character_cards import (
     CharacterCardRecord,
     DEFAULT_LORE_SCAN_DEPTH,
     MAX_LORE_SCAN_DEPTH,
+    SUPPORTED_NAME_MACRO_RE,
 )
 from aibot.core.chat_provider import (
     ChatMessage,
@@ -79,7 +80,6 @@ STATIC_REDUCTION_ORDER: tuple[str, ...] = (
 _LINE_BREAK_CHARS = frozenset({"\r", "\n", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"})
 _STRIPPED_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 _EXTRA_JSON_ESCAPE_RE = re.compile(r"[\x7f-\x9f\u2028\u2029]")
-_EXACT_MACRO_RE = re.compile(r"\{\{(?:char|user)\}\}")
 _VALID_EXAMPLE_SPEAKERS = frozenset({"user", "char"})
 _VALID_LORE_POSITIONS = frozenset({"before_char", "after_char"})
 _VALID_SELECTIVE_LOGICS = frozenset({"AND_ANY", "AND_ALL", "NOT_ANY", "NOT_ALL"})
@@ -90,6 +90,17 @@ _OPTIONAL_CARD_TEXT_FIELDS = (
     "system_prompt",
     "post_history_instructions",
 )
+_STATIC_FIELD_SOURCE_KEYS: Mapping[str, str] = {
+    "main_guidance": "system_prompt",
+    "reply_guidance": "post_history_instructions",
+    "description": "description",
+    "personality": "personality",
+    "scenario": "scenario",
+}
+_BEFORE_LORE_FIRST_FRAMING_BYTES = utf8_byte_length(f"\n\n{BEFORE_LORE_SECTION_HEADER}\n")
+_AFTER_LORE_FIRST_FRAMING_BYTES = utf8_byte_length(f"\n\n{AFTER_LORE_SECTION_HEADER}\n")
+_EXAMPLE_SECTION_FIRST_FRAMING_BYTES = utf8_byte_length("\n\nExample dialogue:\n")
+_SECTION_ITEM_SEPARATOR_BYTES = utf8_byte_length("\n\n")
 
 ProfileSource = Literal[
     "builtin",
@@ -117,6 +128,15 @@ class MacroNames:
 
     char: str
     user: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExpandedText:
+    """Bounded macro expansion result with exact UTF-8 byte accounting."""
+
+    text: str
+    bytes_used: int
+    overflow: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,24 +215,106 @@ def sanitize_char_name(raw: str | None) -> str:
     return sanitize_name(raw, fallback=DEFAULT_CHAR_NAME)
 
 
-def expand_macros(text: str, names: MacroNames | Mapping[str, str]) -> str:
-    """Expand exact ``{{char}}`` and ``{{user}}`` placeholders in one literal pass.
+def _utf8_char_bytes(ch: str) -> int:
+    code = ord(ch)
+    if code < 0x80:
+        return 1
+    if code < 0x800:
+        return 2
+    if code < 0x10000:
+        return 3
+    return 4
 
-    Unknown or differently cased placeholders remain literal. Replacement values
-    are inserted verbatim without re-scanning.
+
+def _append_bounded_span(
+    source: str,
+    start: int,
+    end: int,
+    remaining: int,
+    chunks: list[str],
+) -> tuple[int, bool]:
+    """Append the longest UTF-8-safe prefix of ``source[start:end]`` within ``remaining`` bytes."""
+    span_len = end - start
+    if span_len <= 0:
+        return (0, False)
+    if remaining <= 0:
+        return (0, True)
+
+    # Every Unicode scalar value takes >= 1 UTF-8 byte, so at most remaining code points can fit.
+    cand_len = min(span_len, remaining)
+    cand = source[start : start + cand_len]
+    if cand.isascii():
+        chunks.append(cand)
+        return (cand_len, cand_len < span_len)
+
+    cand_bytes = utf8_byte_length(cand)
+    if cand_bytes <= remaining:
+        chunks.append(cand)
+        return (cand_bytes, cand_len < span_len)
+
+    used = 0
+    fit_len = 0
+    for ch in cand:
+        ch_bytes = _utf8_char_bytes(ch)
+        if used + ch_bytes > remaining:
+            break
+        used += ch_bytes
+        fit_len += 1
+    if fit_len > 0:
+        chunks.append(cand[:fit_len])
+    return (used, True)
+
+
+def expand_macros(
+    text: str,
+    names: MacroNames,
+    *,
+    max_bytes: int,
+) -> ExpandedText:
+    """Expand ASCII-case-insensitive ``{{char}}`` and ``{{user}}`` within ``max_bytes``.
+
+    Walks matches in ``text`` once without re-scanning inserted replacements, appends the
+    longest UTF-8-safe prefix of each literal or replacement span that fits, and stops on
+    the first overflow without building an oversized expansion.
     """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative integer.")
     if not text:
-        return ""
-    if isinstance(names, MacroNames):
-        char_val = names.char
-        user_val = names.user
-    else:
-        raw_char = names.get("char", names.get("{{char}}", DEFAULT_CHAR_NAME))
-        raw_user = names.get("user", names.get("{{user}}", DEFAULT_USER_NAME))
-        char_val = str(raw_char)
-        user_val = str(raw_user)
-    replacements = {"{{char}}": char_val, "{{user}}": user_val}
-    return _EXACT_MACRO_RE.sub(lambda match: replacements[match.group(0)], text)
+        return ExpandedText(text="", bytes_used=0, overflow=False)
+
+    def _resolve_match(match: re.Match[str]) -> str:
+        return names.char if match.group(1).lower() == "char" else names.user
+
+    chunks: list[str] = []
+    bytes_used = 0
+    pos = 0
+    overflow = False
+
+    for match in SUPPORTED_NAME_MACRO_RE.finditer(text):
+        added, overflow = _append_bounded_span(
+            text, pos, match.start(), max_bytes - bytes_used, chunks
+        )
+        bytes_used += added
+        if overflow:
+            break
+
+        replacement = _resolve_match(match)
+        added, overflow = _append_bounded_span(
+            replacement, 0, len(replacement), max_bytes - bytes_used, chunks
+        )
+        bytes_used += added
+        pos = match.end()
+        if overflow:
+            break
+
+    if not overflow:
+        added, overflow = _append_bounded_span(
+            text, pos, len(text), max_bytes - bytes_used, chunks
+        )
+        bytes_used += added
+
+    result_text = chunks[0] if len(chunks) == 1 else "".join(chunks)
+    return ExpandedText(text=result_text, bytes_used=bytes_used, overflow=overflow)
 
 
 def aggregate_content_bytes(messages: Sequence[ChatMessage]) -> int:
@@ -260,6 +362,14 @@ def estimate_usable_content_bytes(
     return min(max(0, MAX_MESSAGE_BYTES - mandatory_bytes), 2 * remaining_tokens)
 
 
+def _system_byte_limit(user_bytes: int, context_tokens: int) -> int:
+    """Return the maximum system UTF-8 bytes allowed for ``user_bytes`` at ``context_tokens``."""
+    return min(
+        MAX_MESSAGE_BYTES - user_bytes,
+        2 * (context_tokens - CONTENT_TOKEN_OVERHEAD - ((user_bytes + 1) // 2)),
+    )
+
+
 def fits_two_message_budget(
     system_content: str,
     user_content: str,
@@ -268,10 +378,7 @@ def fits_two_message_budget(
     """Check both the per-message rounded token budget and the 24 KiB content cap."""
     s_bytes = utf8_byte_length(system_content)
     u_bytes = utf8_byte_length(user_content)
-    if s_bytes + u_bytes > MAX_MESSAGE_BYTES:
-        return False
-    content_tokens = ((s_bytes + 1) // 2) + ((u_bytes + 1) // 2)
-    return content_tokens <= context_tokens - CONTENT_TOKEN_OVERHEAD
+    return s_bytes <= _system_byte_limit(u_bytes, context_tokens)
 
 
 def _is_valid_example_block(block: object) -> bool:
@@ -720,7 +827,7 @@ def select_lore(
     *,
     current_user_text: str,
     retained_history_newest_first: Sequence[TranscriptRecord] = (),
-    names: MacroNames | Mapping[str, str],
+    names: MacroNames,
     mandatory_system: str,
     fields: Mapping[str, str],
     user_content: str,
@@ -746,30 +853,20 @@ def select_lore(
         *(record.text for record in retained_history_newest_first),
     )
 
-    candidates: list[_LoreCandidate] = []
+    matched: list[_ParsedLoreEntry] = []
     for source_index, raw_entry in enumerate(lore_entries):
         parsed = _parse_lore_entry(raw_entry, source_index=source_index)
         if parsed is None:
             continue
         if not _entry_matches_messages(parsed, scan_messages):
             continue
-        rendered = expand_macros(parsed.content, names).strip()
-        if not rendered:
-            continue
-        candidates.append(
-            _LoreCandidate(
-                source_index=parsed.source_index,
-                position=parsed.position,
-                insertion_order=parsed.insertion_order,
-                rendered_content=rendered,
-            )
-        )
+        matched.append(parsed)
 
-    if not candidates:
+    if not matched:
         return LoreSelection(lore_cap_bytes=lore_cap)
 
-    ordered_candidates = sorted(
-        candidates,
+    ordered_entries = sorted(
+        matched,
         key=lambda item: (-item.insertion_order, item.source_index),
     )
 
@@ -781,53 +878,52 @@ def select_lore(
             transcript_lines=transcript_lines,
         )
     )
+    system_limit = _system_byte_limit(utf8_byte_length(user_content), validated_context)
 
     accepted_before: list[_LoreCandidate] = []
     accepted_after: list[_LoreCandidate] = []
     accepted_lore_bytes = 0
     skipped = 0
 
-    for candidate in ordered_candidates:
-        if candidate.position == "before_char":
-            trial_before_items = [*accepted_before, candidate]
-            trial_after_items = accepted_after
+    for entry in ordered_entries:
+        if entry.position == "before_char":
+            framing_bytes = (
+                _BEFORE_LORE_FIRST_FRAMING_BYTES
+                if not accepted_before
+                else _SECTION_ITEM_SEPARATOR_BYTES
+            )
         else:
-            trial_before_items = accepted_before
-            trial_after_items = [*accepted_after, candidate]
+            framing_bytes = (
+                _AFTER_LORE_FIRST_FRAMING_BYTES
+                if not accepted_after
+                else _SECTION_ITEM_SEPARATOR_BYTES
+            )
 
-        trial_before_texts = tuple(
-            item.rendered_content
-            for item in sorted(
-                trial_before_items,
-                key=lambda c: (c.insertion_order, c.source_index),
-            )
-        )
-        trial_after_texts = tuple(
-            item.rendered_content
-            for item in sorted(
-                trial_after_items,
-                key=lambda c: (c.insertion_order, c.source_index),
-            )
-        )
-        trial_system = _render_system_message(
-            mandatory_system,
-            fields,
-            (),
-            before_lore=trial_before_texts,
-            after_lore=trial_after_texts,
-            transcript_lines=transcript_lines,
-        )
-        trial_lore_bytes = utf8_byte_length(trial_system) - base_system_bytes
-        if trial_lore_bytes <= lore_cap and fits_two_message_budget(
-            trial_system, user_content, validated_context
-        ):
-            if candidate.position == "before_char":
-                accepted_before.append(candidate)
-            else:
-                accepted_after.append(candidate)
-            accepted_lore_bytes = trial_lore_bytes
-        else:
+        request_headroom = system_limit - (base_system_bytes + accepted_lore_bytes)
+        lore_headroom = lore_cap - accepted_lore_bytes
+        allowance = min(request_headroom, lore_headroom) - framing_bytes
+        if allowance <= 0:
             skipped += 1
+            continue
+
+        # Trimming source edges before expansion is equivalent to post-expansion strip
+        # because sanitized name replacements are nonblank with no edge whitespace.
+        expanded = expand_macros(entry.content.strip(), names, max_bytes=allowance)
+        if expanded.overflow:
+            skipped += 1
+            continue
+
+        candidate = _LoreCandidate(
+            source_index=entry.source_index,
+            position=entry.position,
+            insertion_order=entry.insertion_order,
+            rendered_content=expanded.text,
+        )
+        if entry.position == "before_char":
+            accepted_before.append(candidate)
+        else:
+            accepted_after.append(candidate)
+        accepted_lore_bytes += framing_bytes + expanded.bytes_used
 
     final_before = tuple(
         item.rendered_content
@@ -880,13 +976,44 @@ def select_context(
 def _render_example_block(
     block: Sequence[Mapping[str, str]],
     names: MacroNames,
-) -> str:
+    *,
+    max_bytes: int,
+) -> tuple[str, int] | None:
+    """Render one example block within ``max_bytes``, or return None on overflow."""
+    if max_bytes < 0:
+        return None
     lines: list[str] = []
-    for turn in block:
+    used_bytes = 0
+    for turn_idx, turn in enumerate(block):
+        sep_bytes = 1 if turn_idx > 0 else 0
         label = names.user if turn["speaker"] == "user" else names.char
-        expanded = expand_macros(turn["content"], names)
-        lines.append(f"{label}: {expanded}")
-    return "\n".join(lines)
+        turn_prefix = f"{label}: "
+        prefix_bytes = utf8_byte_length(turn_prefix)
+        turn_allowance = max_bytes - used_bytes - sep_bytes - prefix_bytes
+        if turn_allowance < 0:
+            return None
+        expanded = expand_macros(turn["content"], names, max_bytes=turn_allowance)
+        if expanded.overflow:
+            return None
+        lines.append(turn_prefix + expanded.text)
+        used_bytes += sep_bytes + prefix_bytes + expanded.bytes_used
+    return ("\n".join(lines), used_bytes)
+
+
+def _static_field_framing_bytes(
+    mandatory_system: str,
+    fields: Mapping[str, str],
+    field_key: str,
+    committed_bytes: int,
+) -> int:
+    """Price the exact UTF-8 framing added when ``field_key`` becomes non-empty."""
+    trial = dict(fields)
+    trial[field_key] = "x"
+    return (
+        utf8_byte_length(_render_system_message(mandatory_system, trial, ()))
+        - committed_bytes
+        - 1
+    )
 
 
 def _validate_context_tokens(context_tokens: int) -> int:
@@ -1022,64 +1149,60 @@ def assemble_prompt(
         if not final_user_body or not final_user_body.strip():
             raise ValueError("Current user text cannot fit within the context budget.")
     final_user = user_prefix + final_user_body
+    system_limit = _system_byte_limit(utf8_byte_length(final_user), validated_context)
 
-    # Step 2: Expand and fit static profile fields (card profiles only).
+    # Step 2: Expand and fit static profile fields in reverse reduction order (card profiles only).
+    active_fields: dict[str, str] = {
+        "main_guidance": "",
+        "description": "",
+        "personality": "",
+        "scenario": "",
+        "reply_guidance": "",
+    }
+    trimmed_fields: list[str] = []
+    omitted_fields_rev: list[str] = []
+
     if not profile.is_builtin and card is not None:
         defn = card.definition
-        active_fields: dict[str, str] = {
-            "main_guidance": expand_macros(str(defn.get("system_prompt") or ""), names).strip(),
-            "description": expand_macros(str(defn.get("description") or ""), names).strip(),
-            "personality": expand_macros(str(defn.get("personality") or ""), names).strip(),
-            "scenario": expand_macros(str(defn.get("scenario") or ""), names).strip(),
-            "reply_guidance": expand_macros(
-                str(defn.get("post_history_instructions") or ""), names
-            ).strip(),
-        }
+        committed_bytes = utf8_byte_length(
+            _render_system_message(mandatory_reserve, active_fields, ())
+        )
+        overflowed = False
+        for field_key in reversed(STATIC_REDUCTION_ORDER):
+            raw_template = str(defn.get(_STATIC_FIELD_SOURCE_KEYS[field_key]) or "").strip()
+            if not raw_template:
+                continue
+            if overflowed:
+                omitted_fields_rev.append(field_key)
+                continue
+
+            framing_bytes = _static_field_framing_bytes(
+                mandatory_reserve, active_fields, field_key, committed_bytes
+            )
+            allowance = system_limit - committed_bytes - framing_bytes
+            if allowance <= 0:
+                omitted_fields_rev.append(field_key)
+                overflowed = True
+                continue
+
+            expanded = expand_macros(raw_template, names, max_bytes=allowance)
+            if not expanded.overflow:
+                if expanded.text:
+                    active_fields[field_key] = expanded.text
+                    committed_bytes += framing_bytes + expanded.bytes_used
+            else:
+                overflowed = True
+                if expanded.text and expanded.text.strip():
+                    active_fields[field_key] = expanded.text
+                    committed_bytes += framing_bytes + expanded.bytes_used
+                    trimmed_fields.append(field_key)
+                else:
+                    omitted_fields_rev.append(field_key)
     else:
         defn = {}
-        active_fields = {
-            "main_guidance": "",
-            "description": "",
-            "personality": "",
-            "scenario": "",
-            "reply_guidance": "",
-        }
 
-    trimmed_fields: list[str] = []
-    omitted_fields: list[str] = []
-
-    if not fits_two_message_budget(
-        _render_system_message(mandatory_reserve, active_fields, ()),
-        final_user,
-        validated_context,
-    ):
-        for field_key in STATIC_REDUCTION_ORDER:
-            original = active_fields[field_key]
-            if not original:
-                continue
-            active_fields[field_key] = ""
-            without_system = _render_system_message(mandatory_reserve, active_fields, ())
-            if not fits_two_message_budget(without_system, final_user, validated_context):
-                omitted_fields.append(field_key)
-                continue
-
-            def _candidate_fits(prefix: str, key: str = field_key) -> bool:
-                trial = dict(active_fields)
-                trial[key] = prefix
-                return fits_two_message_budget(
-                    _render_system_message(mandatory_reserve, trial, ()),
-                    final_user,
-                    validated_context,
-                )
-
-            fitted = _longest_fitting_prefix(original, _candidate_fits)
-            if fitted and fitted.strip():
-                active_fields[field_key] = fitted
-                trimmed_fields.append(field_key)
-            else:
-                active_fields[field_key] = ""
-                omitted_fields.append(field_key)
-            break
+    omitted_fields_rev.reverse()
+    omitted_fields = omitted_fields_rev
 
     # Step 3: Fit recent channel history newest first; emit oldest first.
     admitted_history_records: tuple[TranscriptRecord, ...] = ()
@@ -1126,25 +1249,35 @@ def assemble_prompt(
         raw_examples = []
     admitted_examples: list[str] = []
     skipped_examples = 0
-    for idx, block in enumerate(raw_examples):
-        if not _is_valid_example_block(block):
-            skipped_examples += 1
-            continue
-        rendered_block = _render_example_block(block, names)
-        trial_examples = admitted_examples + [rendered_block]
-        candidate_system = _render_system_message(
-            active_mandatory,
-            active_fields,
-            trial_examples,
-            before_lore=lore_selection.before_char,
-            after_lore=lore_selection.after_char,
-            transcript_lines=admitted_transcript_lines,
+    if raw_examples:
+        committed_system_bytes = utf8_byte_length(
+            _render_system_message(
+                active_mandatory,
+                active_fields,
+                (),
+                before_lore=lore_selection.before_char,
+                after_lore=lore_selection.after_char,
+                transcript_lines=admitted_transcript_lines,
+            )
         )
-        if fits_two_message_budget(candidate_system, final_user, validated_context):
-            admitted_examples.append(rendered_block)
-        else:
-            skipped_examples += len(raw_examples) - idx
-            break
+        for idx, block in enumerate(raw_examples):
+            if not _is_valid_example_block(block):
+                skipped_examples += 1
+                continue
+            block_framing = (
+                _EXAMPLE_SECTION_FIRST_FRAMING_BYTES
+                if not admitted_examples
+                else _SECTION_ITEM_SEPARATOR_BYTES
+            )
+            block_allowance = system_limit - committed_system_bytes - block_framing
+            rendered = _render_example_block(block, names, max_bytes=block_allowance)
+            if rendered is not None:
+                rendered_block, block_bytes = rendered
+                admitted_examples.append(rendered_block)
+                committed_system_bytes += block_framing + block_bytes
+            else:
+                skipped_examples += len(raw_examples) - idx
+                break
 
     # Step 5: Final validation before dispatch.
     final_system = _render_system_message(

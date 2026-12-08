@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import tracemalloc
 import unittest
 
 from aibot.core.character_cards import CharacterCardRecord, normalize_character_card
@@ -16,15 +17,19 @@ from aibot.core.chat_prompt import (
     CONTEXT_UNAVAILABLE_INSTRUCTION,
     DEFAULT_CHAR_NAME,
     DEFAULT_USER_NAME,
+    INPUT_TOKEN_RESERVE,
     MAX_LORE_BUDGET_BYTES,
     MAX_MANDATORY_SYSTEM_BYTES,
     TRANSCRIPT_SECTION_FOOTER,
     TRANSCRIPT_SECTION_HEADER,
+    ExpandedText,
     LoreSelection,
     MacroNames,
     ResolvedProfile,
     TranscriptRecord,
     _build_mandatory_system_text,
+    _render_example_block,
+    _system_byte_limit,
     aggregate_content_bytes,
     assemble_prompt,
     build_messages,
@@ -144,22 +149,65 @@ class TestSanitizationAndMacros(unittest.TestCase):
                 self.assertEqual(sanitize_char_name(empty_case), DEFAULT_CHAR_NAME)
 
     def test_expand_macros_single_pass_exact_and_literal(self) -> None:
-        # Single-pass: user name containing {{char}} must NOT be expanded again.
-        names = MacroNames(char=r"Aria \1 \g<0>", user="{{char}}")
+        # Single-pass: user name containing {{char}} and card name containing backslashes / macro-like text stay literal.
+        names = MacroNames(char=r"Aria \1 \g<0> {{user}}", user="{{char}}")
         rendered = expand_macros(
-            "Hi {{user}}, I am {{char}}. Keep {{original}}, {{CHAR}}, {{USER}}, {{ user }}.",
+            "Hi {{USER}}, I am {{Char}}. Keep {{original}}, {{ user }}, {{uſer}}.",
             names,
+            max_bytes=256,
         )
+        expected = r"Hi {{char}}, I am Aria \1 \g<0> {{user}}. Keep {{original}}, {{ user }}, {{uſer}}."
         self.assertEqual(
             rendered,
-            r"Hi {{char}}, I am Aria \1 \g<0>. Keep {{original}}, {{CHAR}}, {{USER}}, {{ user }}.",
+            ExpandedText(
+                text=expected,
+                bytes_used=utf8_byte_length(expected),
+                overflow=False,
+            ),
         )
 
-        # Mapping input also works.
-        self.assertEqual(
-            expand_macros("{{char}} greets {{user}} {{unknown}}", {"char": "Nova", "user": "Kai"}),
-            "Nova greets Kai {{unknown}}",
-        )
+        # Exact-byte fit vs one-byte-short boundary with a multibyte replacement.
+        emoji_names = MacroNames(char="Nova", user="🌟🌟")
+        exact = expand_macros("Hi {{USER}}!", emoji_names, max_bytes=12)
+        self.assertEqual(exact, ExpandedText(text="Hi 🌟🌟!", bytes_used=12, overflow=False))
+
+        one_short = expand_macros("Hi {{USER}}!", emoji_names, max_bytes=11)
+        self.assertEqual(one_short, ExpandedText(text="Hi 🌟🌟", bytes_used=11, overflow=True))
+
+        mid_emoji = expand_macros("Hi {{USER}}!", emoji_names, max_bytes=10)
+        self.assertEqual(mid_emoji, ExpandedText(text="Hi 🌟", bytes_used=7, overflow=True))
+
+    def test_expand_macros_bounded_work_and_memory(self) -> None:
+        names = MacroNames(char="Char", user="🌟" * 64)
+        token_field = "{{USER}}" * 2048  # 16 KiB raw; full expansion would be 512 KiB.
+        literal_field = ("a" * 16384) + "{{user}}"
+
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            base = tracemalloc.get_traced_memory()[0]
+            token_result = expand_macros(token_field, names, max_bytes=16)
+            token_peak = tracemalloc.get_traced_memory()[1]
+
+            self.assertEqual(token_result.text, "🌟" * 4)
+            self.assertEqual(token_result.bytes_used, 16)
+            self.assertTrue(token_result.overflow)
+            self.assertLess(token_peak - base, 8192)
+
+            tracemalloc.reset_peak()
+            base = tracemalloc.get_traced_memory()[0]
+            literal_result = expand_macros(literal_field, names, max_bytes=1)
+            literal_peak = tracemalloc.get_traced_memory()[1]
+
+            self.assertEqual(literal_result.text, "a")
+            self.assertEqual(literal_result.bytes_used, 1)
+            self.assertTrue(literal_result.overflow)
+            self.assertLess(literal_peak - base, 8192)
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
 
 
 class TestProfileResolution(unittest.TestCase):
@@ -381,6 +429,98 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
         serialized = _serialize_messages(msgs)
         self.assertEqual([set(m.keys()) for m in serialized], [{"role", "content"}, {"role", "content"}])
 
+    def test_mixed_case_names_in_active_card_templates(self) -> None:
+        char_name = ("A" * 56) + "{{UsEr}}"
+        self.assertEqual(len(char_name), 64)
+        author_name = "Kai {{char}}"
+        card = _make_card_record(
+            name=char_name,
+            system_prompt="Guide as {{CHAR}} for {{USER}}.",
+            description="Archive owned by {{Char}} and {{User}}.",
+            personality="Loyal to {{usEr}} like {{cHaR}}.",
+            scenario="{{UsEr}} meets {{ChAr}} at dusk.",
+            post_history_instructions="Address {{USER}} as {{Char}}.",
+            mes_example=(
+                "<START>\n"
+                "{{USER}}: Hello {{Char}}.\n"
+                "{{Char}}: Greetings {{UsEr}}, keep {{ user }} and {{uſer}} literal."
+            ),
+        )
+        profile = ResolvedProfile(is_builtin=False, card=card, card_id=card.id, source="default")
+
+        msgs = build_messages(
+            profile=profile,
+            user_text="Check {{USER}} and {{Char}}.",
+            author_name=author_name,
+            context_tokens=DEFAULT_CONTEXT_TOKENS,
+        )
+        expected_system = (
+            f"{CARD_APPLICATION_INSTRUCTION}\n\n"
+            f"Assistant: {char_name}\n\n"
+            "System guidance:\n"
+            f"Guide as {char_name} for {author_name}.\n\n"
+            "Description:\n"
+            f"Archive owned by {char_name} and {author_name}.\n\n"
+            "Personality:\n"
+            f"Loyal to {author_name} like {char_name}.\n\n"
+            "Scenario:\n"
+            f"{author_name} meets {char_name} at dusk.\n\n"
+            "Example dialogue:\n"
+            f"{author_name}: Hello {char_name}.\n"
+            f"{char_name}: Greetings {author_name}, keep {{{{ user }}}} and {{{{uſer}}}} literal.\n\n"
+            "Reply guidance:\n"
+            f"Address {author_name} as {char_name}."
+        )
+        self.assertEqual(msgs[0].content, expected_system)
+        self.assertEqual(msgs[1].content, "Check {{USER}} and {{Char}}.")
+
+    def test_system_byte_limit_matches_predicate_grid(self) -> None:
+        def old_predicate(s_bytes: int, u_bytes: int, ctx: int) -> bool:
+            if s_bytes + u_bytes > MAX_MESSAGE_BYTES:
+                return False
+            return ((s_bytes + 1) // 2) + ((u_bytes + 1) // 2) <= ctx - CONTENT_TOKEN_OVERHEAD
+
+        for ctx in (MIN_CONTEXT_TOKENS, 13336, MAX_CONTEXT_TOKENS):
+            ceiling = effective_content_byte_ceiling(ctx)
+            u_values = sorted(
+                {
+                    *range(0, 12),
+                    *range(max(0, ceiling - 6), ceiling + 7),
+                    *range(MAX_MESSAGE_BYTES - 6, MAX_MESSAGE_BYTES + 7),
+                    *range(0, min(ceiling + 10, MAX_MESSAGE_BYTES + 10), 19),
+                }
+            )
+            saw_zero = False
+            saw_negative = False
+            for u_bytes in u_values:
+                limit = _system_byte_limit(u_bytes, ctx)
+                empty_ok = old_predicate(0, u_bytes, ctx)
+                self.assertEqual(limit < 0, not empty_ok)
+                if limit == 0:
+                    saw_zero = True
+                    self.assertTrue(empty_ok)
+                    self.assertFalse(old_predicate(1, u_bytes, ctx))
+                elif limit < 0:
+                    saw_negative = True
+                candidate_s = {0, 1, 2, 100, 101}
+                for delta in (-2, -1, 0, 1, 2):
+                    val = limit + delta
+                    if val >= 0:
+                        candidate_s.add(val)
+                for s_bytes in candidate_s:
+                    self.assertEqual(
+                        s_bytes <= limit,
+                        old_predicate(s_bytes, u_bytes, ctx),
+                        f"mismatch at ctx={ctx}, u={u_bytes}, s={s_bytes}, limit={limit}",
+                    )
+            self.assertTrue(saw_zero, f"expected limit == 0 case at ctx={ctx}")
+            self.assertTrue(saw_negative, f"expected limit < 0 case at ctx={ctx}")
+            # Spot-check live fits_two_message_budget when limit == 0.
+            zero_u = ceiling if ctx == MIN_CONTEXT_TOKENS else MAX_MESSAGE_BYTES
+            self.assertEqual(_system_byte_limit(zero_u, ctx), 0)
+            self.assertTrue(fits_two_message_budget("", "u" * zero_u, ctx))
+            self.assertFalse(fits_two_message_budget("s", "u" * zero_u, ctx))
+
     def test_estimate_tokens_formula_and_odd_byte_rounding(self) -> None:
         m1 = ChatMessage("system", "abc")  # 3 bytes -> ceil(3/2)=2
         m2 = ChatMessage("user", "🎉")  # 4 bytes -> ceil(4/2)=2
@@ -503,34 +643,102 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
         self.assertEqual(tight_res.trimmed_fields, ())
 
     def test_field_labels_and_macro_expansions_charged_accurately(self) -> None:
-        # Short template "{{user}} " repeated expands massively with a 64-emoji display name.
+        # Short template "{{USER}}" repeated expands massively with a 64-emoji display name.
         long_emoji_user = "🌟" * 64  # 256 UTF-8 bytes per expansion
-        card = _make_card_record(
+        mandatory = _build_mandatory_system_text("Expander")
+        sys_guidance = f"Greet {long_emoji_user}."
+        base_before_desc = f"{mandatory}\n\nSystem guidance:\n{sys_guidance}\n\nDescription:\n"
+        base_bytes = utf8_byte_length(base_before_desc)
+
+        # 1. At 2048 with an odd-byte user message, rounded token budget binds.
+        odd_user = "hi!"  # 3 bytes -> ceil(3/2) = 2 tokens
+        card_2048 = _make_card_record(
             name="Expander",
-            system_prompt="Greet {{user}}.",
-            description="Desc " + "{{user}}" * 10,  # ~2,565 bytes after expansion!
+            system_prompt="Greet {{USER}}.",
+            description="Desc " + "{{USER}}" * 10,  # ~2,565 bytes after expansion
             personality="",
             scenario="",
             post_history_instructions="",
             mes_example="",
         )
-        profile = ResolvedProfile(is_builtin=False, card=card, card_id=card.id)
-        assembled = assemble_prompt(
-            profile=profile,
-            user_text="hi",
+        profile_2048 = ResolvedProfile(is_builtin=False, card=card_2048, card_id=card_2048.id)
+        assembled_2048 = assemble_prompt(
+            profile=profile_2048,
+            user_text=odd_user,
             author_name=long_emoji_user,
             context_tokens=MIN_CONTEXT_TOKENS,
         )
+        limit_2048 = _system_byte_limit(utf8_byte_length(odd_user), MIN_CONTEXT_TOKENS)
+        expected_emojis_2048 = (limit_2048 - base_bytes - utf8_byte_length("Desc ")) // 4
+        expected_sys_2048 = base_before_desc + "Desc " + ("🌟" * expected_emojis_2048)
+
+        self.assertEqual(assembled_2048.messages[0].content, expected_sys_2048)
+        self.assertEqual(assembled_2048.trimmed_fields, ("description",))
+        self.assertEqual(assembled_2048.omitted_fields, ())
         self.assertTrue(
             fits_two_message_budget(
-                assembled.messages[0].content,
-                assembled.messages[1].content,
+                assembled_2048.messages[0].content,
+                assembled_2048.messages[1].content,
                 MIN_CONTEXT_TOKENS,
             )
         )
-        self.assertIn("description", assembled.trimmed_fields)
-        # Ensure UTF-8 encoding is valid (never split inside a 4-byte emoji).
-        assembled.messages[0].content.encode("utf-8")
+        # Adding the next emoji fails the token limit while staying well below 24 KiB.
+        next_sys_2048 = assembled_2048.messages[0].content + "🌟"
+        self.assertFalse(fits_two_message_budget(next_sys_2048, odd_user, MIN_CONTEXT_TOKENS))
+        self.assertLessEqual(
+            utf8_byte_length(next_sys_2048) + utf8_byte_length(odd_user),
+            MAX_MESSAGE_BYTES,
+        )
+        self.assertGreater(
+            estimate_tokens((ChatMessage("system", next_sys_2048), assembled_2048.messages[1])),
+            MIN_CONTEXT_TOKENS - INPUT_TOKEN_RESERVE,
+        )
+        _serialize_messages(assembled_2048.messages)
+
+        # 2. At 32768, the 24 KiB aggregate byte cap binds.
+        card_max = _make_card_record(
+            name="Expander",
+            system_prompt="Greet {{USER}}.",
+            description="Desc " + "{{USER}}" * 100,  # 805 raw bytes -> 25,605 bytes expanded
+            personality="",
+            scenario="",
+            post_history_instructions="",
+            mes_example="",
+        )
+        profile_max = ResolvedProfile(is_builtin=False, card=card_max, card_id=card_max.id)
+        assembled_max = assemble_prompt(
+            profile=profile_max,
+            user_text=odd_user,
+            author_name=long_emoji_user,
+            context_tokens=MAX_CONTEXT_TOKENS,
+        )
+        limit_max = _system_byte_limit(utf8_byte_length(odd_user), MAX_CONTEXT_TOKENS)
+        self.assertEqual(limit_max, MAX_MESSAGE_BYTES - utf8_byte_length(odd_user))
+        expected_emojis_max = (limit_max - base_bytes - utf8_byte_length("Desc ")) // 4
+        expected_sys_max = base_before_desc + "Desc " + ("🌟" * expected_emojis_max)
+
+        self.assertEqual(assembled_max.messages[0].content, expected_sys_max)
+        self.assertEqual(assembled_max.trimmed_fields, ("description",))
+        self.assertEqual(assembled_max.omitted_fields, ())
+        self.assertTrue(
+            fits_two_message_budget(
+                assembled_max.messages[0].content,
+                assembled_max.messages[1].content,
+                MAX_CONTEXT_TOKENS,
+            )
+        )
+        # Adding the next emoji exceeds the 24 KiB cap while staying below the token limit.
+        next_sys_max = assembled_max.messages[0].content + "🌟"
+        self.assertFalse(fits_two_message_budget(next_sys_max, odd_user, MAX_CONTEXT_TOKENS))
+        self.assertGreater(
+            utf8_byte_length(next_sys_max) + utf8_byte_length(odd_user),
+            MAX_MESSAGE_BYTES,
+        )
+        self.assertLessEqual(
+            estimate_tokens((ChatMessage("system", next_sys_max), assembled_max.messages[1])),
+            MAX_CONTEXT_TOKENS - INPUT_TOKEN_RESERVE,
+        )
+        _serialize_messages(assembled_max.messages)
 
     def test_cjk_and_emoji_code_point_prefix_clipping(self) -> None:
         # CJK (3 bytes/char) and emoji (4 bytes/char) in both user text and card fields.
@@ -562,17 +770,19 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
                 _serialize_messages(assembled.messages)
 
     def test_example_blocks_stop_at_first_overflow(self) -> None:
-        # Block 0 fits; block 1 overflows; block 2 is tiny and MUST NOT be admitted after block 1 overflows.
+        # Macro-expansion case: block 0 fits; block 1 fits turn 0 but overflows on turn 1
+        # after macro expansion and label framing; block 2 is tiny and MUST NOT be admitted.
+        long_emoji_user = "🌟" * 64  # 256 UTF-8 bytes
         mes_example = (
             "<START>\n"
-            "{{user}}: First.\n"
-            "{{char}}: Reply one.\n"
+            "{{USER}}: First.\n"
+            "{{Char}}: Reply one.\n"
             "<START>\n"
-            "{{user}}: " + ("B" * 1800) + "\n"
-            "{{char}}: Huge reply.\n"
+            "{{USER}}: Short opening turn.\n"
+            "{{Char}}: " + ("{{USER}}" * 6) + "\n"
             "<START>\n"
-            "{{user}}: Tiny.\n"
-            "{{char}}: Ok."
+            "{{USER}}: Tiny.\n"
+            "{{Char}}: Ok."
         )
         card = _make_card_record(
             name="ExBot",
@@ -587,15 +797,120 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
         assembled = assemble_prompt(
             profile=profile,
             user_text="hello",
-            author_name="Sam",
+            author_name=long_emoji_user,
             context_tokens=MIN_CONTEXT_TOKENS,
         )
         sys_text = assembled.messages[0].content
         self.assertEqual(assembled.admitted_examples, 1)
         self.assertEqual(assembled.skipped_examples, 2)
-        self.assertIn("Sam: First.\nExBot: Reply one.", sys_text)
-        self.assertNotIn("Huge reply.", sys_text)
-        self.assertNotIn("Sam: Tiny.", sys_text)
+        self.assertIn(f"{long_emoji_user}: First.\nExBot: Reply one.", sys_text)
+        self.assertNotIn("Short opening turn.", sys_text)
+        self.assertNotIn("Tiny.", sys_text)
+        self.assertTrue(
+            fits_two_message_budget(
+                sys_text,
+                assembled.messages[1].content,
+                MIN_CONTEXT_TOKENS,
+            )
+        )
+
+        # Direct _render_example_block assertions for block 1: prove turn 0 fits within
+        # the remaining prompt allowance while turn 1 overflows, and check the exact
+        # rendered-size boundary (one byte under -> None, exact size -> (text, bytes)).
+        block_1 = card.definition["examples"][1]
+        names = MacroNames(char="ExBot", user=long_emoji_user)
+        block_1_allowance = (
+            _system_byte_limit(
+                utf8_byte_length(assembled.messages[1].content),
+                MIN_CONTEXT_TOKENS,
+            )
+            - utf8_byte_length(sys_text)
+            - 2
+        )
+        expected_turn_0 = f"{long_emoji_user}: Short opening turn."
+        self.assertEqual(
+            _render_example_block(block_1[:1], names, max_bytes=block_1_allowance),
+            (expected_turn_0, utf8_byte_length(expected_turn_0)),
+        )
+        self.assertIsNone(
+            _render_example_block(block_1, names, max_bytes=block_1_allowance)
+        )
+        expected_block_1_text = (
+            f"{expected_turn_0}\nExBot: {long_emoji_user * 6}"
+        )
+        expected_block_1_bytes = utf8_byte_length(expected_block_1_text)
+        self.assertIsNone(
+            _render_example_block(
+                block_1, names, max_bytes=expected_block_1_bytes - 1
+            )
+        )
+        self.assertEqual(
+            _render_example_block(
+                block_1, names, max_bytes=expected_block_1_bytes
+            ),
+            (expected_block_1_text, expected_block_1_bytes),
+        )
+
+        # No-macro case: block 0 fits; block 1 overflows on turn 0 with literal text only;
+        # block 2 is tiny and MUST NOT be admitted after block 1 overflows.
+        no_macro_mes_example = (
+            "<START>\n"
+            "{{user}}: First.\n"
+            "{{char}}: Reply one.\n"
+            "<START>\n"
+            "{{user}}: " + ("B" * 1800) + "\n"
+            "{{char}}: Huge reply.\n"
+            "<START>\n"
+            "{{user}}: Tiny.\n"
+            "{{char}}: Ok."
+        )
+        no_macro_card = _make_card_record(
+            name="ExBot",
+            description="Short desc.",
+            personality="",
+            scenario="",
+            system_prompt="",
+            post_history_instructions="",
+            mes_example=no_macro_mes_example,
+        )
+        no_macro_profile = ResolvedProfile(
+            is_builtin=False, card=no_macro_card, card_id=no_macro_card.id
+        )
+        no_macro_assembled = assemble_prompt(
+            profile=no_macro_profile,
+            user_text="hello",
+            author_name="Sam",
+            context_tokens=MIN_CONTEXT_TOKENS,
+        )
+        no_macro_sys = no_macro_assembled.messages[0].content
+        self.assertEqual(no_macro_assembled.admitted_examples, 1)
+        self.assertEqual(no_macro_assembled.skipped_examples, 2)
+        self.assertIn("Sam: First.\nExBot: Reply one.", no_macro_sys)
+        self.assertNotIn("Huge reply.", no_macro_sys)
+        self.assertNotIn("Sam: Tiny.", no_macro_sys)
+        self.assertTrue(
+            fits_two_message_budget(
+                no_macro_sys,
+                no_macro_assembled.messages[1].content,
+                MIN_CONTEXT_TOKENS,
+            )
+        )
+        no_macro_block_1 = no_macro_card.definition["examples"][1]
+        no_macro_allowance = (
+            _system_byte_limit(
+                utf8_byte_length(no_macro_assembled.messages[1].content),
+                MIN_CONTEXT_TOKENS,
+            )
+            - utf8_byte_length(no_macro_sys)
+            - 2
+        )
+        self.assertIsNone(
+            _render_example_block(
+                no_macro_block_1[:1],
+                MacroNames(char="ExBot", user="Sam"),
+                max_bytes=no_macro_allowance,
+            )
+        )
 
     def test_mandatory_system_reserve_within_512_bytes(self) -> None:
         emoji_name = "🦊" * 64  # 256 UTF-8 bytes
@@ -1612,13 +1927,13 @@ class TestEmbeddedLoreActivation(unittest.TestCase):
         entries = [
             _lore_entry(
                 keys=["vault"],
-                content="Hello {{user}} {{original}}",
+                content="Hello {{USER}} {{original}}",
                 position="after_char",
                 insertion_order=100,
             ),
             _lore_entry(
                 keys=["vault"],
-                content="Fallback for {{char}}.",
+                content="Fallback for {{Char}}.",
                 position="after_char",
                 insertion_order=10,
             ),

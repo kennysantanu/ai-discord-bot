@@ -653,17 +653,54 @@ class TestCardNormalizationAndLimits(unittest.TestCase):
         self.assertTrue(any("first 16" in w for w in norm.warnings))
         self.assertTrue(any("Example block 1" in w for w in norm.warnings))
 
+    def test_example_speaker_variants_rejected(self) -> None:
+        mes_example = (
+            "<START>\n"
+            "{{ user }}: x\n"
+            "<START>\n"
+            "{{uſer}}: x\n"
+            "<START>\n"
+            "{{user}} : x"
+        )
+        norm = normalize_character_card(_json_bytes(_v1_card(mes_example=mes_example)))
+        self.assertEqual(norm.definition["examples"], [])
+        self.assertEqual(
+            norm.definition["unrecognized_examples"],
+            [
+                "{{ user }}: x",
+                "{{uſer}}: x",
+                "{{user}} : x",
+            ],
+        )
+        self.assertEqual(
+            norm.warnings,
+            (
+                "Example block 0 was not recognized and will not be assembled.",
+                "Example block 1 was not recognized and will not be assembled.",
+                "Example block 2 was not recognized and will not be assembled.",
+            ),
+        )
+
     def test_unsupported_macro_placeholders_preserved_and_warned(self) -> None:
         card = _v2_card(
             {
-                "system_prompt": "Keep {{original}} and greet {{USER}} as {{Char}} ({{user}}/{{char}}).",
+                "system_prompt": (
+                    "Keep {{original}}, {{ user }}, and {{uſer}} and greet {{USER}} "
+                    "as {{Char}} ({{user}}/{{char}})."
+                ),
                 "description": "Time is {{time}} for {{User}} and {{CHAR}}.",
                 "mes_example": "<START>\n{{USER}}: Hello {{Char}}!\n{{Char}}: Welcome back, {{USER}}.",
             }
         )
         norm = normalize_character_card(_json_bytes(card))
         self.assertIn("{{original}}", norm.definition["system_prompt"])
+        self.assertIn("{{ user }}", norm.definition["system_prompt"])
+        self.assertIn("{{uſer}}", norm.definition["system_prompt"])
+        self.assertIn("{{USER}}", norm.definition["system_prompt"])
+        self.assertIn("{{Char}}", norm.definition["system_prompt"])
         self.assertIn("{{time}}", norm.definition["description"])
+        self.assertIn("{{User}}", norm.definition["description"])
+        self.assertIn("{{CHAR}}", norm.definition["description"])
         self.assertEqual(
             norm.definition["examples"],
             [
@@ -679,6 +716,8 @@ class TestCardNormalizationAndLimits(unittest.TestCase):
             (
                 "Unsupported placeholder {{time}} in description; preserved literally.",
                 "Unsupported placeholder {{original}} in system_prompt; preserved literally.",
+                "Unsupported placeholder {{ user }} in system_prompt; preserved literally.",
+                "Unsupported placeholder {{uſer}} in system_prompt; preserved literally.",
             ),
         )
 
