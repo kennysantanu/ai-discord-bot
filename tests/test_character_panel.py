@@ -1473,12 +1473,30 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             self.assertIn(">\n\nLeading line preserved</textarea>", invalid_create.text)
             self.assertEqual(self._current_revision(), rev0)
 
-            # 2. Malformed form structure (extra field, duplicate field, invalid revision) returns 400.
+            # 2. Malformed form structure (missing/extra/duplicate/non-string field, invalid revision) returns 400.
+            valid_create_items = [
+                ("csrf_token", self.csrf),
+                ("revision", str(rev0)),
+                ("name", "Ok"),
+                ("description", ""),
+                ("personality", ""),
+                ("scenario", ""),
+                ("system_prompt", ""),
+                ("post_history_instructions", ""),
+                ("examples", ""),
+            ]
             for bad_items in (
-                [("csrf_token", self.csrf), ("revision", str(rev0)), ("name", "Ok"), ("extra", "1")],
-                [("csrf_token", self.csrf), ("revision", str(rev0)), ("name", "A"), ("name", "B")],
-                [("csrf_token", self.csrf), ("revision", "nope"), ("name", "Ok")],
-                [("csrf_token", self.csrf), ("revision", "-1"), ("name", "Ok")],
+                [pair for pair in valid_create_items if pair[0] != "description"],
+                [*valid_create_items, ("extra", "1")],
+                [*valid_create_items, ("name", "B")],
+                [
+                    (k, "nope" if k == "revision" else v)
+                    for k, v in valid_create_items
+                ],
+                [
+                    (k, "-1" if k == "revision" else v)
+                    for k, v in valid_create_items
+                ],
             ):
                 bad_resp = await self.client.post(
                     "/characters/new",
@@ -1486,6 +1504,25 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                     headers={"content-type": "application/x-www-form-urlencoded"},
                 )
                 self.assertEqual(bad_resp.status_code, 400, bad_items)
+                self.assertIn("Invalid character submission. Reload and try again.", bad_resp.text)
+            non_string_create = await self.client.post(
+                "/characters/new",
+                data={
+                    "csrf_token": self.csrf,
+                    "revision": str(rev0),
+                    "name": "Ok",
+                    "personality": "",
+                    "scenario": "",
+                    "system_prompt": "",
+                    "post_history_instructions": "",
+                    "examples": "",
+                },
+                files={"description": ("desc.txt", b"not a string", "text/plain")},
+                follow_redirects=False,
+            )
+            self.assertEqual(non_string_create.status_code, 400)
+            self.assertIn("Invalid character submission. Reload and try again.", non_string_create.text)
+            self.assertEqual(self._current_revision(), rev0)
 
             # 3. Valid custom creation redirects 303 to detail with unassigned card, empty lore/metadata, and redacted audit.
             secret_prompt = "PRIVATE_CUSTOM_PROMPT_TEXT"
@@ -1672,11 +1709,58 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                     "csrf_token": self.csrf,
                     "revision": str(self._current_revision()),
                     "name": "Missing",
+                    "description": "",
+                    "personality": "",
+                    "scenario": "",
+                    "system_prompt": "",
+                    "post_history_instructions": "",
+                    "examples": "",
                 },
                 follow_redirects=False,
             )
             self.assertEqual(missing_edit.status_code, 404)
 
+        self.provider.probe.assert_not_awaited()
+
+    async def test_incomplete_edit_missing_description_returns_400_and_preserves_definition(self) -> None:
+        imp = await self._import_upload(_json_bytes(_v1_card(name="Complete Card")))
+        self.assertEqual(imp.status_code, 303)
+        card_id = int(imp.headers["location"].split("/characters/", 1)[1].split("?", 1)[0])
+
+        before = get_character_card(self.conn, card_id)
+        assert before is not None
+        self.assertTrue(before.definition["description"])
+        rev_before = self._current_revision()
+
+        resp = await self.client.post(
+            f"/characters/{card_id}",
+            data={
+                "csrf_token": self.csrf,
+                "revision": str(rev_before),
+                "name": "Should Not Save",
+                "personality": "Changed personality",
+                "scenario": "Changed scenario",
+                "system_prompt": "Changed system prompt",
+                "post_history_instructions": "Changed post history",
+                "examples": "",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Invalid character submission. Reload and try again.", resp.text)
+        self.assertEqual(self._current_revision(), rev_before)
+
+        after = get_character_card(self.conn, card_id)
+        assert after is not None
+        self.assertEqual(after.name, before.name)
+        self.assertEqual(after.definition, before.definition)
+        self.assertEqual(after, before)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'character.card.update'"
+            ).fetchone()[0],
+            0,
+        )
         self.provider.probe.assert_not_awaited()
 
     async def test_seed_and_imported_card_share_edit_save_and_delete_ui_flow(self) -> None:

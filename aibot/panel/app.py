@@ -660,17 +660,19 @@ def _parse_character_editor_form(items: list[tuple[str, Any]]) -> tuple[int, Cha
         ):
             raise ValueError("Invalid character form submission")
         seen[key] = value
-    revision = _parse_strict_int(seen.get("revision"))
+    if seen.keys() != _CHARACTER_EDITOR_ALLOWED_FIELDS:
+        raise ValueError("Invalid character form submission")
+    revision = _parse_strict_int(seen["revision"])
     if revision < 0:
         raise ValueError("Negative revision")
     draft = CharacterCardDraft(
-        name=seen.get("name", ""),
-        description=seen.get("description", ""),
-        personality=seen.get("personality", ""),
-        scenario=seen.get("scenario", ""),
-        system_prompt=seen.get("system_prompt", ""),
-        post_history_instructions=seen.get("post_history_instructions", ""),
-        examples_text=seen.get("examples", ""),
+        name=seen["name"],
+        description=seen["description"],
+        personality=seen["personality"],
+        scenario=seen["scenario"],
+        system_prompt=seen["system_prompt"],
+        post_history_instructions=seen["post_history_instructions"],
+        examples_text=seen["examples"],
     )
     return revision, draft
 
