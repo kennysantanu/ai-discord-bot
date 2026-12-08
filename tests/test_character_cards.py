@@ -1726,7 +1726,7 @@ class TestCharacterCardsMigration(unittest.TestCase):
             update_chat_profiles,
         )
 
-        # Build the exact PR 2 schema (migrations 1..7 only).
+        # Build an earlier schema (migrations 1..7 only).
         mig_007_dir = self.tmp / "mig_007"
         mig_007_dir.mkdir()
         with default_migrations_dir() as pkg_dir:
@@ -1741,7 +1741,7 @@ class TestCharacterCardsMigration(unittest.TestCase):
             ):
                 shutil.copy2(pkg_dir / name, mig_007_dir / name)
 
-        # Exact PR 2 pinned lore fixture from test_pinned_normalizer_v1_lore_shape_and_defaults.
+        # Exact pinned lore fixture from test_pinned_normalizer_v1_lore_shape_and_defaults.
         pinned_fixture = _v3_card(
             {
                 "name": "Pinned Lore Fixture",
@@ -1846,7 +1846,7 @@ class TestCharacterCardsMigration(unittest.TestCase):
             original_id = imported.card_id
             original_hash = imported.import_hash
 
-            # Upgrade from PR 2 schema to latest schema (migrations 8, 9, and 10).
+            # Upgrade from an earlier schema to latest schema (migrations 8, 9, and 10).
             self.assertEqual(migrate(conn), [8, 9, 10])
             self.assertEqual(current_version(conn), 10)
 

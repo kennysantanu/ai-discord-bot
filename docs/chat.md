@@ -194,10 +194,9 @@ migration records or edit the schema to bypass the version check.
 Migration 010 seeds an editable **Assistant** character card and assigns it as
 **Default assistant** only when no default card is currently selected. Because
 the seeded card becomes a numeric assignment on upgrade, a pre-010 bot running
-against a migrated database treats it as a regular character card instead of
-matching the stock context-`0` payload, and a running old bot only picks up
-later edits to the seeded card after it is upgraded and restarted. Use a
-coordinated restart of both services:
+against a migrated database reads its latest saved definition but lacks the
+factory match, so it uses the regular card prompt instead of the stock
+context-free payload. Use a coordinated restart of both services:
 
 1. Stop both the bot and panel services before either upgraded image starts.
 2. Take a consistent SQLite backup (using SQLite's backup API) and back up the
@@ -206,8 +205,9 @@ coordinated restart of both services:
    needed.
 4. Start the upgraded bot service first so it applies migration 010, then start
    the upgraded panel service.
-5. Verify both services start cleanly and report schema version `010` (for
-   example through startup logs or `python -m aibot migrate`).
+5. Verify that both services start cleanly and that startup logs report
+   `version=10`. Running `python -m aibot migrate` applies pending migrations
+   rather than performing a read-only check.
 
 To roll back migration 010, stop both services, restore the pre-010 SQLite
 backup and its matching Fernet key file, and start both previous images.
