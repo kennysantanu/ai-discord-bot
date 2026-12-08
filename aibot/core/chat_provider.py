@@ -26,6 +26,10 @@ SYSTEM_INSTRUCTION = (
     "Do not request tools or claim to have accessed attachments or conversation history."
 )
 PROBE_PROMPT = "Reply with OK."
+OPENCODE_USER_AGENT = "ai-discord-bot/1.0"
+OPENCODE_SESSION_HEADER = "x-opencode-session"
+PROBE_SESSION_ID = "aibot-probe"
+DEFAULT_OPENCODE_SESSION_ID = "aibot-default"
 ChatRole = Literal["system", "user", "assistant"]
 _VALID_ROLES = frozenset({"system", "user", "assistant"})
 _ERROR_CATEGORIES = frozenset({
@@ -88,6 +92,25 @@ def _serialize_messages(messages: Sequence[ChatMessage]) -> list[dict[str, str]]
             raise ChatProviderError("invalid_request")
         serialized.append({"role": message.role, "content": message.content})
     return serialized
+
+
+def _is_opencode_host(host: str) -> bool:
+    normalized = host.lower()
+    return normalized == "opencode.ai" or normalized.endswith(".opencode.ai")
+
+
+def _normalize_session_id(session_id: str | None) -> str | None:
+    if session_id is None:
+        return None
+    if (
+        not isinstance(session_id, str)
+        or len(session_id) > 256
+        or not session_id.isascii()
+        or any(ord(c) < 32 or ord(c) == 127 for c in session_id)
+    ):
+        raise ChatProviderError("invalid_request")
+    stripped = session_id.strip()
+    return stripped or None
 
 
 def _address(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -182,6 +205,8 @@ class ChatProvider:
         model: str,
         api_key: Secret | None,
         messages: Sequence[ChatMessage],
+        *,
+        session_id: str | None = None,
     ) -> str:
         if self._closed:
             raise ChatProviderError("transport_closed")
@@ -190,7 +215,14 @@ class ChatProvider:
         self._inflight += 1
         try:
             return await asyncio.wait_for(
-                self._request(base_url, model, api_key, messages), timeout=self._deadline
+                self._request(
+                    base_url,
+                    model,
+                    api_key,
+                    messages,
+                    session_id=session_id,
+                ),
+                timeout=self._deadline,
             )
         except ChatProviderError:
             raise
@@ -204,7 +236,13 @@ class ChatProvider:
             self._inflight -= 1
 
     async def probe(self, base_url: str, model: str, api_key: Secret | None) -> None:
-        await self.complete(base_url, model, api_key, PROBE_MESSAGES)
+        await self.complete(
+            base_url,
+            model,
+            api_key,
+            PROBE_MESSAGES,
+            session_id=PROBE_SESSION_ID,
+        )
 
     async def _request(
         self,
@@ -212,6 +250,8 @@ class ChatProvider:
         model: str,
         api_key: Secret | None,
         messages: Sequence[ChatMessage],
+        *,
+        session_id: str | None = None,
     ) -> str:
         if self._closed:
             raise ChatProviderError("transport_closed")
@@ -247,6 +287,7 @@ class ChatProvider:
         ):
             raise ChatProviderError("invalid_request")
         payload_messages = _serialize_messages(messages)
+        normalized_session_id = _normalize_session_id(session_id)
         headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
         if api_key is not None:
             if not isinstance(api_key, Secret):
@@ -255,6 +296,9 @@ class ChatProvider:
             if not raw_key or len(raw_key) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in raw_key):
                 raise ChatProviderError("invalid_request")
             headers["Authorization"] = f"Bearer {raw_key}"
+        if _is_opencode_host(host):
+            headers["User-Agent"] = OPENCODE_USER_AGENT
+            headers[OPENCODE_SESSION_HEADER] = normalized_session_id or DEFAULT_OPENCODE_SESSION_ID
 
         owned_resolver = self._resolver is None
         delegate = self._resolver if self._resolver is not None else aiohttp.resolver.DefaultResolver()

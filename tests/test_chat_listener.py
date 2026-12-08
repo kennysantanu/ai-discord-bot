@@ -13,7 +13,12 @@ from unittest.mock import AsyncMock, patch
 
 try:
     import discord
-    from aibot.bot.chat import FAILURE_REPLY, MentionChat, MentionCooldowns
+    from aibot.bot.chat import (
+        FAILURE_REPLY,
+        MentionChat,
+        MentionCooldowns,
+        build_mention_session_id,
+    )
     from aibot.bot.client import AIBot
     from aibot.core.chat_prompt import (
         CONTEXT_AVAILABLE_INSTRUCTION,
@@ -122,6 +127,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                 ChatMessage("system", SYSTEM_INSTRUCTION),
                 ChatMessage("user", "current  text"),
             ],
+            session_id=build_mention_session_id(7, 10, 1),
         )
         self.assert_reply(msg, ("@everyone " + "x" * 2200)[:2000])
 
@@ -179,7 +185,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
     async def test_revision_change_including_fallback_suppresses_inflight(self):
         self.enable()
         entered, release = asyncio.Event(), asyncio.Event()
-        async def delayed(*_):
+        async def delayed(*_args, **_kwargs):
             entered.set()
             await release.wait()
             return "obsolete"
@@ -194,7 +200,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
 
     async def test_channel_change_suppresses_inflight_and_error_reply(self):
         self.enable()
-        async def removed(*_):
+        async def removed(*_args, **_kwargs):
             self.conn.execute("DELETE FROM channel_allowlist")
             raise RuntimeError("private")
         self.provider.complete.side_effect = removed
@@ -454,7 +460,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                     self.now += 10
                     entered, release = asyncio.Event(), asyncio.Event()
 
-                    async def delayed(*_):
+                    async def delayed(*_args, **_kwargs):
                         entered.set()
                         await release.wait()
                         return "stale reply"
@@ -1015,7 +1021,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         # 1. Delayed provider: advance past 10s user cooldown while first request is awaiting provider.
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def _delayed(*_):
+        async def _delayed(*_args, **_kwargs):
             entered.set()
             await release.wait()
             return "first reply"
@@ -1060,7 +1066,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.now += 15.0
         cancel_entered = asyncio.Event()
 
-        async def _hang(*_):
+        async def _hang(*_args, **_kwargs):
             cancel_entered.set()
             await asyncio.Future()
 
@@ -1293,6 +1299,131 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("BEFORE_SECRET_LORE", log_dump)
         self.assertNotIn("AFTER_SECRET_LORE", log_dump)
         self.assert_reply(msg, "model reply")
+
+    async def test_mention_session_id_stability_isolation_and_opencode_headers(self):
+        import json
+
+        self.enable()
+        msg_a = message("<@99> private text sk-token-123", user=1, channel=10, guild=7, display_name="Alice")
+        await self.chat.handle(msg_a, 99)
+        sid_a = self.provider.complete.call_args.kwargs["session_id"]
+
+        self.assertEqual(sid_a, build_mention_session_id(7, 10, 1))
+        self.assertRegex(sid_a, r"^aibot-[0-9a-f]{64}$")
+        for forbidden in ("private", "sk-token-123", "Alice"):
+            self.assertNotIn(forbidden, sid_a)
+
+        # Same guild/channel/author with different message text and display name keeps exact same id.
+        self.now += 10
+        self.provider.complete.reset_mock()
+        msg_a_again = message("<@99> completely different message", user=1, channel=10, guild=7, display_name="Renamed")
+        await self.chat.handle(msg_a_again, 99)
+        sid_a_again = self.provider.complete.call_args.kwargs["session_id"]
+        self.assertEqual(sid_a_again, sid_a)
+
+        # Different channel/thread with same guild and author produces a different id.
+        self.now += 10
+        self.provider.complete.reset_mock()
+        msg_thread = message("<@99> in thread", user=1, channel=11, parent=10, guild=7, display_name="Alice")
+        await self.chat.handle(msg_thread, 99)
+        sid_thread = self.provider.complete.call_args.kwargs["session_id"]
+        self.assertEqual(sid_thread, build_mention_session_id(7, 11, 1))
+        self.assertNotEqual(sid_thread, sid_a)
+
+        # Different author in same channel produces a different id.
+        self.now += 10
+        self.provider.complete.reset_mock()
+        msg_other_author = message("<@99> from bob", user=2, channel=10, guild=7, display_name="Bob")
+        await self.chat.handle(msg_other_author, 99)
+        sid_other_author = self.provider.complete.call_args.kwargs["session_id"]
+        self.assertEqual(sid_other_author, build_mention_session_id(7, 10, 2))
+        self.assertNotEqual(sid_other_author, sid_a)
+        self.assertNotEqual(sid_other_author, sid_thread)
+
+        # Different guild produces a different id.
+        self.assertNotEqual(build_mention_session_id(8, 10, 1), sid_a)
+
+        # End-to-end with real ChatProvider: opencode.ai gets headers; non-opencode omits them; JSON body stays clean.
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        class _FakeResponse:
+            status = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            @property
+            def content(self):
+                return self
+
+            async def iter_chunked(self, _):
+                yield json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
+
+        def fake_post(_session, url, **kwargs):
+            calls.append((url, kwargs))
+            return _FakeResponse()
+
+        provider = ChatProvider(self.config)
+        chat = MentionChat(self.config, self.conn, provider, cooldowns=self.cooldowns)
+        try:
+            rev = self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()[0]
+            update_chat_settings(
+                self.conn,
+                ChatSettingsUpdate(
+                    expected_revision=rev,
+                    enabled=True,
+                    fallback_reply="zzz",
+                    base_url="https://opencode.ai/inference/go/openai/v1",
+                    model="deepseek-v4.1-flash",
+                ),
+                key_file=None,
+                actor="test",
+            )
+            with patch("aibot.core.chat_provider.aiohttp.ClientSession.post", fake_post):
+                self.now += 10
+                await chat.handle(message("<@99> hi opencode", user=1, channel=10, guild=7), 99)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(
+                    calls[0][1]["headers"],
+                    {
+                        "Accept": "application/json",
+                        "Accept-Encoding": "identity",
+                        "User-Agent": "ai-discord-bot/1.0",
+                        "x-opencode-session": sid_a,
+                    },
+                )
+                self.assertEqual(set(calls[0][1]["json"].keys()), {"model", "messages", "stream", "max_tokens"})
+
+                rev = self.conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()[0]
+                update_chat_settings(
+                    self.conn,
+                    ChatSettingsUpdate(
+                        expected_revision=rev,
+                        enabled=True,
+                        fallback_reply="zzz",
+                        base_url="https://provider.example/v1",
+                        model="other-model",
+                    ),
+                    key_file=None,
+                    actor="test",
+                )
+                self.now += 10
+                await chat.handle(message("<@99> hi other", user=1, channel=10, guild=7), 99)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(
+                    calls[1][1]["headers"],
+                    {
+                        "Accept": "application/json",
+                        "Accept-Encoding": "identity",
+                    },
+                )
+                self.assertEqual(set(calls[1][1]["json"].keys()), {"model", "messages", "stream", "max_tokens"})
+        finally:
+            await provider.close()
 
 
 if __name__ == "__main__":

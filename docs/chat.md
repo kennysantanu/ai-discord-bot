@@ -121,6 +121,20 @@ mount only. If the bot has a missing or different Fernet file, the panel can sho
 `configured` while the bot returns the generic failure without contacting the
 provider. Keep both mounts and paths in sync.
 
+## Configure OpenCode Go
+
+To use OpenCode Go from **Chat settings**, set **Base URL** to
+`https://opencode.ai/inference/go/openai/v1`, set **Model** to
+`deepseek-v4.1-flash`, and enter your API key in the **API key** field.
+
+For requests to `opencode.ai` or its subdomains, the chat transport
+automatically sends `User-Agent: ai-discord-bot/1.0` and the required
+`x-opencode-session` header. Settings verification probes send
+`aibot-probe`. Mention replies send a stable `aibot-` prefixed SHA-256 hash
+derived only from the guild, channel or thread, and author IDs (without
+message text, usernames, or tokens), and requests without a session ID fall
+back to `aibot-default`. Requests to other hosts do not send these headers.
+
 ## Configure keyless LM Studio HTTP
 
 Set `AIBOT_CHAT_LOCAL_ORIGIN` and `AIBOT_CHAT_LOCAL_IP` in both services. For example,

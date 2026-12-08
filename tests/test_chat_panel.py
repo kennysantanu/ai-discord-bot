@@ -773,7 +773,7 @@ class TestChatPanel(_ChatPanelFixture):
         try:
             entered, release = asyncio.Event(), asyncio.Event()
 
-            async def delayed_complete(*_):
+            async def delayed_complete(*_args, **_kwargs):
                 entered.set()
                 await release.wait()
                 return "stale card reply"
@@ -1201,6 +1201,76 @@ class TestChatPanel(_ChatPanelFixture):
                 app.state.chat_provider.probe.assert_not_awaited()
         finally:
             conn.close()
+
+    async def test_opencode_probe_sends_probe_session_header_and_non_opencode_omits_it(self):
+        calls = []
+
+        class _FakeResponse:
+            status = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            @property
+            def content(self):
+                return self
+
+            async def iter_chunked(self, _):
+                yield json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode()
+
+        def fake_post(_session, url, **kwargs):
+            calls.append((url, kwargs))
+            return _FakeResponse()
+
+        self.app.state.chat_provider = ChatProvider(self.config)
+        with patch("aibot.core.chat_provider.aiohttp.ClientSession.post", fake_post):
+            opencode_save = await self.client.post(
+                "/chat",
+                data=self.form(
+                    base_url="https://opencode.ai/inference/go/openai/v1",
+                    model="deepseek-v4.1-flash",
+                    api_key="fixture-only-key",
+                    enabled="on",
+                ),
+            )
+            self.assertEqual(opencode_save.status_code, 303, opencode_save.text)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "https://opencode.ai/inference/go/openai/v1/chat/completions")
+            self.assertEqual(
+                calls[0][1]["headers"],
+                {
+                    "Accept": "application/json",
+                    "Accept-Encoding": "identity",
+                    "Authorization": "Bearer fixture-only-key",
+                    "User-Agent": "ai-discord-bot/1.0",
+                    "x-opencode-session": "aibot-probe",
+                },
+            )
+            self.assertEqual(set(calls[0][1]["json"].keys()), {"model", "messages", "stream", "max_tokens"})
+
+            other_save = await self.client.post(
+                "/chat",
+                data=self.form(
+                    base_url="https://provider.example/v1",
+                    model="fixture-model",
+                    clear_key="on",
+                    enabled="on",
+                ),
+            )
+            self.assertEqual(other_save.status_code, 303, other_save.text)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(
+                calls[1][1]["headers"],
+                {
+                    "Accept": "application/json",
+                    "Accept-Encoding": "identity",
+                },
+            )
+            self.assertEqual(set(calls[1][1]["json"].keys()), {"model", "messages", "stream", "max_tokens"})
 
 
 class _ChatPageParser(HTMLParser):
