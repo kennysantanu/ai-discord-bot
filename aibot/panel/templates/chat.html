@@ -135,12 +135,18 @@
         <div class="field">
           <label for="default_character_id">Default assistant</label>
           <select id="default_character_id" name="default_character_id" aria-describedby="default-assistant-help">
-            <option value=""{% if not profiles.default_selection %} selected{% endif %}>Built-in assistant</option>
+            <option value=""{% if not profiles.default_selection %} selected{% endif %}>No card selected</option>
+            {% if profiles.default_unavailable %}
+            <option value="{{ profiles.default_selection }}" selected>Stock assistant (selected character unavailable) (#{{ profiles.default_selection }})</option>
+            {% endif %}
             {% for card in profiles.cards %}
             <option value="{{ card.id }}"{% if profiles.default_selection == (card.id | string) %} selected{% endif %}>{{ card.label }}</option>
             {% endfor %}
           </select>
-          <p id="default-assistant-help" class="help">Applies to allowed channels set to Inherit and their threads. Manage cards on the <a href="/characters">Characters</a> page.</p>
+          <p id="default-assistant-help" class="help">Applies to allowed channels set to Inherit and their threads. Choosing No card selected uses the stock prompt. Manage cards on the <a href="/characters">Characters</a> page.</p>
+          {% if profiles.default_unavailable %}
+          <p class="help" data-unavailable-default>Configured character ID #{{ profiles.default_selection }} is unavailable. The bot uses the factory prompt for that turn.</p>
+          {% endif %}
         </div>
 
         <div class="field">
@@ -178,7 +184,7 @@
 
       <div class="chat-channel-assignments" data-chat-channel-assignments>
         <h3 class="chat-subheading">Allowed channel assignments</h3>
-        <p class="help">Choose Inherit, Built-in assistant, or a character card for each catalogued allowed channel. Threads inherit their parent channel's selection. Removing a channel from the allowlist removes its override.</p>
+        <p class="help">Choose Inherit, Stock assistant, or a character card for each catalogued allowed channel. Threads inherit their parent channel's selection. Removing a channel from the allowlist removes its override.</p>
         {% if profiles.channel_assignments %}
         <div class="table-wrap" tabindex="0" role="region" aria-label="Allowed channel assistant assignments">
           <table>
@@ -199,7 +205,10 @@
                 <td data-label="Selection">
                   <select id="channel-override-{{ ch.channel_id }}" name="channel_override:{{ ch.channel_id }}">
                     <option value="inherit"{% if ch.selection_value == "inherit" %} selected{% endif %}>Inherit</option>
-                    <option value="builtin"{% if ch.selection_value == "builtin" %} selected{% endif %}>Built-in assistant</option>
+                    <option value="builtin"{% if ch.selection_value == "builtin" %} selected{% endif %}>Stock assistant</option>
+                    {% if ch.override_unavailable %}
+                    <option value="{{ ch.selection_value }}" selected>Stock assistant (selected character unavailable) (#{{ ch.selection_value }})</option>
+                    {% endif %}
                     {% for card in profiles.cards %}
                     <option value="{{ card.id }}"{% if ch.selection_value == (card.id | string) %} selected{% endif %}>{{ card.label }}</option>
                     {% endfor %}
@@ -207,6 +216,12 @@
                 </td>
                 <td data-label="Effective assistant">
                   <span data-effective-selection="{{ ch.channel_id }}">{{ ch.effective_label }}</span>
+                  {% if ch.inherited %}
+                  <span class="badge badge-disabled" data-effective-inherited="{{ ch.channel_id }}">Inherited</span>
+                  {% endif %}
+                  {% if ch.unavailable_card_id %}
+                  <div class="help" data-effective-unavailable="{{ ch.channel_id }}">Configured character ID #{{ ch.unavailable_card_id }} is unavailable. The bot uses the factory prompt for that turn.</div>
+                  {% endif %}
                 </td>
               </tr>
               {% endfor %}

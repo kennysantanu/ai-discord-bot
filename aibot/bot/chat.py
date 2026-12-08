@@ -14,8 +14,10 @@ import discord
 
 from aibot.core.channels import channel_allowed
 from aibot.core.chat_prompt import (
+    ResolvedProfile,
     TranscriptRecord,
     assemble_prompt,
+    is_factory_prompt_definition,
     resolve_profile,
     sanitize_char_name,
     sanitize_user_name,
@@ -456,6 +458,22 @@ class MentionChat:
                         "chat profile unavailable",
                         extra={"category": "profile_unavailable", "card_id": profile.card_id},
                     )
+                if (
+                    not profile.is_builtin
+                    and profile.card is not None
+                    and is_factory_prompt_definition(
+                        profile.card.name, profile.card.definition
+                    )
+                ):
+                    prompt_profile = ResolvedProfile(
+                        is_builtin=True,
+                        card=None,
+                        card_id=profile.card_id,
+                        source=profile.source,
+                        unavailable=False,
+                    )
+                else:
+                    prompt_profile = profile
                 author_name = _author_display_name(author)
 
                 history_records: list[TranscriptRecord] = []
@@ -479,7 +497,7 @@ class MentionChat:
 
                 try:
                     assembled = assemble_prompt(
-                        profile=profile,
+                        profile=prompt_profile,
                         user_text=text,
                         author_name=author_name,
                         context_tokens=row.context_tokens,

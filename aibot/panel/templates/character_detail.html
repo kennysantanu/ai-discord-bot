@@ -46,17 +46,19 @@
       <dd><code>v{{ card.normalizer_version }}</code></dd>
     </div>
     <div class="character-meta-item">
-      <dt>Imported (UTC)</dt>
+      <dt>Created (UTC)</dt>
       <dd><code>{{ card.created_at_display }}</code></dd>
     </div>
     <div class="character-meta-item">
       <dt>Assignments</dt>
       <dd>{{ card.assignment_count }}</dd>
     </div>
+    {% if card.has_upload_hash %}
     <div class="character-meta-item">
-      <dt>Import hash</dt>
+      <dt>Original import hash</dt>
       <dd><code>{{ card.import_hash }}</code></dd>
     </div>
+    {% endif %}
   </dl>
 </section>
 
@@ -270,7 +272,7 @@
 <section class="card" aria-labelledby="character-delete-heading" data-character-delete>
   <h2 id="character-delete-heading" class="card-heading">Delete character card</h2>
   {% if card.assignment_count > 0 %}
-  <p class="muted">This card is currently referenced by {{ card.assignment_count }} assignment(s) and cannot be deleted until unassigned.</p>
+  <p class="muted">This card is currently referenced by {{ card.assignment_count }} assignment(s) and cannot be deleted until unassigned in <a href="/chat">Chat</a>.</p>
   {% else %}
   <p class="muted">Permanently remove this unassigned character card from the catalog.</p>
   {% endif %}
@@ -289,6 +291,7 @@
         data-confirm-form
       >
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="revision" value="{{ revision }}">
         <button type="submit" class="btn btn-danger">Confirm delete</button>
       </form>
     </div>

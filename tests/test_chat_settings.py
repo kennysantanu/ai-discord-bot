@@ -125,8 +125,8 @@ class TestChatSettingsStorage(unittest.TestCase):
                 uconn.execute(
                     "INSERT INTO config (key, value_json) VALUES ('keep_me', '\"yes\"')"
                 )
-            self.assertEqual(migrate(uconn), [6, 7, 8, 9])
-            self.assertEqual(current_version(uconn), 9)
+            self.assertEqual(migrate(uconn), [6, 7, 8, 9, 10])
+            self.assertEqual(current_version(uconn), 10)
 
             kept = uconn.execute(
                 "SELECT value_json FROM config WHERE key = 'keep_me'"
@@ -657,8 +657,15 @@ class TestChatSettingsStorage(unittest.TestCase):
         return import_character_card(self.conn, payload, actor="test").card_id
 
     def test_chat_profiles_update_overrides_counts_conflicts_and_cascade(self) -> None:
+        from aibot.core.character_cards import (
+            BUILTIN_DEFAULT_CATALOG_KEY,
+            get_character_card_by_catalog_key,
+        )
+
+        seed = get_character_card_by_catalog_key(self.conn, BUILTIN_DEFAULT_CATALOG_KEY)
+        assert seed is not None
         row = load_chat_settings_row(self.conn)
-        self.assertIsNone(row.default_character_id)
+        self.assertEqual(row.default_character_id, seed.id)
         self.assertEqual(row.context_tokens, DEFAULT_CONTEXT_TOKENS)
         self.assertEqual(row.context_messages, 0)
 
@@ -696,7 +703,12 @@ class TestChatSettingsStorage(unittest.TestCase):
 
         # Assigned card cannot be deleted.
         with self.assertRaises(CharacterCardConflictError) as cm:
-            delete_character_card(self.conn, card_a, actor="panel-admin")
+            delete_character_card(
+                self.conn,
+                card_a,
+                expected_revision=updated.revision,
+                actor="panel-admin",
+            )
         self.assertEqual(cm.exception.assignment_count, 2)
 
         # Channel overrides snapshot matches stored state.
@@ -778,13 +790,19 @@ class TestChatSettingsStorage(unittest.TestCase):
         self.assertEqual(cleared_default.revision, 2)
         self.assertEqual(cleared_default.context_tokens, MAX_CONTEXT_TOKENS)
         self.assertEqual(count_card_assignments(self.conn, card_a), 0)
-        delete_character_card(self.conn, card_a, actor="panel-admin")
+        rev_after_delete = delete_character_card(
+            self.conn,
+            card_a,
+            expected_revision=cleared_default.revision,
+            actor="panel-admin",
+        )
+        self.assertEqual(rev_after_delete, 3)
 
         # capture_mention_snapshot checks allowlist first and reads thread parent override.
         update_chat_profiles(
             self.conn,
             ChatProfilesUpdate(
-                expected_revision=2,
+                expected_revision=rev_after_delete,
                 default_character_id=None,
                 context_tokens=4096,
                 channel_overrides=(

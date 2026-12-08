@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -14,15 +15,32 @@ import sqlite3
 import struct
 from typing import Any
 import unicodedata
+import uuid
 import zlib
 
-from aibot.core.db import transaction
+from aibot.core.db import read_transaction, transaction
 
 NORMALIZER_VERSION = 1
 
 SOURCE_SPEC_V1 = "chara_card_v1"
 SOURCE_SPEC_V2 = "chara_card_v2"
 SOURCE_SPEC_V3 = "chara_card_v3"
+SOURCE_SPEC_BUILTIN = "builtin"
+SOURCE_SPEC_CUSTOM = "custom"
+
+BUILTIN_DEFAULT_CATALOG_KEY = "builtin:default"
+CUSTOM_CATALOG_KEY_PREFIX = "custom:"
+FACTORY_CHARACTER_NAME = "Assistant"
+
+_UPLOAD_IMPORT_HASH_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_SQLITE_INT64_MAX = (1 << 63) - 1
+_EDITABLE_TEXT_FIELDS: tuple[str, ...] = (
+    "description",
+    "personality",
+    "scenario",
+    "system_prompt",
+    "post_history_instructions",
+)
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_UPLOAD_BYTES = 480 * 1024
@@ -132,6 +150,36 @@ class CharacterCardConflictError(CharacterCardError):
         self.assignment_count = assignment_count
 
 
+class CharacterCardRevisionConflictError(CharacterCardError):
+    """Raised when a character card mutation submits a stale settings revision."""
+
+    def __init__(self, *, expected_revision: int, actual_revision: int) -> None:
+        super().__init__(
+            "revision_conflict",
+            f"Settings revision changed (expected {expected_revision}, actual {actual_revision}).",
+        )
+        self.expected_revision = expected_revision
+        self.actual_revision = actual_revision
+
+
+class CharacterCardFormValidationError(CharacterCardValidationError):
+    """Raised when editable character card fields fail validation."""
+
+    def __init__(
+        self,
+        field_errors: Mapping[str, str],
+        *,
+        category: str = "invalid_card_fields",
+        message: str | None = None,
+    ) -> None:
+        self.field_errors: dict[str, str] = dict(field_errors)
+        first_msg = message or next(
+            iter(self.field_errors.values()),
+            "Character card fields are invalid.",
+        )
+        super().__init__(category, first_msg)
+
+
 @dataclass(frozen=True)
 class NormalizedLoreEntry:
     """Normalized lorebook entry pinned under ``normalizer_version = 1``."""
@@ -185,7 +233,7 @@ class NormalizedCard:
 
 @dataclass(frozen=True)
 class CharacterCardSummary:
-    """Catalog summary row for listing imported character cards."""
+    """Catalog summary row for listing character cards."""
 
     id: int
     name: str
@@ -194,6 +242,10 @@ class CharacterCardSummary:
     import_hash: str
     created_at: str
     assignment_count: int
+
+    @property
+    def catalog_key(self) -> str:
+        return self.import_hash
 
 
 @dataclass(frozen=True)
@@ -210,6 +262,10 @@ class CharacterCardRecord:
     created_at: str
     assignment_count: int
 
+    @property
+    def catalog_key(self) -> str:
+        return self.import_hash
+
 
 @dataclass(frozen=True)
 class CharacterCardImportResult:
@@ -222,6 +278,29 @@ class CharacterCardImportResult:
     normalizer_version: int
     import_hash: str
     warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CharacterCardDraft:
+    """Editable fields submitted for creating or updating a character card."""
+
+    name: str
+    description: str = ""
+    personality: str = ""
+    scenario: str = ""
+    system_prompt: str = ""
+    post_history_instructions: str = ""
+    examples_text: str = ""
+
+
+@dataclass(frozen=True)
+class CharacterCardSaveResult:
+    """Structured result returned by ``create_character_card`` and ``update_character_card``."""
+
+    card: CharacterCardRecord
+    changed: bool
+    revision: int
+    changed_fields: tuple[str, ...] = ()
 
 
 class _WarningCollector:
@@ -1569,8 +1648,277 @@ def import_character_card(
         )
 
 
+def factory_character_definition() -> dict[str, Any]:
+    """Return a fresh copy of the normalized factory character definition."""
+    return {
+        "description": "",
+        "personality": "",
+        "scenario": "",
+        "system_prompt": "",
+        "post_history_instructions": "",
+        "examples": [],
+        "unrecognized_examples": [],
+        "greetings": {
+            "first_mes": "",
+            "alternate_greetings": [],
+        },
+        "creator_metadata": {
+            "creator": "",
+            "character_version": "",
+            "creator_notes": "",
+            "tags": [],
+            "nickname": "",
+        },
+        "lore_entries": [],
+        "warnings": [],
+    }
+
+
+def canonical_definition_json(definition: Mapping[str, Any]) -> str:
+    """Serialize a stored card definition as canonical compact UTF-8 JSON."""
+    return json.dumps(
+        definition,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def is_upload_import_hash(catalog_key: str) -> bool:
+    """Return True when ``catalog_key`` is a SHA-256 upload digest."""
+    return isinstance(catalog_key, str) and bool(_UPLOAD_IMPORT_HASH_RE.fullmatch(catalog_key))
+
+
+def card_kind(catalog_key: str, source_spec: str) -> str:
+    """Return the coarse audit kind for a stored card row."""
+    if source_spec == SOURCE_SPEC_BUILTIN or catalog_key == BUILTIN_DEFAULT_CATALOG_KEY:
+        return SOURCE_SPEC_BUILTIN
+    if source_spec == SOURCE_SPEC_CUSTOM or catalog_key.startswith(CUSTOM_CATALOG_KEY_PREFIX):
+        return SOURCE_SPEC_CUSTOM
+    return "imported"
+
+
+def serialize_examples_for_editor(examples: Sequence[Any]) -> str:
+    """Render normalized recognized example blocks into the editor textarea format."""
+    rendered_blocks: list[str] = []
+    for block in examples:
+        if not isinstance(block, (list, tuple)) or not block:
+            continue
+        turn_lines: list[str] = []
+        valid = True
+        for turn in block:
+            if not isinstance(turn, Mapping):
+                valid = False
+                break
+            speaker = turn.get("speaker")
+            content = turn.get("content")
+            if speaker not in ("user", "char") or not isinstance(content, str):
+                valid = False
+                break
+            turn_lines.append(f"{{{{{speaker}}}}}: {content}")
+        if valid and turn_lines:
+            rendered_blocks.append("\n".join(turn_lines))
+    return "\n<START>\n".join(rendered_blocks)
+
+
+def expected_form_text(stored_text: str) -> str:
+    """Return the LF-normalized text submitted by a browser for an untouched textarea."""
+    return _normalize_line_endings(stored_text).replace("\x00", "\ufffd")
+
+
+def render_textarea_value(stored_text: str) -> str:
+    """Render a stored multiline field for HTML ``<textarea>`` prefill.
+
+    Replaces legacy NUL bytes with U+FFFD to match HTML parsing and emits an extra
+    leading newline when the value begins with LF so the HTML parser preserves it.
+    """
+    expected = expected_form_text(stored_text)
+    if expected.startswith("\n"):
+        return "\n" + expected
+    return expected
+
+
+def parse_editor_examples(raw_text: str) -> list[list[dict[str, str]]]:
+    """Validate and parse editor example dialogue text into normalized blocks."""
+    if not isinstance(raw_text, str):
+        raise CharacterCardValidationError(
+            "invalid_field_type",
+            "Field 'examples' must be a string.",
+        )
+    normalized = _normalize_line_endings(raw_text)
+    _validate_unicode_scalars(normalized)
+    if len(normalized.encode("utf-8")) > MAX_TEXT_FIELD_BYTES:
+        raise CharacterCardValidationError(
+            "text_field_too_large",
+            f"Example dialogue exceeds {MAX_TEXT_FIELD_BYTES} UTF-8 bytes.",
+        )
+    if not normalized.strip():
+        return []
+
+    raw_segments: list[list[str]] = [[]]
+    for line in normalized.split("\n"):
+        if line.strip() == "<START>":
+            raw_segments.append([])
+        else:
+            raw_segments[-1].append(line)
+
+    nonblank_count = 0
+    for seg in raw_segments:
+        if any(line.strip() for line in seg):
+            nonblank_count += 1
+    if nonblank_count > MAX_EXAMPLE_BLOCKS:
+        raise CharacterCardValidationError(
+            "too_many_example_blocks",
+            f"Example dialogue has {nonblank_count} blocks; at most {MAX_EXAMPLE_BLOCKS} blocks are allowed.",
+        )
+
+    warnings = _WarningCollector()
+    recognized, unrecognized = _parse_example_blocks(normalized, warnings)
+    if unrecognized:
+        raise CharacterCardValidationError(
+            "malformed_example_block",
+            "Each example block must start with {{user}}: or {{char}}: and have non-blank turn text.",
+        )
+    return recognized
+
+
+def _validate_expected_revision(expected_revision: Any) -> int:
+    if (
+        isinstance(expected_revision, bool)
+        or not isinstance(expected_revision, int)
+        or expected_revision < 0
+    ):
+        raise CharacterCardValidationError(
+            "invalid_revision",
+            "Expected revision must be a non-negative integer.",
+        )
+    return expected_revision
+
+
+def _validate_draft_types(draft: CharacterCardDraft) -> None:
+    if not isinstance(draft, CharacterCardDraft):
+        raise CharacterCardValidationError(
+            "invalid_draft",
+            "Character card draft must be a CharacterCardDraft.",
+        )
+    for attr in ("name", *_EDITABLE_TEXT_FIELDS, "examples_text"):
+        if not isinstance(getattr(draft, attr), str):
+            raise CharacterCardValidationError(
+                "invalid_field_type",
+                f"Field {attr!r} must be a string.",
+            )
+
+
+def _load_chat_revision(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT revision FROM chat_settings WHERE id = 1").fetchone()
+    if row is None:
+        raise CharacterCardError("settings_missing", "Chat settings row is missing.")
+    return int(row["revision"])
+
+
+def _bump_chat_revision(
+    conn: sqlite3.Connection,
+    *,
+    expected_revision: int,
+    updated_at: str,
+) -> int:
+    cursor = conn.execute(
+        "UPDATE chat_settings "
+        "SET revision = revision + 1, updated_at = ? "
+        "WHERE id = 1 AND revision = ?",
+        (updated_at, expected_revision),
+    )
+    if cursor.rowcount == 0:
+        actual = _load_chat_revision(conn)
+        raise CharacterCardRevisionConflictError(
+            expected_revision=expected_revision,
+            actual_revision=actual,
+        )
+    return expected_revision + 1
+
+
+def decode_character_card_row(
+    row: sqlite3.Row,
+    *,
+    assignment_count: int = 0,
+) -> CharacterCardRecord | None:
+    """Decode a stored ``character_cards`` row into a ``CharacterCardRecord``.
+
+    Shared between the panel and runtime mention path. Returns ``None`` when
+    ``definition_json`` cannot be decoded as a JSON object.
+    """
+    raw_json = row["definition_json"]
+    if not isinstance(raw_json, str):
+        return None
+    try:
+        definition = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(definition, dict):
+        return None
+    return CharacterCardRecord(
+        id=int(row["id"]),
+        name=str(row["name"]),
+        source_spec=str(row["source_spec"]),
+        normalizer_version=int(row["normalizer_version"]),
+        definition=definition,
+        definition_json=raw_json,
+        import_hash=str(row["import_hash"]),
+        created_at=str(row["created_at"]),
+        assignment_count=assignment_count,
+    )
+
+
+def load_character_card_record(
+    conn: sqlite3.Connection,
+    card_id: int,
+    *,
+    include_assignments: bool = True,
+) -> CharacterCardRecord | None:
+    """Load and decode one stored character card row by ID."""
+    row = conn.execute(
+        "SELECT id, name, source_spec, normalizer_version, definition_json, import_hash, created_at "
+        "FROM character_cards WHERE id = ?",
+        (card_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    assignments = count_card_assignments(conn, int(row["id"])) if include_assignments else 0
+    return decode_character_card_row(row, assignment_count=assignments)
+
+
+def get_character_card_by_catalog_key(
+    conn: sqlite3.Connection,
+    catalog_key: str,
+    *,
+    include_assignments: bool = True,
+) -> CharacterCardRecord | None:
+    """Load and decode one stored character card row by its catalog key."""
+    row = conn.execute(
+        "SELECT id, name, source_spec, normalizer_version, definition_json, import_hash, created_at "
+        "FROM character_cards WHERE import_hash = ?",
+        (catalog_key,),
+    ).fetchone()
+    if row is None:
+        return None
+    assignments = count_card_assignments(conn, int(row["id"])) if include_assignments else 0
+    return decode_character_card_row(row, assignment_count=assignments)
+
+
+def load_character_card_snapshot(
+    conn: sqlite3.Connection,
+    card_id: int,
+) -> tuple[int, CharacterCardRecord | None]:
+    """Read the current chat settings revision and target card in one read snapshot."""
+    with read_transaction(conn):
+        revision = _load_chat_revision(conn)
+        card = load_character_card_record(conn, card_id, include_assignments=True)
+        return (revision, card)
+
+
 def list_character_cards(conn: sqlite3.Connection) -> list[CharacterCardSummary]:
-    """Return all imported character cards ordered newest first with assignment counts."""
+    """Return all character cards ordered newest first with assignment counts."""
     rows = conn.execute(
         "SELECT id, name, source_spec, normalizer_version, import_hash, created_at "
         "FROM character_cards "
@@ -1592,47 +1940,353 @@ def list_character_cards(conn: sqlite3.Connection) -> list[CharacterCardSummary]
 
 def get_character_card(conn: sqlite3.Connection, card_id: int) -> CharacterCardRecord | None:
     """Fetch a single character card record by ID, or ``None`` if absent."""
-    row = conn.execute(
-        "SELECT id, name, source_spec, normalizer_version, definition_json, import_hash, created_at "
-        "FROM character_cards WHERE id = ?",
-        (card_id,),
-    ).fetchone()
-    if row is None:
-        return None
-    definition_json = str(row["definition_json"])
-    definition = json.loads(definition_json)
-    return CharacterCardRecord(
-        id=int(row["id"]),
-        name=str(row["name"]),
-        source_spec=str(row["source_spec"]),
-        normalizer_version=int(row["normalizer_version"]),
-        definition=definition,
-        definition_json=definition_json,
-        import_hash=str(row["import_hash"]),
-        created_at=str(row["created_at"]),
-        assignment_count=count_card_assignments(conn, int(row["id"])),
-    )
+    return load_character_card_record(conn, card_id, include_assignments=True)
+
+
+def create_character_card(
+    conn: sqlite3.Connection,
+    draft: CharacterCardDraft,
+    *,
+    expected_revision: int,
+    actor: str | None = None,
+    now: datetime | None = None,
+) -> CharacterCardSaveResult:
+    """Create a new custom character card atomically with revision CAS and audit."""
+    rev = _validate_expected_revision(expected_revision)
+    _validate_draft_types(draft)
+    clean_actor = _normalize_actor(actor) if actor is not None else None
+    created_at = _utc_iso(now)
+
+    with transaction(conn):
+        current_revision = _load_chat_revision(conn)
+        if current_revision != rev:
+            raise CharacterCardRevisionConflictError(
+                expected_revision=rev,
+                actual_revision=current_revision,
+            )
+
+        field_errors: dict[str, str] = {}
+        validated_name = ""
+        try:
+            _validate_unicode_scalars(draft.name)
+            validated_name = _validate_card_name(draft.name)
+        except CharacterCardError as exc:
+            field_errors["name"] = str(exc)
+
+        validated_text: dict[str, str] = {}
+        for field_name in _EDITABLE_TEXT_FIELDS:
+            raw_val = getattr(draft, field_name)
+            try:
+                _validate_unicode_scalars(raw_val)
+                validated_text[field_name] = _validate_text_field(
+                    raw_val,
+                    field_name=field_name,
+                    required=False,
+                )
+            except CharacterCardError as exc:
+                field_errors[field_name] = str(exc)
+
+        validated_examples: list[list[dict[str, str]]] = []
+        try:
+            validated_examples = parse_editor_examples(draft.examples_text)
+        except CharacterCardError as exc:
+            field_errors["examples"] = str(exc)
+
+        if field_errors:
+            raise CharacterCardFormValidationError(field_errors)
+
+        definition = factory_character_definition()
+        for field_name in _EDITABLE_TEXT_FIELDS:
+            definition[field_name] = validated_text[field_name]
+        definition["examples"] = validated_examples
+
+        definition_json = canonical_definition_json(definition)
+        if len(definition_json.encode("utf-8")) > MAX_NORMALIZED_JSON_BYTES:
+            raise CharacterCardFormValidationError(
+                {
+                    "__all__": (
+                        f"Combined card definition exceeds {MAX_NORMALIZED_JSON_BYTES} UTF-8 bytes."
+                    )
+                },
+                category="normalized_json_too_large",
+            )
+
+        catalog_key = f"{CUSTOM_CATALOG_KEY_PREFIX}{uuid.uuid4()}"
+        cursor = conn.execute(
+            "INSERT INTO character_cards "
+            "(name, source_spec, normalizer_version, definition_json, import_hash, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                validated_name,
+                SOURCE_SPEC_CUSTOM,
+                NORMALIZER_VERSION,
+                definition_json,
+                catalog_key,
+                created_at,
+            ),
+        )
+        card_id = int(cursor.lastrowid)
+        new_revision = _bump_chat_revision(
+            conn,
+            expected_revision=rev,
+            updated_at=created_at,
+        )
+
+        populated_fields = ["name"]
+        for field_name in _EDITABLE_TEXT_FIELDS:
+            if validated_text[field_name]:
+                populated_fields.append(field_name)
+        if validated_examples:
+            populated_fields.append("examples")
+        changed_fields = tuple(sorted(populated_fields))
+
+        if clean_actor is not None:
+            audit_change = {
+                "card_id": card_id,
+                "kind": SOURCE_SPEC_CUSTOM,
+                "source_spec": SOURCE_SPEC_CUSTOM,
+                "normalizer_version": NORMALIZER_VERSION,
+                "revision": new_revision,
+                "changed_fields": list(changed_fields),
+            }
+            conn.execute(
+                "INSERT INTO audit_log (at, actor, action, target, change_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    created_at,
+                    clean_actor,
+                    "character.card.create",
+                    f"character_card:{card_id}",
+                    json.dumps(audit_change, sort_keys=True),
+                ),
+            )
+
+        record = CharacterCardRecord(
+            id=card_id,
+            name=validated_name,
+            source_spec=SOURCE_SPEC_CUSTOM,
+            normalizer_version=NORMALIZER_VERSION,
+            definition=definition,
+            definition_json=definition_json,
+            import_hash=catalog_key,
+            created_at=created_at,
+            assignment_count=0,
+        )
+        return CharacterCardSaveResult(
+            card=record,
+            changed=True,
+            revision=new_revision,
+            changed_fields=changed_fields,
+        )
+
+
+def update_character_card(
+    conn: sqlite3.Connection,
+    card_id: int,
+    draft: CharacterCardDraft,
+    *,
+    expected_revision: int,
+    actor: str | None = None,
+    now: datetime | None = None,
+) -> CharacterCardSaveResult:
+    """Update an existing character card in place with revision CAS and untouched preservation."""
+    rev = _validate_expected_revision(expected_revision)
+    _validate_draft_types(draft)
+    clean_actor = _normalize_actor(actor) if actor is not None else None
+    updated_at = _utc_iso(now)
+
+    with transaction(conn):
+        current_revision = _load_chat_revision(conn)
+        if current_revision != rev:
+            raise CharacterCardRevisionConflictError(
+                expected_revision=rev,
+                actual_revision=current_revision,
+            )
+
+        if isinstance(card_id, bool) or not isinstance(card_id, int) or card_id < 1 or card_id > _SQLITE_INT64_MAX:
+            raise CharacterCardNotFoundError(card_id)
+
+        row = conn.execute(
+            "SELECT id, name, source_spec, normalizer_version, definition_json, import_hash, created_at "
+            "FROM character_cards WHERE id = ?",
+            (card_id,),
+        ).fetchone()
+        if row is None:
+            raise CharacterCardNotFoundError(card_id)
+
+        assignments = count_card_assignments(conn, card_id)
+        existing = decode_character_card_row(row, assignment_count=assignments)
+        if existing is None:
+            raise CharacterCardValidationError(
+                "corrupt_card_definition",
+                "Stored character card definition is invalid.",
+            )
+
+        existing_defn = existing.definition
+        field_errors: dict[str, str] = {}
+
+        validated_name = existing.name
+        try:
+            _validate_unicode_scalars(draft.name)
+            validated_name = _validate_card_name(draft.name)
+        except CharacterCardError as exc:
+            field_errors["name"] = str(exc)
+
+        merged_text: dict[str, str] = {}
+        for field_name in _EDITABLE_TEXT_FIELDS:
+            stored_val = str(existing_defn.get(field_name, ""))
+            submitted_raw = getattr(draft, field_name)
+            submitted_lf = _normalize_line_endings(submitted_raw)
+            if submitted_lf == expected_form_text(stored_val):
+                merged_text[field_name] = stored_val
+            else:
+                try:
+                    _validate_unicode_scalars(submitted_lf)
+                    if len(submitted_lf.encode("utf-8")) > MAX_TEXT_FIELD_BYTES:
+                        raise CharacterCardValidationError(
+                            "text_field_too_large",
+                            f"Field {field_name!r} exceeds {MAX_TEXT_FIELD_BYTES} UTF-8 bytes.",
+                        )
+                    merged_text[field_name] = submitted_lf
+                except CharacterCardError as exc:
+                    field_errors[field_name] = str(exc)
+
+        stored_examples = existing_defn.get("examples", [])
+        if not isinstance(stored_examples, list):
+            stored_examples = []
+        expected_examples_text = expected_form_text(
+            serialize_examples_for_editor(stored_examples)
+        )
+        submitted_examples_lf = _normalize_line_endings(draft.examples_text)
+        if submitted_examples_lf == expected_examples_text:
+            merged_examples = stored_examples
+        else:
+            try:
+                merged_examples = parse_editor_examples(submitted_examples_lf)
+            except CharacterCardError as exc:
+                field_errors["examples"] = str(exc)
+                merged_examples = stored_examples
+
+        if field_errors:
+            raise CharacterCardFormValidationError(field_errors)
+
+        merged_definition = dict(existing_defn)
+        for field_name in _EDITABLE_TEXT_FIELDS:
+            merged_definition[field_name] = merged_text[field_name]
+        merged_definition["examples"] = merged_examples
+
+        new_definition_json = canonical_definition_json(merged_definition)
+        if len(new_definition_json.encode("utf-8")) > MAX_NORMALIZED_JSON_BYTES:
+            raise CharacterCardFormValidationError(
+                {
+                    "__all__": (
+                        f"Combined card definition exceeds {MAX_NORMALIZED_JSON_BYTES} UTF-8 bytes."
+                    )
+                },
+                category="normalized_json_too_large",
+            )
+
+        changed_list: list[str] = []
+        if validated_name != existing.name:
+            changed_list.append("name")
+        for field_name in _EDITABLE_TEXT_FIELDS:
+            if merged_text[field_name] != existing_defn.get(field_name, ""):
+                changed_list.append(field_name)
+        if merged_examples != stored_examples:
+            changed_list.append("examples")
+
+        if not changed_list:
+            return CharacterCardSaveResult(
+                card=existing,
+                changed=False,
+                revision=current_revision,
+                changed_fields=(),
+            )
+
+        conn.execute(
+            "UPDATE character_cards SET name = ?, definition_json = ? WHERE id = ?",
+            (validated_name, new_definition_json, card_id),
+        )
+        new_revision = _bump_chat_revision(
+            conn,
+            expected_revision=rev,
+            updated_at=updated_at,
+        )
+        changed_fields = tuple(sorted(changed_list))
+
+        if clean_actor is not None:
+            audit_change = {
+                "card_id": card_id,
+                "kind": card_kind(existing.import_hash, existing.source_spec),
+                "source_spec": existing.source_spec,
+                "normalizer_version": existing.normalizer_version,
+                "revision": new_revision,
+                "changed_fields": list(changed_fields),
+            }
+            conn.execute(
+                "INSERT INTO audit_log (at, actor, action, target, change_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    updated_at,
+                    clean_actor,
+                    "character.card.update",
+                    f"character_card:{card_id}",
+                    json.dumps(audit_change, sort_keys=True),
+                ),
+            )
+
+        updated_record = CharacterCardRecord(
+            id=existing.id,
+            name=validated_name,
+            source_spec=existing.source_spec,
+            normalizer_version=existing.normalizer_version,
+            definition=merged_definition,
+            definition_json=new_definition_json,
+            import_hash=existing.import_hash,
+            created_at=existing.created_at,
+            assignment_count=existing.assignment_count,
+        )
+        return CharacterCardSaveResult(
+            card=updated_record,
+            changed=True,
+            revision=new_revision,
+            changed_fields=changed_fields,
+        )
 
 
 def delete_character_card(
     conn: sqlite3.Connection,
     card_id: int,
     *,
+    expected_revision: int,
     actor: str | None = None,
     now: datetime | None = None,
-) -> None:
-    """Delete an unassigned character card atomically.
+) -> int:
+    """Delete an unassigned character card atomically with revision CAS.
 
-    Raises ``CharacterCardNotFoundError`` if the row does not exist and
+    Raises ``CharacterCardRevisionConflictError`` if ``expected_revision`` is stale,
+    ``CharacterCardNotFoundError`` if the row does not exist, and
     ``CharacterCardConflictError`` if the card is referenced by an assignment
     or any foreign key constraint.
     """
+    rev = _validate_expected_revision(expected_revision)
     clean_actor = _normalize_actor(actor) if actor is not None else None
     deleted_at = _utc_iso(now)
 
     with transaction(conn):
+        current_revision = _load_chat_revision(conn)
+        if current_revision != rev:
+            raise CharacterCardRevisionConflictError(
+                expected_revision=rev,
+                actual_revision=current_revision,
+            )
+
+        if isinstance(card_id, bool) or not isinstance(card_id, int) or card_id < 1 or card_id > _SQLITE_INT64_MAX:
+            raise CharacterCardNotFoundError(card_id)
+
         row = conn.execute(
-            "SELECT id, source_spec, normalizer_version FROM character_cards WHERE id = ?",
+            "SELECT id, source_spec, normalizer_version, import_hash "
+            "FROM character_cards WHERE id = ?",
             (card_id,),
         ).fetchone()
         if row is None:
@@ -1650,11 +2304,19 @@ def delete_character_card(
                 assignment_count=count_card_assignments(conn, card_id),
             ) from exc
 
+        new_revision = _bump_chat_revision(
+            conn,
+            expected_revision=rev,
+            updated_at=deleted_at,
+        )
+
         if clean_actor is not None:
             audit_change = {
                 "card_id": card_id,
+                "kind": card_kind(str(row["import_hash"]), str(row["source_spec"])),
                 "source_spec": str(row["source_spec"]),
                 "normalizer_version": int(row["normalizer_version"]),
+                "revision": new_revision,
             }
             conn.execute(
                 "INSERT INTO audit_log (at, actor, action, target, change_json) "
@@ -1667,3 +2329,4 @@ def delete_character_card(
                     json.dumps(audit_change, sort_keys=True),
                 ),
             )
+        return new_revision

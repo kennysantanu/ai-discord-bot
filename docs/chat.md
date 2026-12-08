@@ -189,14 +189,40 @@ previous image. Restore the corresponding secret backup separately when needed.
 Changes made after the database backup are lost on restore. Do not remove
 migration records or edit the schema to bypass the version check.
 
+## Upgrade and roll back migration 010
+
+Migration 010 seeds an editable **Assistant** character card and assigns it as
+**Default assistant** only when no default card is currently selected. Because
+the seeded card becomes a numeric assignment on upgrade, a pre-010 bot running
+against a migrated database treats it as a regular character card instead of
+matching the stock context-`0` payload, and a running old bot only picks up
+later edits to the seeded card after it is upgraded and restarted. Use a
+coordinated restart of both services:
+
+1. Stop both the bot and panel services before either upgraded image starts.
+2. Take a consistent SQLite backup (using SQLite's backup API) and back up the
+   matching Fernet key file.
+3. Record the previous bot and panel image versions so you can restore them if
+   needed.
+4. Start the upgraded bot service first so it applies migration 010, then start
+   the upgraded panel service.
+5. Verify both services start cleanly and report schema version `010` (for
+   example through startup logs or `python -m aibot migrate`).
+
+To roll back migration 010, stop both services, restore the pre-010 SQLite
+backup and its matching Fernet key file, and start both previous images.
+Changes saved after the backup are lost on restore. Do not delete rows from
+`schema_migrations` or manually alter the database to bypass the version check.
+
 ## Assistant profiles and context
 
-After migrations 007 through 009, **Chat settings** includes an **Assistant profiles
+After migrations 007 through 010, **Chat settings** includes an **Assistant profiles
 and context** form (`POST /chat/profiles`) with four controls:
 
-- **Default assistant**: choose **Built-in assistant** (initial default) or an
-  imported character card from the **Characters** page. Cards assigned as the
-  default or as a channel override cannot be deleted until unassigned.
+- **Default assistant**: choose **No card selected** (uses the stock prompt) or
+  a character card from the **Characters** page, including the seeded
+  **Assistant** card. Cards assigned as the default or as a channel override
+  cannot be deleted until unassigned in **Chat settings**.
 - **Model context size**: an integer from `2048` to `32768` tokens, defaulting
   to `4096`. The help text shows an approximate usable request size estimate
   after subtracting the mandatory fixed system text. Actual capacity varies with
@@ -211,11 +237,12 @@ and context** form (`POST /chat/profiles`) with four controls:
   Content** access in the Developer Portal and the bot needs **Read Message
   History** in that channel.
 - **Allowed channel assignments**: set each catalogued allowed channel to
-  **Inherit** (uses **Default assistant**), **Built-in assistant** (explicitly
-  overrides a card default), or a specific character card. Threads inherit their
-  parent channel's override, or **Default assistant** when the parent is set to
-  **Inherit**. Removing a channel from the allowlist deletes its override and
-  bumps the settings revision; re-adding the channel starts on **Inherit**.
+  **Inherit** (uses **Default assistant**), **Stock assistant** (explicitly
+  overrides a card default with the stock prompt), or a specific character card.
+  Threads inherit their parent channel's override, or **Default assistant** when
+  the parent is set to **Inherit**. Removing a channel from the allowlist
+  deletes its override and bumps the settings revision; re-adding the channel
+  starts on **Inherit**.
 
 Select **Save assistant settings** to store these controls. Saving assistant
 profiles, model context size, recent channel context, or per-channel overrides
@@ -225,14 +252,17 @@ revision compare-and-swap check as other chat settings, bump
 `chat_settings.revision`, and record a `chat.profiles.update` audit entry
 containing IDs and counts only.
 
-When **Built-in assistant** is active and **Recent channel context** is `0`, the
-bot sends the unchanged two-message legacy payload (the static instruction plus
-up to 4,000 characters of current user text) at every context setting. If a
-selected character card is missing, corrupt, or invalid when a mention is
-handled, the bot falls back to **Built-in assistant** for that mention, skips
-history reads, and logs `profile_unavailable` without card or prompt content
-(using the legacy path at `0`, or the bounded built-in path with context
-unavailable when positive).
+When **No card selected**, an explicit **Stock assistant** override, or a card
+whose prompt inputs match the factory **Assistant** definition (name
+`Assistant`, blank prompt fields after trimming, no active examples, and empty
+lore) is active and **Recent channel context** is `0`, the bot sends the
+unchanged two-message legacy payload (the static instruction plus up to 4,000
+characters of current user text), retaining the 4,000-code-point limit and
+bypassing the configured token estimate at every context setting. If a selected
+character card is missing, corrupt, or invalid when a mention is handled, the
+bot falls back to **Stock assistant** for that mention, skips history reads,
+and logs `profile_unavailable` without card or prompt content (using the legacy
+path at `0`, or the bounded stock path with context unavailable when positive).
 
 Every mention request sends exactly two messages (`system` and `user`) bounded
 by both a `24,576`-byte (`24 KiB`) aggregate UTF-8 content cap and an estimated

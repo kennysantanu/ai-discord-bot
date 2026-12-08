@@ -1770,5 +1770,110 @@ class TestEmbeddedLoreActivation(unittest.TestCase):
                 self.assertNotIn("\n\nz", split_res.messages[0].content)
 
 
+class TestFactoryPromptEquivalence(unittest.TestCase):
+    def test_is_factory_prompt_definition_checks_prompt_inputs_only(self) -> None:
+        from aibot.core.character_cards import (
+            BUILTIN_DEFAULT_CATALOG_KEY,
+            SOURCE_SPEC_BUILTIN,
+            SOURCE_SPEC_V3,
+            factory_character_definition,
+        )
+        from aibot.core.chat_prompt import is_factory_prompt_definition
+
+        base_def = factory_character_definition()
+        self.assertTrue(is_factory_prompt_definition("Assistant", base_def))
+
+        # Whitespace-only prompt fields and read-only metadata still qualify.
+        metadata_rich = dict(base_def)
+        metadata_rich.update(
+            {
+                "description": "  \n\t ",
+                "personality": "\n",
+                "scenario": "   ",
+                "system_prompt": "\t",
+                "post_history_instructions": " \n ",
+                "unrecognized_examples": ["stray raw line"],
+                "greetings": {
+                    "first_mes": "Hello!",
+                    "alternate_greetings": ["Welcome!"],
+                },
+                "creator_metadata": {
+                    "creator": "Author",
+                    "character_version": "1.0",
+                    "creator_notes": "Notes",
+                    "tags": ["tag1"],
+                    "nickname": "Nick",
+                },
+                "warnings": ["Some historical import warning."],
+            }
+        )
+        self.assertTrue(is_factory_prompt_definition("Assistant", metadata_rich))
+
+        # Non-matching names fail.
+        for bad_name in ("assistant", "ASSISTANT", " Assistant ", "Guide", "", "   "):
+            self.assertFalse(is_factory_prompt_definition(bad_name, base_def), bad_name)
+
+        # Any non-blank prompt field fails.
+        for field_name in (
+            "description",
+            "personality",
+            "scenario",
+            "system_prompt",
+            "post_history_instructions",
+        ):
+            modified = dict(base_def)
+            modified[field_name] = "  custom guidance  "
+            self.assertFalse(is_factory_prompt_definition("Assistant", modified), field_name)
+
+        # Active recognized examples fail.
+        with_examples = dict(base_def)
+        with_examples["examples"] = [[{"speaker": "user", "content": "Hi"}, {"speaker": "char", "content": "Hello"}]]
+        self.assertFalse(is_factory_prompt_definition("Assistant", with_examples))
+
+        # Any lore_entries fail (empty lore required).
+        with_lore = dict(base_def)
+        with_lore["lore_entries"] = [_lore_entry(keys=["comet"], content="Bright tail.")]
+        self.assertFalse(is_factory_prompt_definition("Assistant", with_lore))
+
+        # resolve_profile and assemble_prompt themselves retain pre-010 behavior.
+        seed_card = CharacterCardRecord(
+            id=1,
+            name="Assistant",
+            source_spec=SOURCE_SPEC_BUILTIN,
+            normalizer_version=1,
+            definition=base_def,
+            definition_json=json.dumps(base_def),
+            import_hash=BUILTIN_DEFAULT_CATALOG_KEY,
+            created_at="2026-12-08T00:00:00+00:00",
+            assignment_count=1,
+        )
+        resolved = resolve_profile(_settings_row(default_character_id=1), None, seed_card)
+        self.assertFalse(resolved.is_builtin)
+        self.assertEqual(resolved.card, seed_card)
+        direct_ctx0 = assemble_prompt(
+            profile=resolved,
+            user_text="hello",
+            author_name="Alice",
+            context_tokens=DEFAULT_CONTEXT_TOKENS,
+            context_messages=0,
+        )
+        self.assertFalse(direct_ctx0.is_legacy)
+        self.assertIn("Assistant: Assistant", direct_ctx0.messages[0].content)
+
+        # Different provenance/import_hash has no effect on equivalence helper.
+        imported_equiv = CharacterCardRecord(
+            id=2,
+            name="Assistant",
+            source_spec=SOURCE_SPEC_V3,
+            normalizer_version=1,
+            definition=metadata_rich,
+            definition_json=json.dumps(metadata_rich),
+            import_hash="a" * 64,
+            created_at="2026-12-08T00:00:00+00:00",
+            assignment_count=0,
+        )
+        self.assertTrue(is_factory_prompt_definition(imported_equiv.name, imported_equiv.definition))
+
+
 if __name__ == "__main__":
     unittest.main()

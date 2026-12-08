@@ -24,7 +24,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from aibot.core.channels import channel_allowed
-from aibot.core.character_cards import CharacterCardRecord
+from aibot.core.character_cards import CharacterCardRecord, load_character_card_record
 from aibot.core.config import Secret
 from aibot.core.db import read_transaction, transaction
 from aibot.core.logging import get_logger
@@ -1683,31 +1683,7 @@ def _load_card_snapshot_uncounted(
     conn: sqlite3.Connection,
     card_id: int,
 ) -> CharacterCardRecord | None:
-    row = conn.execute(
-        "SELECT id, name, source_spec, normalizer_version, definition_json, import_hash, created_at "
-        "FROM character_cards WHERE id = ?",
-        (card_id,),
-    ).fetchone()
-    if row is None:
-        return None
-    definition_json = str(row["definition_json"])
-    try:
-        definition = json.loads(definition_json)
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(definition, dict):
-        return None
-    return CharacterCardRecord(
-        id=int(row["id"]),
-        name=str(row["name"]),
-        source_spec=str(row["source_spec"]),
-        normalizer_version=int(row["normalizer_version"]),
-        definition=definition,
-        definition_json=definition_json,
-        import_hash=str(row["import_hash"]),
-        created_at=str(row["created_at"]),
-        assignment_count=0,
-    )
+    return load_character_card_record(conn, card_id, include_assignments=False)
 
 
 def capture_mention_snapshot(
