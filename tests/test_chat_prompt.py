@@ -686,7 +686,7 @@ class TestChannelContextTranscriptAndBudgets(unittest.TestCase):
             },
         )
 
-    def test_zero_setting_matches_pr3_snapshots_for_builtin_and_card_even_if_records_passed(self) -> None:
+    def test_zero_setting_matches_default_snapshots_for_builtin_and_card_even_if_records_passed(self) -> None:
         sample_history = (TranscriptRecord(source="member", speaker="Bob", text="ignored"),)
 
         builtin = ResolvedProfile(is_builtin=True)
@@ -708,13 +708,13 @@ class TestChannelContextTranscriptAndBudgets(unittest.TestCase):
 
         card = _make_card_record()
         card_profile = ResolvedProfile(is_builtin=False, card=card, card_id=card.id, source="default")
-        pr3_msgs = build_messages(
+        bounded_context_messages = build_messages(
             profile=card_profile,
             user_text="  Check the archive for {{char}} please.  ",
             author_name="  Ali\nce\u2028\u200b  ",
             context_tokens=DEFAULT_CONTEXT_TOKENS,
         )
-        pr4_zero_msgs = build_messages(
+        zero_context_messages = build_messages(
             profile=card_profile,
             user_text="  Check the archive for {{char}} please.  ",
             author_name="  Ali\nce\u2028\u200b  ",
@@ -722,7 +722,7 @@ class TestChannelContextTranscriptAndBudgets(unittest.TestCase):
             context_messages=0,
             history_records=sample_history,
         )
-        self.assertEqual(pr4_zero_msgs, pr3_msgs)
+        self.assertEqual(zero_context_messages, bounded_context_messages)
 
     def test_available_and_unavailable_states_section_order_and_prefix_rules(self) -> None:
         card = _make_card_record()

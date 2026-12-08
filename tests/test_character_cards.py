@@ -1711,7 +1711,7 @@ class TestCharacterCardsMigration(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_pr2_pinned_fixture_upgrades_and_activates_without_reimport(self) -> None:
+    def test_pinned_fixture_upgrades_and_activates_without_reimport(self) -> None:
         from aibot.core.chat_prompt import (
             AFTER_LORE_SECTION_HEADER,
             BEFORE_LORE_SECTION_HEADER,
