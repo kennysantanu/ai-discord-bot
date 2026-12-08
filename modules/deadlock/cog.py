@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import datetime
 import difflib
 import email.utils
@@ -33,11 +34,25 @@ CACHE_TTL_HEROES_S = 6 * 3600.0
 CACHE_TTL_RANKS_S = 6 * 3600.0
 CACHE_TTL_COUNTERS_S = 6 * 3600.0
 CACHE_TTL_PATCHES_S = 10 * 60.0
+CACHE_TTL_RANKED_SEASONS_S = 3600.0
+CACHE_TTL_RANK_DISTRIBUTION_S = 15 * 60.0
 
 MIN_COUNTER_MATCHES = 50
 
+GAME_MODE_NORMAL = 1
+GAME_MODE_STREET_BRAWL = 4
+MATCH_MODE_UNRANKED = 1
+MATCH_MODE_RANKED = 4
+PLAYER_OUTCOME_WIN = 1
+PLAYER_OUTCOME_LOSS = 2
+
+MIN_FIXED_POINT_TIER = 1
+MAX_FIXED_POINT_TIER = 10
+SUBRANK_COUNT = 6
+
 EMBED_TITLE_LIMIT = 256
 EMBED_DESCRIPTION_LIMIT = 4096
+PROFILE_DESCRIPTION_LIMIT = 512
 EMBED_FIELD_NAME_LIMIT = 256
 EMBED_FIELD_VALUE_LIMIT = 1024
 EMBED_FOOTER_LIMIT = 2048
@@ -542,6 +557,313 @@ def select_counter_matchups(
     return (strong_rows, weak_rows)
 
 
+def _is_int(value: Any) -> bool:
+    """Return True if value is a plain int (excluding bool)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_timestamp(value: Any) -> bool:
+    """Return True if value is a finite int/float timestamp (excluding bool)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+@dataclass(frozen=True)
+class ActiveSeason:
+    """Active normal ranked season interval and optional subrank XP caps."""
+
+    name: str
+    interval: int
+    start_timestamp: int
+    end_timestamp: int
+    sub_rank_xp: tuple[int, ...] | None
+
+
+@dataclass(frozen=True)
+class ProfileHistoryStats:
+    """Aggregated ranked-season and per-mode W/L totals from recorded history."""
+
+    ranked: tuple[int, int]
+    ranked_coverage: str
+    normal: tuple[int, int]
+    street_brawl: tuple[int, int]
+
+
+def _extract_sub_rank_xp(rank_info: Any) -> tuple[int, ...] | None:
+    """Extract the single distinct 6-element positive sub_rank_xp vector from rank_info."""
+    if not isinstance(rank_info, list):
+        return None
+    distinct: set[tuple[int, ...]] = set()
+    for entry in rank_info:
+        if not isinstance(entry, dict):
+            return None
+        if "sub_rank_xp" not in entry or entry["sub_rank_xp"] is None:
+            continue
+        raw_xp = entry["sub_rank_xp"]
+        if not isinstance(raw_xp, list) or len(raw_xp) != SUBRANK_COUNT:
+            return None
+        if not all(_is_int(v) and v > 0 for v in raw_xp):
+            return None
+        distinct.add(tuple(raw_xp))
+    if len(distinct) != 1:
+        return None
+    return next(iter(distinct))
+
+
+def select_active_season(seasons: Any, now: int) -> ActiveSeason | None:
+    """Select the active normal ranked interval at UTC Unix timestamp `now`."""
+    if not _is_finite_timestamp(now):
+        return None
+    if not isinstance(seasons, Sequence) or isinstance(seasons, (str, bytes)):
+        return None
+
+    best_key: tuple[int, int, str] | None = None
+    best_season: ActiveSeason | None = None
+
+    for season in seasons:
+        if not isinstance(season, dict):
+            continue
+        if season.get("ranked_type") != "normal":
+            continue
+        raw_name = season.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        name = raw_name.strip()
+        raw_class = season.get("class_name")
+        class_name = raw_class if isinstance(raw_class, str) else ""
+        intervals = season.get("intervals")
+        if not isinstance(intervals, list):
+            continue
+
+        caps = _extract_sub_rank_xp(season.get("rank_info"))
+        for entry in intervals:
+            if not isinstance(entry, dict):
+                continue
+            interval_id = entry.get("interval")
+            start_ts = entry.get("start_timestamp")
+            end_ts = entry.get("end_timestamp")
+            if not (_is_int(interval_id) and interval_id >= 0):
+                continue
+            if not (_is_int(start_ts) and _is_int(end_ts)):
+                continue
+            if not (start_ts <= now < end_ts):
+                continue
+            key = (start_ts, interval_id, class_name)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_season = ActiveSeason(
+                    name=name,
+                    interval=interval_id,
+                    start_timestamp=start_ts,
+                    end_timestamp=end_ts,
+                    sub_rank_xp=caps,
+                )
+
+    return best_season
+
+
+def aggregate_profile_history(
+    history: Sequence[Any],
+    active_season: ActiveSeason | None,
+    now: int,
+) -> ProfileHistoryStats:
+    """Aggregate active-season ranked W/L and recorded per-mode W/L from match history."""
+    ranked_wins = 0
+    ranked_losses = 0
+    normal_wins = 0
+    normal_losses = 0
+    brawl_wins = 0
+    brawl_losses = 0
+    oldest_ts: int | None = None
+
+    valid_now = _is_finite_timestamp(now)
+    rows = history if isinstance(history, Sequence) and not isinstance(history, (str, bytes)) else ()
+    seen_match_ids: set[int] = set()
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+
+        start_time = row.get("start_time")
+        has_valid_ts = valid_now and _is_int(start_time) and 0 <= start_time <= now
+        if has_valid_ts:
+            if oldest_ts is None or start_time < oldest_ts:
+                oldest_ts = start_time
+
+        match_id = row.get("match_id")
+        if not (_is_int(match_id) and match_id > 0):
+            continue
+        if match_id in seen_match_ids:
+            continue
+        seen_match_ids.add(match_id)
+
+        if start_time is not None and not has_valid_ts:
+            continue
+
+        game_mode = row.get("game_mode")
+        match_mode = row.get("match_mode")
+        outcome = row.get("player_match_outcome")
+        if not (_is_int(game_mode) and _is_int(match_mode) and _is_int(outcome)):
+            continue
+        if match_mode not in (MATCH_MODE_UNRANKED, MATCH_MODE_RANKED):
+            continue
+
+        if outcome in (PLAYER_OUTCOME_WIN, PLAYER_OUTCOME_LOSS):
+            is_win = outcome == PLAYER_OUTCOME_WIN
+        elif outcome == 0:
+            # Older rows leave the outcome unset; the team result still records W/L.
+            abandoned = row.get("abandoned_time_s")
+            if abandoned is not None and (not _is_int(abandoned) or abandoned != 0):
+                continue
+            match_result = row.get("match_result")
+            player_team = row.get("player_team")
+            if not (
+                _is_int(match_result)
+                and _is_int(player_team)
+                and match_result in (0, 1)
+                and player_team in (0, 1)
+            ):
+                continue
+            is_win = match_result == player_team
+        else:
+            continue
+        if game_mode == GAME_MODE_NORMAL:
+            if is_win:
+                normal_wins += 1
+            else:
+                normal_losses += 1
+            if (
+                active_season is not None
+                and match_mode == MATCH_MODE_RANKED
+                and has_valid_ts
+                and active_season.start_timestamp <= start_time < active_season.end_timestamp
+            ):
+                if is_win:
+                    ranked_wins += 1
+                else:
+                    ranked_losses += 1
+        elif game_mode == GAME_MODE_STREET_BRAWL:
+            if is_win:
+                brawl_wins += 1
+            else:
+                brawl_losses += 1
+
+    if active_season is None or oldest_ts is None:
+        ranked_coverage = "unavailable"
+    elif oldest_ts > active_season.start_timestamp:
+        ranked_coverage = "partial"
+    else:
+        ranked_coverage = "complete"
+
+    return ProfileHistoryStats(
+        ranked=(ranked_wins, ranked_losses),
+        ranked_coverage=ranked_coverage,
+        normal=(normal_wins, normal_losses),
+        street_brawl=(brawl_wins, brawl_losses),
+    )
+
+
+def _validate_rank_distribution(value: Any) -> list[tuple[int, int]] | None:
+    """Validate rank distribution as unique badge rows with nonnegative integer counts."""
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or not value:
+        return None
+    seen_badges: set[int] = set()
+    validated: list[tuple[int, int]] = []
+    for row in value:
+        if not isinstance(row, dict):
+            return None
+        badge = row.get("badge")
+        players = row.get("players")
+        if not (_is_int(badge) and badge >= 0):
+            return None
+        if not (_is_int(players) and players >= 0):
+            return None
+        if badge in seen_badges:
+            return None
+        seen_badges.add(badge)
+        validated.append((badge, players))
+    return validated
+
+
+def _is_valid_rank_distribution(value: Any) -> bool:
+    return isinstance(value, list) and _validate_rank_distribution(value) is not None
+
+
+def top_ranked_percent(badge: Any, distribution: Any) -> int | None:
+    """Compute rounded-half-up Top N% complement for a positive badge, or None."""
+    if not (_is_int(badge) and badge > 0):
+        return None
+    validated = _validate_rank_distribution(distribution)
+    if validated is None:
+        return None
+
+    total = 0
+    at_or_below = 0
+    for row_badge, players in validated:
+        if row_badge > 0:
+            total += players
+            if row_badge <= badge:
+                at_or_below += players
+
+    if total <= 0:
+        return None
+
+    above = total - at_or_below
+    return (200 * above + total) // (2 * total)
+
+
+def subrank_progress(
+    rank_data: Any,
+    active_season: ActiveSeason | None,
+    now: int,
+) -> tuple[int, int] | None:
+    """Compute (current, cap) progress within the current fixed-point subrank, or None."""
+    if active_season is None or active_season.sub_rank_xp is None:
+        return None
+    caps = active_season.sub_rank_xp
+    if len(caps) != SUBRANK_COUNT or not all(_is_int(v) and v > 0 for v in caps):
+        return None
+    if not _is_finite_timestamp(now):
+        return None
+    if not isinstance(rank_data, dict):
+        return None
+
+    badge = rank_data.get("badge")
+    if not (_is_int(badge) and badge > 0):
+        return None
+    tier, subrank = resolve_badge_tier(badge, rank_data.get("rank"), rank_data.get("subrank"))
+    if not (MIN_FIXED_POINT_TIER <= tier <= MAX_FIXED_POINT_TIER and 1 <= subrank <= SUBRANK_COUNT):
+        return None
+
+    last_match = rank_data.get("last_match")
+    if not isinstance(last_match, dict):
+        return None
+
+    start_time = last_match.get("start_time")
+    if not (
+        _is_int(start_time)
+        and active_season.start_timestamp <= start_time < active_season.end_timestamp
+        and start_time <= now
+    ):
+        return None
+
+    rank_interval = last_match.get("rank_interval")
+    if rank_interval is not None:
+        if not (_is_int(rank_interval) and rank_interval == active_season.interval):
+            return None
+
+    flat_progress = last_match.get("player_rank_final_flat_progress")
+    if not (_is_int(flat_progress) and flat_progress >= 0):
+        return None
+
+    tier_xp = sum(caps)
+    subrank_start = (tier - 1) * tier_xp + sum(caps[: subrank - 1])
+    current = flat_progress - subrank_start
+    cap = caps[subrank - 1]
+    if 0 <= current < cap:
+        return (current, cap)
+    return None
+
+
 def _is_non_empty_dict_list(value: Any) -> bool:
     return isinstance(value, list) and len(value) > 0 and any(isinstance(item, dict) for item in value)
 
@@ -789,6 +1111,30 @@ class Deadlock(commands.Cog):
         )
         return data
 
+    async def _get_ranked_seasons(self) -> list[dict[str, Any]]:
+        data = await self._get_cached(
+            "ranked-seasons",
+            CACHE_TTL_RANKED_SEASONS_S,
+            lambda: self._get_json("/v1/assets/ranked-seasons", "/v1/assets/ranked-seasons"),
+            validator=_is_non_empty_dict_list,
+        )
+        return data
+
+    async def _get_rank_distribution(self) -> list[dict[str, Any]]:
+        data = await self._get_cached(
+            "rank-distribution",
+            CACHE_TTL_RANK_DISTRIBUTION_S,
+            lambda: self._get_json(
+                "/v1/players/rank/distribution",
+                "/v1/players/rank/distribution",
+            ),
+            validator=_is_valid_rank_distribution,
+        )
+        return data
+
+    def _utc_now(self) -> int:
+        return int(time.time())
+
     async def _fetch_steam_metadata(
         self,
         account_id: int,
@@ -947,11 +1293,21 @@ class Deadlock(commands.Cog):
 
             assert account_id is not None
             if numeric_lookup:
-                rank_res, history_res, ranks_res, heroes_res, meta_res = await asyncio.gather(
+                (
+                    rank_res,
+                    history_res,
+                    ranks_res,
+                    heroes_res,
+                    seasons_res,
+                    dist_res,
+                    meta_res,
+                ) = await asyncio.gather(
                     self._fetch_player_rank(account_id),
                     self._fetch_match_history(account_id),
                     self._get_ranks(),
                     self._get_heroes(),
+                    self._get_ranked_seasons(),
+                    self._get_rank_distribution(),
                     self._fetch_steam_metadata(account_id),
                     return_exceptions=True,
                 )
@@ -960,17 +1316,42 @@ class Deadlock(commands.Cog):
                 elif not isinstance(meta_res, DeadlockAPIError):
                     raise meta_res
             else:
-                rank_res, history_res, ranks_res, heroes_res = await asyncio.gather(
+                (
+                    rank_res,
+                    history_res,
+                    ranks_res,
+                    heroes_res,
+                    seasons_res,
+                    dist_res,
+                ) = await asyncio.gather(
                     self._fetch_player_rank(account_id),
                     self._fetch_match_history(account_id),
                     self._get_ranks(),
                     self._get_heroes(),
+                    self._get_ranked_seasons(),
+                    self._get_rank_distribution(),
                     return_exceptions=True,
                 )
 
             for res in (rank_res, history_res, ranks_res, heroes_res):
                 if isinstance(res, BaseException):
                     raise res
+
+            seasons_data: Any = None
+            if isinstance(seasons_res, DeadlockAPIError):
+                seasons_data = None
+            elif isinstance(seasons_res, BaseException):
+                raise seasons_res
+            else:
+                seasons_data = seasons_res
+
+            distribution_data: Any = None
+            if isinstance(dist_res, DeadlockAPIError):
+                distribution_data = None
+            elif isinstance(dist_res, BaseException):
+                raise dist_res
+            else:
+                distribution_data = dist_res
 
             rank_data = rank_res
             match_history = history_res
@@ -983,6 +1364,10 @@ class Deadlock(commands.Cog):
             )
             return
 
+        now = self._utc_now()
+        active_season = select_active_season(seasons_data, now) if seasons_data is not None else None
+        history_stats = aggregate_profile_history(match_history, active_season, now)
+
         hero_names_by_id = {
             h["id"]: h["name"]
             for h in heroes_list
@@ -992,46 +1377,98 @@ class Deadlock(commands.Cog):
             and isinstance(h.get("name"), str)
         }
 
-        title = (
-            sanitize_display_text(persona_name)
-            if persona_name
-            else f"account {account_id}"
-        )
-
         badge = rank_data.get("badge") if isinstance(rank_data, dict) else None
         badge_image: str | None = None
-        if isinstance(badge, int) and not isinstance(badge, bool) and badge > 0:
+        if _is_int(badge) and badge > 0:
             raw_tier = rank_data.get("rank") if isinstance(rank_data, dict) else None
             raw_subrank = rank_data.get("subrank") if isinstance(rank_data, dict) else None
             tier, subrank = resolve_badge_tier(badge, raw_tier, raw_subrank)
             tier_info = ranks_map.get(tier, {})
-            tier_name = sanitize_display_text(str(tier_info.get("name") or f"Tier {tier}"))
+            tier_name = sanitize_display_text(
+                str(tier_info.get("name") or f"Tier {tier}"),
+                max_len=64,
+            )
             roman = roman_subrank(subrank)
             rank_label = f"{tier_name} {roman}".strip()
-            description = f"{rank_label} (Badge {badge})"
+            rank_text = f"**{rank_label}**"
             badge_image = rank_image_url(ranks_map, tier, subrank)
         else:
-            description = "Unranked"
+            rank_text = "**Unranked**"
 
         sorted_history = sort_match_history(match_history)
         delta = _extract_ranked_delta(rank_data, sorted_history)
-        if isinstance(delta, int) and not isinstance(delta, bool):
+        top_pct = top_ranked_percent(badge, distribution_data)
+        progress = subrank_progress(rank_data, active_season, now)
+
+        desc_lines: list[str] = []
+        if active_season is not None:
+            season_name = sanitize_display_text(active_season.name, max_len=128)
+            if season_name:
+                desc_lines.append(season_name)
+
+        rank_parts: list[str] = [rank_text]
+        if active_season is not None:
+            if history_stats.ranked_coverage == "unavailable":
+                rank_parts.append("Ranked history unavailable")
+            else:
+                r_wins, r_losses = history_stats.ranked
+                r_wr = format_winrate(r_wins, r_wins + r_losses)
+                rank_parts.append(f"Ranked {r_wins} W / {r_losses} L ({r_wr})")
+                if history_stats.ranked_coverage == "partial":
+                    rank_parts.append("Partial history")
+
+        if _is_int(delta):
             delta_text = "0" if delta == 0 else f"{delta:+d}"
-            description = f"{description} · Last ranked: {delta_text}"
+            rank_parts.append(f"Last ranked {delta_text}")
+
+        desc_lines.append(" · ".join(rank_parts))
+
+        if top_pct is not None:
+            pct_label = "<1%" if top_pct <= 0 else f"{top_pct}%"
+            desc_lines.append(f"Top {pct_label} of recently ranked players")
+
+        description = _truncate("\n".join(desc_lines), PROFILE_DESCRIPTION_LIMIT)
 
         embed = discord.Embed(
             description=description,
             color=discord.Color.blurple(),
         )
+        author_name = _plain_author_name(persona_name) or f"account {account_id}"
         if avatar_url:
-            embed.set_author(
-                name=_plain_author_name(persona_name) or f"account {account_id}",
-                icon_url=avatar_url,
-            )
+            embed.set_author(name=author_name, icon_url=avatar_url)
         else:
-            embed.title = title
+            embed.set_author(name=author_name)
         if badge_image:
             embed.set_thumbnail(url=badge_image)
+
+        if progress is not None:
+            current_xp, cap_xp = progress
+            filled = (10 * current_xp) // cap_xp
+            bar = "#" * filled + "-" * (10 - filled)
+            embed.add_field(
+                name="Next subrank",
+                value=f"`[{bar}]` {current_xp} / {cap_xp}",
+                inline=False,
+            )
+
+        def _format_mode_line(label: str, record: tuple[int, int]) -> str:
+            wins, losses = record
+            total = wins + losses
+            if total <= 0:
+                return f"{label} · No scored matches"
+            return f"{label} · {wins} W / {losses} L ({format_winrate(wins, total)})"
+
+        modes_value = "\n".join(
+            (
+                _format_mode_line("Normal", history_stats.normal),
+                _format_mode_line("Street Brawl", history_stats.street_brawl),
+            )
+        )
+        embed.add_field(
+            name="Modes (recorded history)",
+            value=modes_value,
+            inline=False,
+        )
 
         recent_rows = sorted_history[:5]
         if recent_rows:
@@ -1074,7 +1511,6 @@ class Deadlock(commands.Cog):
         if isinstance(matches_30d, int) and not isinstance(matches_30d, bool):
             embed.add_field(name="Last 30 days", value=f"{matches_30d} matches", inline=False)
 
-        embed.set_footer(text="deadlock-api.com")
         _clamp_embed(embed)
         await interaction.followup.send(
             embed=embed,
