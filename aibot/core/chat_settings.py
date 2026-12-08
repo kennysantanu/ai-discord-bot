@@ -15,6 +15,7 @@ from enum import Enum
 import hmac
 import ipaddress
 import json
+import os
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -623,6 +624,94 @@ def check_key_file(key_file: Path | None) -> tuple[bool, str]:
     except ChatKeyFileError as exc:
         return False, exc.category
     return True, "ok"
+
+
+def ensure_default_chat_key(
+    conn: sqlite3.Connection,
+    *,
+    key_file: Path | None,
+    is_default: bool,
+) -> bool:
+    """Atomically create the default Fernet key file on first panel startup.
+
+    Returns ``True`` when this call created the key file, ``False`` otherwise.
+    Never creates an explicit key path, never overwrites an existing file, and
+    refuses to create a replacement when ``chat_settings.api_key_ciphertext``
+    is already populated.
+    """
+    if not is_default or key_file is None:
+        return False
+
+    try:
+        row = conn.execute(
+            "SELECT api_key_ciphertext FROM chat_settings WHERE id = ?",
+            (CHAT_SETTINGS_ROW_ID,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+
+    if row is None:
+        return False
+
+    path = Path(key_file)
+    if row["api_key_ciphertext"] is not None:
+        if not path.exists():
+            logger.warning(
+                "default chat key file is missing while an encrypted api key is stored",
+                extra={"category": "default_key_missing_with_ciphertext"},
+            )
+        return False
+
+    if os.path.lexists(path):
+        return False
+
+    if not HAS_CRYPTOGRAPHY or Fernet is None:
+        logger.warning(
+            "default chat key generation skipped",
+            extra={"category": "crypto_unavailable"},
+        )
+        return False
+
+    key_bytes: bytes = Fernet.generate_key()
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError:
+        return False
+    except OSError:
+        logger.warning(
+            "default chat key generation failed",
+            extra={"category": "key_file_create_failed"},
+        )
+        return False
+
+    wrote_ok = False
+    try:
+        view = memoryview(key_bytes)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+        os.fsync(fd)
+        wrote_ok = True
+    except OSError:
+        logger.warning(
+            "default chat key generation failed",
+            extra={"category": "key_file_create_failed"},
+        )
+        return False
+    finally:
+        os.close(fd)
+        if not wrote_ok:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    logger.info("generated default chat key file")
+    return True
 
 
 def _encrypt_with_fernet(fernet: Any, api_key: str, origin: str) -> str:

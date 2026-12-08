@@ -12,6 +12,33 @@ the services. Follow the backup and rollback steps below before upgrading.
 
 ## Store an API key
 
+When `AIBOT_CHAT_KEY_FILE` is unset, the panel creates `<db directory>/chat.key`
+with mode `0600` on first startup when no encrypted API key is stored yet. No
+environment variable or extra mount is required. By default, the key file and
+SQLite database share the data volume (`aibot-data`), so back them up together.
+If an encrypted API key is already stored and the default key file is missing,
+the panel does not generate a replacement and shows the key as `unreadable` so
+the existing ciphertext is not silently orphaned.
+
+1. Open **Chat** in the panel navigation. The page is titled **Chat settings**.
+   Under **Provider**, enter the base URL and model. Under **API key**, enter a
+   replacement API key. Use a base path such as `https://provider.example/v1`.
+   The bot appends `/chat/completions`. Hostnames must use ASCII. For an
+   internationalized domain, supply its verified ASCII punycode spelling. The bot
+   does not convert Unicode hosts.
+
+2. Under **Reply behavior**, select **Enable model replies**, then select **Save**.
+   Provider changes and enabling send the fixed prompt `Reply with OK.` before a
+   revision-checked save. A failed verification or a concurrent save preserves
+   the current settings. The page explains these conditions above **Save**.
+
+### Optional: separate read-only key mount
+
+A separate read-only mount via `AIBOT_CHAT_KEY_FILE` is still available for
+stronger separation between the encryption key and the SQLite data volume. When
+`AIBOT_CHAT_KEY_FILE` is set explicitly, a missing file is never auto-created
+and fails closed.
+
 1. Generate a dedicated Fernet key in a file outside the SQLite data volume.
 
    ```sh
@@ -51,20 +78,8 @@ the services. Follow the backup and rollback steps below before upgrading.
 
    These commands must exit successfully as the image's default UID `10001`.
    The overlay requires an existing host source file. A missing source can stop
-   Docker before the application starts. The default Compose file needs no chat
-   secret to start in off or keyless mode.
-
-3. Open **Chat** in the panel navigation. The page is titled **Chat settings**.
-   Under **Provider**, enter the base URL and model. Under **API key**, enter a
-   replacement API key. Use a base path such as `https://provider.example/v1`.
-   The bot appends `/chat/completions`. Hostnames must use ASCII. For an
-   internationalized domain, supply its verified ASCII punycode spelling. The bot
-   does not convert Unicode hosts.
-
-4. Under **Reply behavior**, select **Enable model replies**, then select **Save**.
-   Provider changes and enabling send the fixed prompt `Reply with OK.` before a
-   revision-checked save. A failed verification or a concurrent save preserves
-   the current settings. The page explains these conditions above **Save**.
+   Docker before the application starts. The default Compose file needs no extra
+   chat secret mount.
 
 A save that changes enabled chat to off skips verification and retained-key
 decryption, including same-origin path or model changes. Changing the origin with
@@ -134,11 +149,14 @@ reading the Fernet file. You can also edit the fallback without decrypting a
 retained key. A missing or invalid encryption file does not block application
 startup or off replies. Operations that need the key fail closed.
 
-Back up SQLite and the Fernet key separately. SQLite contains authenticated
-ciphertext bound to the provider origin. It never contains the Fernet key.
-Restore the matching key through the read-only secret mount to recover stored API
-keys. If that key is lost, generate a new Fernet file and replace each provider API
-key through the panel, or clear the key for a keyless provider. Generating a new
+By default, `<db directory>/chat.key` and the SQLite database share the data
+volume; back them up together. When using a separate read-only mount via
+`AIBOT_CHAT_KEY_FILE`, back up SQLite and the Fernet key separately. SQLite
+contains authenticated ciphertext bound to the provider origin. It never
+contains the Fernet key. Restore the matching key file to recover stored API
+keys. If that key is lost, generate a new Fernet file (or clear the stored key
+first and restart the panel to create a new default key) and replace each
+provider API key through the panel, or clear the key for a keyless provider. Generating a new
 Fernet file cannot decrypt an old backup. Panel session secrets and Discord bot
 tokens use their existing mechanisms and are not migrated.
 

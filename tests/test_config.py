@@ -12,11 +12,36 @@ class TestConfig(unittest.TestCase):
     def test_chat_config_optional_secret_and_exact_local_policy(self):
         cfg = load_config({"AIBOT_CHAT_KEY_FILE": "/does-not-exist/fixture.key"})
         self.assertEqual(cfg.chat_key_file, Path("/does-not-exist/fixture.key"))
+        self.assertFalse(cfg.chat_key_file_is_default)
         self.assertIsNone(cfg.chat_local_origin)
         local = load_config({"AIBOT_CHAT_LOCAL_ORIGIN": "HTTP://LMSTUDIO.TEST:80/",
                              "AIBOT_CHAT_LOCAL_IP": "127.0.0.1"})
         self.assertEqual(local.chat_local_origin, "http://lmstudio.test:80")
         self.assertEqual(local.chat_local_ip, "127.0.0.1")
+
+    def test_chat_key_file_default_and_explicit_override(self) -> None:
+        default_cfg = load_config({})
+        self.assertEqual(default_cfg.chat_key_file, Path("data/chat.key"))
+        self.assertTrue(default_cfg.chat_key_file_is_default)
+
+        custom_db_cfg = load_config({"AIBOT_DB_PATH": "/var/lib/aibot/prod.db"})
+        self.assertEqual(custom_db_cfg.chat_key_file, Path("/var/lib/aibot/chat.key"))
+        self.assertTrue(custom_db_cfg.chat_key_file_is_default)
+
+        blank_env_cfg = load_config(
+            {"AIBOT_DB_PATH": "/var/lib/aibot/prod.db", "AIBOT_CHAT_KEY_FILE": "   "}
+        )
+        self.assertEqual(blank_env_cfg.chat_key_file, Path("/var/lib/aibot/chat.key"))
+        self.assertTrue(blank_env_cfg.chat_key_file_is_default)
+
+        explicit_same_path = load_config(
+            {
+                "AIBOT_DB_PATH": "/var/lib/aibot/prod.db",
+                "AIBOT_CHAT_KEY_FILE": "/var/lib/aibot/chat.key",
+            }
+        )
+        self.assertEqual(explicit_same_path.chat_key_file, Path("/var/lib/aibot/chat.key"))
+        self.assertFalse(explicit_same_path.chat_key_file_is_default)
 
     def test_chat_local_policy_rejects_ambiguous_or_incomplete_configuration(self):
         for origin, ip in [
@@ -56,6 +81,8 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.panel_port, 8080)
         self.assertFalse(hasattr(cfg, "admin_password_hash"))
         self.assertIsNone(cfg.session_secret)
+        self.assertEqual(cfg.chat_key_file, Path("data/chat.key"))
+        self.assertTrue(cfg.chat_key_file_is_default)
 
     def test_env_parsing_and_whitespace_stripping(self) -> None:
         cfg = load_config(
@@ -85,6 +112,8 @@ class TestConfig(unittest.TestCase):
         assert cfg.session_secret is not None
         self.assertEqual(cfg.session_secret.reveal(), "sess-secret-123")
         self.assertEqual(cfg.session_secret, Secret("sess-secret-123"))
+        self.assertEqual(cfg.chat_key_file, Path("relative/chat.key"))
+        self.assertTrue(cfg.chat_key_file_is_default)
 
     def test_invalid_env_rejected(self) -> None:
         for bad in ("staging", "", "   ", "DEV"):

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -91,6 +92,59 @@ class TestCli(unittest.TestCase):
             cfg = called["cfg"]
             assert isinstance(cfg, Config)
             self.assertIsNone(cfg.session_secret)
+            self.assertEqual(cfg.chat_key_file, Path(tmpdir) / "chat.key")
+            self.assertTrue(cfg.chat_key_file_is_default)
+
+    def test_cli_run_panel_auto_creates_default_chat_key_and_run_bot_and_migrate_do_not(self) -> None:
+        try:
+            import cryptography  # noqa: F401
+            import fastapi  # noqa: F401
+            import uvicorn  # noqa: F401
+        except ModuleNotFoundError:
+            self.skipTest("panel dependencies are not installed")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "service.db"
+            default_key = Path(tmpdir) / "chat.key"
+
+            # migrate does not create chat.key.
+            migrated = self._run_cli("migrate", env_overrides={"AIBOT_DB_PATH": str(db_path)})
+            self.assertEqual(migrated.returncode, 0, msg=migrated.stderr)
+            self.assertFalse(default_key.exists())
+
+            # run bot does not create chat.key.
+            async def _fake_run_bot(cfg: Config, _conn: object) -> int:
+                self.assertEqual(cfg.chat_key_file, default_key)
+                self.assertTrue(cfg.chat_key_file_is_default)
+                return 0
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "DISCORD_TOKEN": "tok-123",
+                        "AIBOT_GUILD_ID": "123456",
+                        "AIBOT_DB_PATH": str(db_path),
+                    },
+                    clear=True,
+                ),
+                mock.patch.object(runner_mod, "run_bot", side_effect=_fake_run_bot),
+            ):
+                bot_rc = cli_mod.main(["run", "bot"])
+            self.assertEqual(bot_rc, 0)
+            self.assertFalse(default_key.exists())
+
+            # run panel creates chat.key (0600) through run_panel -> create_app.
+            fake_server = mock.MagicMock()
+            with (
+                mock.patch.dict(os.environ, {"AIBOT_DB_PATH": str(db_path)}, clear=True),
+                mock.patch("uvicorn.Server", return_value=fake_server),
+            ):
+                panel_rc = cli_mod.main(["run", "panel"])
+            self.assertEqual(panel_rc, 0)
+            fake_server.run.assert_called_once()
+            self.assertTrue(default_key.is_file())
+            self.assertEqual(stat.S_IMODE(default_key.stat().st_mode), 0o600)
 
     def test_admin_set_password_refuses_non_tty_without_stdin_flag(self) -> None:
         result = self._run_cli("admin", "set-password", stdin_input="long-valid-password-1\n")
