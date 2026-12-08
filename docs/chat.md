@@ -348,18 +348,19 @@ text (application instruction, context state guidance, and sanitized assistant
 name, up to `512` UTF-8 bytes) and the current user text (first capped at 4,000
 Unicode code points, prefixed with `DisplayName: ` when **Recent channel
 context** is above `0`, and trimmed if needed to fit). For a character card, it
-expands `{{char}}` and `{{user}}` once inside card fields and examples only
-(never in Discord text), drops or prefix-trims optional static fields in fixed
-order (`scenario`, `personality`, `description`, `reply_guidance`,
-`main_guidance`) when needed, fits whole recent channel transcript records
-newest first inside the system message (emitted oldest first as one-line compact
-JSON objects with `source`, `speaker`, and `text` between a fixed header and
-closing delimiter before `Reply guidance`), and admits recognized example
-dialogue blocks whole in order until the first overflow. When **Recent channel
-context** is above `0` and no record is admitted (blocked, failed, timed out,
-empty/all-skipped window, or newest record exceeds budget), the system message
-explicitly states that recent channel context is unavailable and omits the
-transcript section.
+expands `{{char}}` and `{{user}}` once inside card fields, active lore, and
+examples only (never in Discord text); name matching ignores ASCII case, while
+spaced forms or non-ASCII look-alikes such as `{{uſer}}` stay literal. It drops
+or prefix-trims optional static fields in fixed order (`scenario`,
+`personality`, `description`, `reply_guidance`, `main_guidance`) when needed,
+fits whole recent channel transcript records newest first inside the system
+message (emitted oldest first as one-line compact JSON objects with `source`,
+`speaker`, and `text` between a fixed header and closing delimiter before
+`Reply guidance`), and admits recognized example dialogue blocks whole in order
+until the first overflow. When **Recent channel context** is above `0` and no
+record is admitted (blocked, failed, timed out, empty/all-skipped window, or
+newest record exceeds budget), the system message explicitly states that recent
+channel context is unavailable and omits the transcript section.
 
 ## Reply behavior
 

@@ -79,8 +79,11 @@ _V3_VERSION_RE = re.compile(r"^(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?$", re.ASCII)
 _REGEX_KEY_RE = re.compile(r"^/.+/[gimsuy]*$", re.DOTALL)
 _REGEX_META_CHARS = frozenset(r"\.^$?*+[]{}|()")
 _MACRO_RE = re.compile(r"\{\{[^{}]*\}\}")
-_SUPPORTED_MACROS = frozenset({"{{char}}", "{{user}}"})
-_EXAMPLE_SPEAKER_RE = re.compile(r"^\{\{(user|char)\}\}:", re.ASCII | re.IGNORECASE)
+# Matches supported name macros in ASCII case variants only; spaced or non-ASCII forms stay literal.
+SUPPORTED_NAME_MACRO_RE: re.Pattern[str] = re.compile(
+    r"\{\{(char|user)\}\}",
+    re.ASCII | re.IGNORECASE,
+)
 _DROPPED_V3_FIELDS = (
     "group_only_greetings",
     "creator_notes_multilingual",
@@ -812,12 +815,15 @@ def _parse_example_blocks(
         valid_block = True
 
         for line in lines:
-            speaker_match = _EXAMPLE_SPEAKER_RE.match(line)
-            if speaker_match is not None:
+            speaker_match = SUPPORTED_NAME_MACRO_RE.match(line)
+            if (
+                speaker_match is not None
+                and line[speaker_match.end() : speaker_match.end() + 1] == ":"
+            ):
                 turns.append(
                     (
                         speaker_match.group(1).lower(),
-                        [line[speaker_match.end() :].lstrip(" \t")],
+                        [line[speaker_match.end() + 1 :].lstrip(" \t")],
                     )
                 )
             elif turns:
@@ -1255,7 +1261,7 @@ def _warn_unsupported_macros(
             continue
         for match in _MACRO_RE.finditer(text):
             placeholder = match.group(0)
-            if placeholder.isascii() and placeholder.lower() in _SUPPORTED_MACROS:
+            if SUPPORTED_NAME_MACRO_RE.fullmatch(placeholder) is not None:
                 continue
             key = (field_label, placeholder)
             if key in seen:
