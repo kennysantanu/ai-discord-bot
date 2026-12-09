@@ -1,6 +1,8 @@
 import base64
 from dataclasses import replace
+import sys
 import unittest
+from unittest.mock import patch
 from urllib.parse import quote
 
 from aibot.core.chat_privacy import (
@@ -11,6 +13,7 @@ from aibot.core.chat_privacy import (
     BlockedSearch,
     PrivacyContext,
     PromptLeakageGuard,
+    _phone_library,
     filter_reply,
     filter_search_field,
     filter_search_hits,
@@ -19,7 +22,7 @@ from aibot.core.chat_privacy import (
 )
 from aibot.core.chat_settings import PRIVACY_FIELDS, PrivacySettings
 from aibot.core.config import ConfigError, load_config
-from aibot.core.chat_provider import SYSTEM_INSTRUCTION
+from aibot.core.chat_provider import MAX_OUTPUT_CHARS, SYSTEM_INSTRUCTION
 from aibot.core.searxng import SearchHit, filter_searxng_query
 
 OFF = PrivacySettings(**dict.fromkeys(PRIVACY_FIELDS, False))
@@ -30,6 +33,8 @@ RULE_VALUES = {
     "privacy_secrets": "sk-" + "synthetic" * 4,
     "privacy_crypto_wallet": "0x" + "a1" * 20,
     "privacy_discord_identity": "<@123456789012345678>",
+    "privacy_phone": "+1 415-555-0100",
+    "privacy_street_address": "123 W Juniper Avenue, Apt 4B",
 }
 TURN_MARKER = "0123456789abcdef" * 2
 PRIVATE_GUIDANCE = "amber compass veiled lantern directs silent ferries home"
@@ -164,11 +169,15 @@ class TestChatPrivacy(unittest.TestCase):
                     self.assertIsInstance(screened, BlockedSearch)
                 else:
                     self.assertEqual(screened, "research public notes")
-                text = "Values " + " ".join(RULE_VALUES.values())
+                text = "Values " + " | ".join(RULE_VALUES.values())
                 expected = text.replace(value, "[redacted]")
                 self.assertEqual(filter_reply(text, ctx=ctx), expected)
-                self.assertEqual(filter_search_hits((SearchHit(text, text),), ctx=ctx),
-                                 (SearchHit(expected, expected),))
+                hits = tuple(SearchHit(candidate, candidate) for candidate in RULE_VALUES.values())
+                expected_hits = tuple(
+                    SearchHit("[redacted]", "[redacted]") if candidate == value else SearchHit(candidate, candidate)
+                    for candidate in RULE_VALUES.values()
+                )
+                self.assertEqual(filter_search_hits(hits, ctx=ctx), expected_hits)
 
     def test_blocking_wins_and_lookup_intent_uses_current_request(self):
         email = RULE_VALUES["privacy_email"]
@@ -203,10 +212,197 @@ class TestChatPrivacy(unittest.TestCase):
     def test_normalized_selectors_and_filtered_phone_shaped_fixture(self):
         filtered = filter_searxng_query("+1 415 !g 555 0100")
         self.assertEqual(filtered, "+1 415 555 0100")
-        self.assertEqual(prepare_search_query(filtered), filtered)
+        self.assertEqual(prepare_search_query(filtered).reason, "phone")
         for query in ("%21g public", "！g public", "﹕en public"):
             with self.subTest(query=query):
                 self.assertEqual(prepare_search_query(query).reason, "query_guard")
+
+    def test_phone_formats_and_labels(self):
+        ctx = PrivacyContext(replace(OFF, privacy_phone=True))
+        for before, number, after in (
+            ("", "+1 415 555 0100", ""),
+            ("", "+44 20 7946 0958", ""),
+            ("", "(415) 555-0100", ""),
+            ("", "415.555.0100", ""),
+            ("", "415-555-0100 ext. 23", ""),
+            ("Phone number: ", "4155550100", "."),
+            ("Mobile: ", "415 555 0100", "."),
+            ("Call us at ", "4155550100", "."),
+            ("My number is ", "415 555 0100", "."),
+            ("Her number: ", "4155550100", ""),
+            ("Reach Jane at ", "415 555 0100", "."),
+            ("Cell: ", "4155550100", ""),
+            ("Contact: ", "4155550100", ""),
+            ("Fax: ", "4155550100", ""),
+            ("WhatsApp: ", "4155550100", ""),
+            ("", "4155550100", " is the mobile number."),
+            ("", "＋１ ４１５–５５５–０１００", ""),
+        ):
+            with self.subTest(number=number, before=before, after=after):
+                self.assertEqual(filter_reply(before + number + after, ctx=ctx),
+                                 before + "[redacted]" + after)
+        self.assertEqual(filter_reply("[contact](tel:%2B14155550100)", ctx=ctx), "contact")
+
+    def test_phone_after_more_than_64_numeric_candidates(self):
+        ctx = PrivacyContext(replace(OFF, privacy_phone=True))
+        for candidates in (",".join(str(number) for number in range(10, 80)), "1 (./1," * 30):
+            prefix = "Scores: " + candidates + " Call"
+            text = prefix + " 415 555 0100"
+            safe = prefix + " [redacted]"
+            with self.subTest(boundary="reply", candidates=candidates):
+                self.assertEqual(filter_reply(text, ctx=ctx), safe)
+            with self.subTest(boundary="result", candidates=candidates):
+                self.assertEqual(filter_search_hits((SearchHit("Scores", text),), ctx=ctx),
+                                 (SearchHit("Scores", safe),))
+            with self.subTest(boundary="query", candidates=candidates):
+                self.assertEqual(prepare_search_query(text, ctx=ctx), prefix)
+
+    def test_phone_false_positive_corpus(self):
+        ctx = PrivacyContext(replace(OFF, privacy_phone=True))
+        for text in (
+            "Dates 2026-12-09, 12/09/2026, and 2026-12-09 10:30",
+            "Version 415.555.0100", "Release v1.415.555.0100", "v2.12.9",
+            "Price $415.5550100", "Price $ 415.555.0100", "Price 415.55",
+            "Order number 415-555-0100", "Order number 4155550100", "Invoice #4155550100",
+            "Order number is 4155550100", "Invoice number 4155550100",
+            "Tracking number 4155550100", "ISBN number 4155550100",
+            "Catalog 4155550100", "415 555 0100", "9914155550100123",
+            "Call 111-111-1111",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(filter_reply(text, ctx=ctx), text)
+                self.assertEqual(prepare_search_query(text, ctx=ctx), text)
+
+    def test_phone_lookup_intent_and_incidental_query(self):
+        ctx = PrivacyContext(replace(OFF, privacy_phone=True))
+        number = RULE_VALUES["privacy_phone"]
+        for query, request in (
+            (number, ""),
+            ("phone number: 4155550100", ""),
+            (f"caller ID {number}", ""),
+            (f"public {number} notes", f"Who called from {number}?"),
+        ):
+            with self.subTest(query=query, request=request):
+                self.assertEqual(prepare_search_query(query, request=request, ctx=ctx).reason, "phone")
+        self.assertEqual(prepare_search_query(f"public {number} notes", ctx=ctx), "public notes")
+
+    def test_missing_phone_package_leaves_other_rules_enabled(self):
+        number = RULE_VALUES["privacy_phone"]
+        street = RULE_VALUES["privacy_street_address"]
+        ctx = PrivacyContext(replace(OFF, privacy_phone=True, privacy_street_address=True))
+        _phone_library.cache_clear()
+        self.addCleanup(_phone_library.cache_clear)
+        with patch.dict(sys.modules, {"phonenumbers": None}):
+            with self.assertLogs("aibot.core.chat_privacy", level="WARNING") as logs:
+                for _ in range(2):
+                    self.assertEqual(filter_reply(f"{number} | {street}", ctx=ctx), f"{number} | [redacted]")
+                    self.assertEqual(prepare_search_query(number, ctx=ctx), number)
+                    self.assertEqual(prepare_search_query(street, ctx=ctx).reason, "street_address")
+                self.assertEqual(filter_search_hits((SearchHit(number, street),), ctx=ctx),
+                                 (SearchHit(number, "[redacted]"),))
+        record, = logs.records
+        self.assertEqual(record.category, "phone_dependency_missing")
+        self.assertNotIn(number, record.getMessage())
+
+    def test_street_address_outputs_require_context(self):
+        ctx = PrivacyContext(replace(OFF, privacy_street_address=True))
+        for before, address, after in (
+            ("", "123 W Juniper Avenue, Apt 4B", ""),
+            ("", "123 Juniper Avenue Suite #12", ""),
+            ("", "123 Juniper Avenue #B", ""),
+            ("", "123 Juniper Avenue, Cedar Falls, IA 50613", ""),
+            ("", "123 Juniper Avenue, Cedar Falls, Iowa 50613", ""),
+            ("", "123 Juniper Avenue Cedar Falls IA 50613", ""),
+            ("", "123 Juniper Avenue, Cedar Falls", "."),
+            ("", "123 Juniper Avenue 50613-1234", ""),
+            ("Mailing address: ", "123 Juniper Avenue", "."),
+            ("", "123 Juniper Avenue", " is my address."),
+            ("Address: ", "123 N. Élan Road", "."),
+            ("Address: ", "１２３ Juniper%20Avenue", "."),
+        ):
+            with self.subTest(address=address, before=before, after=after):
+                text = before + address + after
+                expected = before + "[redacted]" + after
+                self.assertEqual(filter_reply(text, ctx=ctx), expected)
+                self.assertEqual(filter_search_hits((SearchHit(text, text),), ctx=ctx),
+                                 (SearchHit(expected, expected),))
+        self.assertEqual(filter_reply("[map](https://example.org/123%20Juniper%20Avenue)", ctx=ctx),
+                         "[map](https://example.org/123%20Juniper%20Avenue)")
+        self.assertEqual(filter_reply("[map](https://example.org/123%20Juniper%20Avenue%2050613)", ctx=ctx),
+                         "map")
+
+    def test_street_address_with_st_suffix_or_postdirection(self):
+        ctx = PrivacyContext(replace(OFF, privacy_street_address=True))
+        for address in (
+            "123 N Main St Ste 200, Austin, TX 78701",
+            "123 Main St Springfield, IL 62704",
+            "45 Elm St Unit 7",
+            "12 Oak Lane SE, Portland, OR 97201",
+            "1600 Pennsylvania Avenue NW, Washington, DC 20500",
+        ):
+            with self.subTest(address=address):
+                self.assertEqual(filter_reply(f"Mail it to {address}.", ctx=ctx), "Mail it to [redacted].")
+                self.assertEqual(filter_search_hits((SearchHit("Location", address),), ctx=ctx),
+                                 (SearchHit("Location", "[redacted]"),))
+                self.assertEqual(prepare_search_query(address, ctx=ctx), BlockedSearch("street_address"))
+
+    def test_ranked_title_case_phrases_pass_unchanged(self):
+        ctx = PrivacyContext(replace(OFF, privacy_street_address=True))
+        for text in (
+            "Top 10 Hidden Gems Road Trip Ideas",
+            "Best 5 Star Hotels Way",
+            "Top 10 Hidden Gems Road is my address.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(prepare_search_query(text, ctx=ctx), text)
+                self.assertEqual(filter_reply(text, ctx=ctx), text)
+
+    def test_street_address_false_positive_corpus_and_st_suffix(self):
+        ctx = PrivacyContext(replace(OFF, privacy_street_address=True))
+        for text in (
+            "Top 10 things to do on Fifth Avenue", "3 days in St Louis",
+            "5 best restaurants on Lincoln Road", "1600 Pennsylvania Avenue", "221B Baker Street",
+            "Address: 123 Juniper St Louis", "Address: 123 Juniper St. Louis",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(filter_reply(text, ctx=ctx), text)
+                self.assertEqual(filter_search_hits((SearchHit(text, text),), ctx=ctx), (SearchHit(text, text),))
+        for text in ("123 Juniper St, Apt 4", "123 St Louis Road, Apt 4", "123 Juniper St 50613"):
+            with self.subTest(text=text):
+                self.assertEqual(filter_reply(text, ctx=ctx), "[redacted]")
+
+    def test_street_address_lookup_intent_and_incidental_query(self):
+        ctx = PrivacyContext(replace(OFF, privacy_street_address=True))
+        address = "123 Juniper Avenue"
+        for query, request in (
+            (address, ""),
+            (f"address: {address}", ""),
+            (f"directions to {address}", ""),
+            (f"route from {address} to 456 W Maple Lane", ""),
+            (f"cafes near {address}", ""),
+            (f"public {address} notes", f"Who lives at {address}?"),
+        ):
+            with self.subTest(query=query, request=request):
+                self.assertEqual(prepare_search_query(query, request=request, ctx=ctx).reason, "street_address")
+        self.assertEqual(prepare_search_query(f"public {address} notes", ctx=ctx), "public notes")
+
+    def test_street_address_crossing_result_limit_is_redacted_before_clipping(self):
+        ctx = PrivacyContext(replace(OFF, privacy_street_address=True))
+        prefix = "x" * 147 + " "
+        value = prefix + "123 Juniper Avenue Suite 4"
+        self.assertEqual(filter_search_field(value, 160, False, ctx=ctx), prefix + "[redacted]")
+
+        long_name = " ".join(("Hillside", "Crestwood", "Brookfield", "Westbrook", "Silverleaf", "Meadowbrook"))
+        encoded_address = (f"123 {long_name} Avenue Suite 4").replace(" ", "%20")
+        self.assertIsNone(filter_search_field((prefix + encoded_address)[:224], 160, True, ctx=ctx))
+
+    def test_unfinished_street_address_at_reply_cut_is_redacted(self):
+        ctx = PrivacyContext(replace(OFF, privacy_street_address=True))
+        lead = " lives at "
+        for address in ("123 Juniper Avenue Apt", "123 Juniper Avenue apt #", "123 Juniper Avenue 506"):
+            with self.subTest(address=address):
+                prefix = "z" * (MAX_OUTPUT_CHARS - len(address) - len(lead)) + lead
+                self.assertEqual(filter_reply(prefix + address, ctx=ctx), prefix + "[redacted]")
 
     def test_ip_false_positive_corpus(self):
         ctx = PrivacyContext(replace(OFF, privacy_host_location=True))

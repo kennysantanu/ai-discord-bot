@@ -54,6 +54,7 @@ from aibot.core.character_cards import (
     serialize_examples_for_editor,
     update_character_card,
 )
+from aibot.core.chat_privacy import phone_detection_available
 from aibot.core.config import Config
 from aibot.core.chat_prompt import estimate_usable_content_bytes
 from aibot.core.chat_provider import ChatProvider, ChatProviderError
@@ -3281,6 +3282,9 @@ def create_app(
                 chat=settings,
                 profiles=profiles,
                 tools=tools_view,
+                privacy_phone_unavailable=(
+                    settings.enabled and settings.privacy.privacy_phone and not phone_detection_available()
+                ),
                 privacy_search_ready=(
                     config.searxng_origin is not None
                     and has_valid_tool_timeout_budget(

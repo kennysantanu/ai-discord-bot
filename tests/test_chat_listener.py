@@ -221,8 +221,12 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         row = update_chat_profiles(self.conn, ChatProfilesUpdate(
             expected_revision=row.revision, default_character_id=card_id, context_tokens=4096,
         ), actor="test")
+        prompt_only = replace(OFF, privacy_prompt_leakage=True)
+        row = update_chat_privacy(self.conn, prompt_only, expected_revision=row.revision, actor="test")
         self.conn.execute("UPDATE chat_settings SET tools_enabled = 1")
         self.conn.execute("INSERT INTO channel_chat_tools VALUES ('7', '10', 'web_search')")
+        snapshot = capture_mention_snapshot(self.conn, guild_id=7, channel_id=10)
+        self.assertEqual(snapshot.settings.privacy, prompt_only)
         canaries = []
         enabled = True
         overlap = CJK_GUIDANCE[1:17]
@@ -261,7 +265,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.assert_reply(request, _LEAKAGE_FALLBACK)
 
         enabled = False
-        row = update_chat_privacy(self.conn, replace(row.privacy, privacy_prompt_leakage=False),
+        row = update_chat_privacy(self.conn, replace(PrivacySettings(), privacy_prompt_leakage=False),
                                   expected_revision=row.revision, actor="test")
         snapshot = capture_mention_snapshot(self.conn, guild_id=7, channel_id=10)
         self.assertFalse(snapshot.settings.privacy.privacy_prompt_leakage)
@@ -272,11 +276,14 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.assert_reply(request, reply[:2000])
         self.assertEqual(self.provider.complete_turn.await_count, 4)
 
-    async def test_each_saved_off_flag_reaches_runtime_through_snapshot(self):
+    async def test_each_saved_flag_reaches_runtime_through_snapshot(self):
         from aibot.core.chat_provider import TextTurn, ToolCall, ToolCallTurn
         from aibot.core.searxng import SearchHit, SearxngClient
 
-        self.conn.execute("UPDATE chat_settings SET tools_enabled = 1, context_tokens = 4096")
+        self.conn.execute(
+            "UPDATE chat_settings SET tools_enabled = 1, context_tokens = 4096, "
+            "web_search_requests_per_minute = 30"
+        )
         self.conn.execute("INSERT INTO channel_chat_tools VALUES ('7', '10', 'web_search')")
         row = self.enable()
         client = SearxngClient("http://search.test:8080")
@@ -298,6 +305,15 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             for name, value in RULE_VALUES.items():
                 with self.subTest(name=name):
                     query = "coffee near me" if name == "privacy_host_location" else value
+                    dispatch_query = query
+                    if name == "privacy_phone":
+                        query = "+1 415 !g 555 0100"
+                        dispatch_query = "+1 415 555 0100"
+                    privacy = replace(OFF, **{name: True})
+                    row = update_chat_privacy(self.conn, privacy, expected_revision=row.revision, actor="test")
+                    snapshot = capture_mention_snapshot(self.conn, guild_id=7, channel_id=10)
+                    self.assertEqual(snapshot.settings.privacy, privacy)
+                    self.assertEqual(snapshot.settings.revision, row.revision)
                     endpoint.reset_mock()
                     endpoint.return_value = (SearchHit("Title", value),)
                     _, blocked = await search(query, value)
@@ -317,12 +333,9 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
 
                     msg, result = await search(query, value)
                     endpoint.assert_awaited_once()
-                    self.assertEqual(endpoint.call_args.args, (query,))
+                    self.assertEqual(endpoint.call_args.args, (dispatch_query,))
                     self.assertEqual(result, {"results": [{"title": "Title", "snippet": value}]})
                     self.assert_reply(msg, value)
-                    row = update_chat_privacy(
-                        self.conn, PrivacySettings(), expected_revision=row.revision, actor="test",
-                    )
 
     async def test_all_filters_off_preserves_direct_and_tool_turns(self):
         from aibot.core.chat_provider import TextTurn, ToolCall, ToolCallTurn

@@ -528,6 +528,30 @@ class TestMigrate(unittest.TestCase):
         self.assertEqual(migrate(self.conn), [])
         self.assertFalse(load_chat_settings_row(self.conn).privacy.privacy_prompt_leakage)
 
+    def test_phone_street_privacy_migration_preserves_existing_settings(self) -> None:
+        with default_migrations_dir() as packaged:
+            migration = next(packaged.glob("*_chat_phone_street_privacy.sql"))
+            version = int(migration.name.split("_", 1)[0])
+            latest = latest_migration_version(packaged)
+        prior = self._copy_migrations_up_to(self.tmp / "before_phone_street_privacy", version - 1)
+        self.assertEqual(migrate(self.conn, prior), list(range(1, version)))
+        self.conn.execute(
+            "UPDATE chat_settings SET privacy_email = 0, privacy_prompt_leakage = 0, "
+            "revision = 17, updated_at = '2026-01-01T00:00:00+00:00' WHERE id = 1"
+        )
+        before = dict(self.conn.execute("SELECT * FROM chat_settings").fetchone())
+        self.assertEqual(migrate(self.conn), list(range(version, latest + 1)))
+        after = dict(self.conn.execute("SELECT * FROM chat_settings").fetchone())
+        self.assertEqual(after, dict(before, privacy_phone=1, privacy_street_address=1))
+
+        self.conn.execute("UPDATE chat_settings SET privacy_phone = 0, privacy_street_address = 0 WHERE id = 1")
+        saved = load_chat_settings_row(self.conn)
+        self.assertFalse(saved.privacy.privacy_phone)
+        self.assertFalse(saved.privacy.privacy_street_address)
+        self.assertEqual(migrate(self.conn), [])
+        self.assertEqual(load_chat_settings_row(self.conn), saved)
+        self.assertEqual(current_version(self.conn), latest)
+
     def test_migration_010_fresh_and_upgrade_009_null_and_numeric_defaults(self) -> None:
         from datetime import datetime
         from aibot.core.character_cards import (

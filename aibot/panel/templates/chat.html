@@ -427,7 +427,9 @@
         ("privacy_secrets", "Secrets and tokens", "Protects recognized credentials, tokens, and private keys."),
         ("privacy_crypto_wallet", "Crypto wallet addresses", "Protects recognized Ethereum and Bitcoin wallet addresses."),
         ("privacy_discord_identity", "Discord IDs and mentions", "Protects Discord identifiers. Replies can display user mentions from the triggering message without notifying anyone."),
-        ("privacy_prompt_leakage", "Prompt leakage", "Protects private instructions in Web search queries, search results, and generated replies.")
+        ("privacy_prompt_leakage", "Prompt leakage", "Protects private instructions in Web search queries, search results, and generated replies."),
+        ("privacy_phone", "Phone numbers", "Removes recognized phone numbers and blocks searches that depend on one."),
+        ("privacy_street_address", "Street addresses", "Blocks searches and directions that depend on a street address. Removes addresses from results and replies when they include a unit, locality, ZIP code, or address label.")
       ] %}
       {% set warnings = {
         "privacy_host_location": "We recommend keeping this guard on. Turning it off lets searches and replies include the bot host's IP address. Search engines can still infer the host's approximate location from its connection.",
@@ -435,10 +437,13 @@
       } %}
       {% for name, label, help in filters %}
       {% set saved = chat.privacy|attr(name) %}
-      {% set effective = saved and chat.enabled %}
+      {% set unavailable = name == "privacy_phone" and privacy_phone_unavailable %}
+      {% set effective = saved and chat.enabled and not unavailable %}
       {% set warning = warnings.get(name) %}
       {% set is_prompt_leakage = name == "privacy_prompt_leakage" %}
-      {% if effective and privacy_search_ready %}
+      {% if unavailable %}
+        {% set effective_state = "unavailable" %}
+      {% elif effective and privacy_search_ready %}
         {% set effective_state = "replies and search" %}
       {% elif effective %}
         {% set effective_state = "replies" %}
