@@ -648,6 +648,28 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cm.exception.category, "response_too_large")
         self.assertEqual(len(self.request_calls), 2)
 
+    async def test_retry_preserves_invalid_response_when_request_would_exceed_wire_cap(self) -> None:
+        from aibot.core.chat_provider import MAX_TOOL_WIRE_BYTES
+
+        payload = {
+            "model": "m", "messages": [{"role": "user", "content": ""}],
+            "stream": False, "max_tokens": 512,
+        }
+        first_size = MAX_TOOL_WIRE_BYTES - 25
+        messages = _msg("x" * (first_size - len(json.dumps(payload).encode("utf-8"))))
+        self.response = _completion(None, finish_reason="length")
+
+        with self.assertRaises(ChatProviderError) as cm:
+            await self.provider.complete("https://arky.test/v1", "m", None, messages)
+
+        self.assertEqual(cm.exception.category, "invalid_response")
+        self.assertEqual(len(self.request_calls), 1)
+        first = self.request_calls[0][1]["json"]
+        self.assertNotIn("reasoning_effort", first)
+        self.assertEqual(len(json.dumps(first).encode("utf-8")), first_size)
+        retry = {**first, "reasoning_effort": "none"}
+        self.assertGreater(len(json.dumps(retry).encode("utf-8")), MAX_TOOL_WIRE_BYTES)
+
     async def test_retry_keeps_auth_and_session_headers_and_refuses_redirect(self) -> None:
         self.responses.extend([
             _completion(None, finish_reason="length"),
@@ -772,6 +794,37 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(cm.exception.category, "invalid_response")
         self.assertEqual(len(self.request_calls), 3)
+
+    async def test_tool_round_preserves_blank_turn_when_retry_would_exceed_wire_cap(self) -> None:
+        from aibot.core.chat_provider import MAX_TOOL_WIRE_BYTES, TextTurn, serialize_tool_request_bytes
+
+        tools = [{"type": "function", "function": {"name": "search", "description": "Search.", "parameters": {}}}]
+        first_size = MAX_TOOL_WIRE_BYTES - 25
+        overhead = len(serialize_tool_request_bytes("m", _msg("x"), tools=tools)) - 1
+        messages = _msg("x" * (first_size - overhead))
+        self.response = _completion(None, finish_reason="length")
+
+        result = await self.provider.complete_turn("https://arky.test/v1", "m", None, messages, tools=tools)
+
+        self.assertEqual(result, TextTurn("", finish_reason="length"))
+        self.assertEqual(len(self.request_calls), 1)
+        first = self.request_calls[0][1]["data"]
+        self.assertEqual(len(first), first_size)
+        payload = json.loads(first)
+        self.assertNotIn("reasoning_effort", payload)
+        retry = {**payload, "reasoning_effort": "none"}
+        self.assertGreater(len(json.dumps(retry, separators=(",", ":")).encode("utf-8")), MAX_TOOL_WIRE_BYTES)
+
+    async def test_tool_round_retry_does_not_start_after_the_deadline(self) -> None:
+        self.response = _completion(None, finish_reason="length")
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        with mock.patch.object(loop, "time", side_effect=lambda: started_at + (0.06 if self.request_calls else 0)):
+            with self.assertRaises(ChatProviderError) as cm:
+                await self.provider.complete_turn("https://arky.test/v1", "m", None, _msg(), timeout=0.04)
+
+        self.assertEqual(cm.exception.category, "deadline")
+        self.assertEqual(len(self.request_calls), 1)
 
     async def test_tool_round_retry_shares_the_call_timeout(self) -> None:
         release = asyncio.Event()

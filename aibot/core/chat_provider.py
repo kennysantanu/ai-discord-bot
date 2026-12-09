@@ -374,6 +374,11 @@ def _encode_tool_request(payload: dict[str, Any]) -> bytes:
         raise ChatProviderError("invalid_request") from None
 
 
+def _wants_reasoning_retry(reasoning_content: object, finish_reason: object) -> bool:
+    # Reasoning tokens share the completion budget and can leave the answer empty.
+    return (isinstance(reasoning_content, str) and bool(reasoning_content)) or finish_reason == "length"
+
+
 async def _read_response_json(response: aiohttp.ClientResponse) -> Any:
     if not 200 <= response.status < 300:
         raise ChatProviderError("upstream_status")
@@ -821,10 +826,10 @@ class ChatProvider:
         )
         headers["Content-Type"] = "application/json"
         loop = asyncio.get_running_loop()
+        wire_bytes = _encode_tool_request(payload)
+        if len(wire_bytes) > MAX_TOOL_WIRE_BYTES:
+            raise ChatProviderError("invalid_request")
         for attempt in range(2):
-            wire_bytes = _encode_tool_request(payload)
-            if len(wire_bytes) > MAX_TOOL_WIRE_BYTES:
-                raise ChatProviderError("invalid_request")
             remaining = deadline_at - loop.time()
             if remaining <= 0:
                 raise ChatProviderError("deadline")
@@ -843,10 +848,12 @@ class ChatProvider:
             if attempt:
                 break
             reasoning_content = decoded["choices"][0]["message"].get("reasoning_content")
-            has_reasoning = isinstance(reasoning_content, str) and bool(reasoning_content)
-            if not has_reasoning and turn.finish_reason != "length":
+            if not _wants_reasoning_retry(reasoning_content, turn.finish_reason):
                 return turn
             payload["reasoning_effort"] = "none"
+            wire_bytes = _encode_tool_request(payload)
+            if len(wire_bytes) > MAX_TOOL_WIRE_BYTES:
+                return turn
         raise ChatProviderError("invalid_response")
 
     async def _request(
@@ -892,13 +899,13 @@ class ChatProvider:
                     return content[:MAX_OUTPUT_CHARS]
                 if attempt or (content is not None and not isinstance(content, str)):
                     break
-                has_reasoning = isinstance(reasoning_content, str) and bool(reasoning_content)
-                if not has_reasoning and finish_reason != "length":
+                if not _wants_reasoning_retry(reasoning_content, finish_reason):
                     break
-                # Reasoning tokens share the completion budget and can leave the answer empty.
+                payload = {**payload, "reasoning_effort": "none"}
+                if len(json.dumps(payload).encode("utf-8")) > MAX_TOOL_WIRE_BYTES:
+                    break
                 if asyncio.get_running_loop().time() >= deadline_at:
                     raise ChatProviderError("deadline")
-                payload = {**payload, "reasoning_effort": "none"}
             raise ChatProviderError("invalid_response")
 
     async def close(self) -> None:
