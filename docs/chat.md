@@ -1,12 +1,12 @@
 # Configure chat
 
-Apply migration 006 to your development database before using the **Chat** page in
-the authenticated panel. The migration adds a singleton row with revision `0`, chat
+Apply the packaged migrations before using the **Chat** page in the
+authenticated panel. Migration 006 adds a singleton row with revision `0`, chat
 off, fallback `zzz`, and no provider or API key. It leaves Discord credentials
 alone. Never point a test checkout at a live database.
 
-The bot applies migrations during startup. The panel does not. Until migration
-006 finishes, `/healthz` and authenticated `/chat` reads and saves return `503`.
+The bot applies migrations during startup. The panel does not. Until the
+migrations finish, `/healthz` and authenticated `/chat` reads and saves return `503`.
 You can apply migrations explicitly with `python -m aibot migrate` before starting
 the services. Follow the backup and rollback steps below before upgrading.
 
@@ -539,3 +539,24 @@ search** off in every channel (including existing allowed channels).
    both rebuilt bot and panel images so the bot migration runner and panel
    `/healthz` schema check remain aligned at version 11. Restoring a pre-011
    database backup discards writes committed after the backup.
+
+## Privacy filters
+
+Migration 013 turns on six global filters for existing and new installations.
+They cover host IP and location, email addresses, government IDs, secrets and
+tokens, crypto wallet addresses, and Discord IDs and mentions. To disable a
+filter, open **Chat → Privacy filters**, select **Off**, and save. The next
+eligible turn uses the saved settings.
+
+The filters check outgoing Web search queries, search result text, and generated
+replies. With any filter on, the baseline search guard strips recognized
+SearXNG selectors, including `!g`, before the privacy check. With all six
+filters off, SearXNG query cleanup runs in the search client and the follow-up
+request to the model keeps the original tool call arguments.
+
+Search engines can still infer the host's approximate location from its
+connection. To protect known host or search egress addresses, set
+`AIBOT_PRIVACY_HOST_IPS` to a comma-separated list of IP literals.
+
+Chat always suppresses reply embeds and mention notifications. The bundled
+search service omits the plugin that reports the requesting client's IP.

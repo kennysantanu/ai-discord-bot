@@ -15,6 +15,7 @@ services:
       AIBOT_CHAT_LOCAL_ORIGIN: ${AIBOT_CHAT_LOCAL_ORIGIN:-}
       AIBOT_CHAT_LOCAL_IP: ${AIBOT_CHAT_LOCAL_IP:-}
       AIBOT_SEARXNG_ORIGIN: ${AIBOT_SEARXNG_ORIGIN:-http://searxng:8080}
+      AIBOT_PRIVACY_HOST_IPS: ${AIBOT_PRIVACY_HOST_IPS:-}
     networks:
       - default
       - search

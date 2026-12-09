@@ -24,6 +24,7 @@ from aibot.core.chat_prompt import (
     sanitize_char_name,
     sanitize_user_name,
 )
+from aibot.core.chat_privacy import FAILURE_REPLY, PrivacyContext, filter_reply, literal_ip_reply
 from aibot.core.chat_provider import (
     ChatProviderError,
     DEFAULT_MAX_TOKENS,
@@ -50,7 +51,6 @@ from aibot.core.logging import get_logger
 from aibot.core.searxng import SearxngClient
 
 logger = get_logger(__name__)
-FAILURE_REPLY = "Chat is temporarily unavailable."
 HISTORY_FETCH_TIMEOUT_SECONDS = 5.0
 
 _MENTION_TOKEN_RE = re.compile(r"<(@[!&]?|#)([0-9]+)>")
@@ -473,9 +473,30 @@ class MentionChat:
 
         try:
             reply = row.fallback_reply
+            trusted_reply = True
             read_history_denied = False
             tool_turn_freshness: Callable[[], bool] | None = None
-            if row.enabled:
+            mentioned_users = frozenset(
+                member.id for member in (getattr(message, "mentions", ()) or ())
+            ) if row.privacy.privacy_discord_identity else frozenset()
+            known_ids = mentioned_users
+            if row.privacy.privacy_discord_identity:
+                reference = getattr(message, "reference", None)
+                known_ids = known_ids.union(
+                    item for item in (
+                        bot_id, guild_id, channel_id, parent_id, author.id,
+                        getattr(message, "id", None),
+                        getattr(reference, "message_id", None),
+                        getattr(reference, "channel_id", None),
+                        *(role.id for role in (getattr(message, "role_mentions", ()) or ())),
+                        *(target.id for target in (getattr(message, "channel_mentions", ()) or ())),
+                    ) if type(item) is int
+                )
+            privacy = PrivacyContext(row.privacy, self.config.privacy_host_ips, known_ids, mentioned_users)
+            local_reply = literal_ip_reply(text, privacy) if row.enabled else None
+            if local_reply is not None:
+                reply = local_reply
+            elif row.enabled:
                 profile = resolve_profile(
                     row,
                     snapshot.override,
@@ -632,6 +653,8 @@ class MentionChat:
                             web_search_requests_per_minute=row.web_search_requests_per_minute,
                             is_fresh=_is_tool_fresh,
                             clock=self.clock,
+                            request_text=text,
+                            privacy=privacy,
                         )
                         if outcome.suppressed:
                             return
@@ -643,6 +666,7 @@ class MentionChat:
                             reply = FAILURE_REPLY
                         else:
                             reply = outcome.reply
+                            trusted_reply = outcome.trusted_reply
                     else:
                         assembled = assemble_prompt(
                             profile=prompt_profile,
@@ -699,6 +723,7 @@ class MentionChat:
                             list(assembled.messages),
                             session_id=session_id,
                         )
+                        trusted_reply = False
                 except asyncio.CancelledError:
                     raise
                 except ChatProviderError as exc:
@@ -709,6 +734,7 @@ class MentionChat:
                     reply = FAILURE_REPLY
 
             try:
+                reply = filter_reply(reply, ctx=privacy, trusted=trusted_reply)
                 if not self._current_and_eligible(message, row.revision):
                     return
                 if tool_turn_freshness is not None and not tool_turn_freshness():
@@ -720,14 +746,16 @@ class MentionChat:
                 )
                 if use_ordinary_send:
                     await message.channel.send(
-                        reply[:2000],
+                        reply,
                         allowed_mentions=discord.AllowedMentions.none(),
+                        suppress_embeds=True,
                     )
                 else:
                     await message.reply(
-                        reply[:2000],
+                        reply,
                         allowed_mentions=discord.AllowedMentions.none(),
                         mention_author=False,
+                        suppress_embeds=True,
                     )
             except Exception:
                 logger.warning("chat reply failed", extra={"category": "reply_failed"})

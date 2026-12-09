@@ -12,6 +12,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from urllib.parse import urlencode
 from unittest.mock import AsyncMock, patch
 
 try:
@@ -26,7 +27,7 @@ except ModuleNotFoundError:
     HAS_PANEL_DEPS = False
 
 from aibot.core.chat_settings import (
-    ChatSettingsUpdate, KeyAction, load_chat_settings_row, load_runtime_chat_settings,
+    PRIVACY_FIELDS, ChatSettingsUpdate, KeyAction, load_chat_settings_row, load_runtime_chat_settings,
     update_chat_settings,
 )
 from aibot.core.config import Config, Secret, load_config
@@ -526,7 +527,7 @@ class TestChatPanel(_ChatPanelFixture):
                 await bot.on_message(msg)
                 self.assertEqual(len(calls), 2)
                 msg.reply.assert_awaited_once()
-                self.assertEqual(msg.reply.call_args.args, ("@everyone <@1> fixture reply",))
+                self.assertEqual(msg.reply.call_args.args, ("[redacted] [redacted] fixture reply",))
                 self.assertEqual(msg.reply.call_args.kwargs["allowed_mentions"].to_dict(), {"parse": []})
                 self.assertFalse(msg.reply.call_args.kwargs["mention_author"])
                 self.assertEqual(calls[1][0], "https://provider.example/v1/chat/completions")
@@ -2316,6 +2317,115 @@ class TestChatToolsPanel(_ChatPanelFixture):
             self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM channel_chat_tools").fetchone()[0], 0)
         finally:
             self.conn.execute("DROP TRIGGER IF EXISTS fail_tools_audit")
+
+
+@unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
+class TestChatPrivacyPanel(_ChatPanelFixture):
+    async def rendered_form(self):
+        response = await self.client.get("/chat")
+        self.assertEqual(response.status_code, 200)
+        dom = _parse_chat_page(response.text)
+        form = next(item for item in dom.forms if item["attrs"].get("action") == "/chat/privacy")
+        fields = form["fields"]
+        for name in PRIVACY_FIELDS:
+            radios = [field for field in fields if field["name"] == name]
+            self.assertEqual([(radio["type"], radio["value"]) for radio in radios],
+                             [("radio", "on"), ("radio", "off")])
+            self.assertEqual(sum("checked" in radio for radio in radios), 1)
+        return response.text, {
+            field["name"]: field["value"]
+            for field in fields if field["type"] == "hidden" or "checked" in field
+        }
+
+    async def test_radio_roundtrip_noop_and_audit(self):
+        html, form = await self.rendered_form()
+        self.assertLess(html.index('action="/chat/tools"'), html.index('action="/chat/privacy"'))
+        warning = html.index('id="privacy_host_location-warning"')
+        self.assertLess(html.index('name="privacy_host_location" value="off"'), warning)
+        self.assertLess(warning, html.index('data-privacy-saved="privacy_host_location"'))
+        self.assertIn('aria-describedby="privacy_host_location-help privacy_host_location-warning"', html)
+        self.assertIn("Search engines can still infer", html)
+        self.assertIn("Effective: off", html)
+
+        before = load_chat_settings_row(self.conn)
+        self.assertEqual(await self.save_status(form), 303)
+        self.assertEqual(load_chat_settings_row(self.conn), before)
+        self.assertEqual(self.privacy_audit(), [])
+        self.assertEqual(await self.save_status(dict(form, privacy_host_location="off", privacy_email="off")), 303)
+        saved = load_chat_settings_row(self.conn)
+        self.assertEqual(saved.revision, before.revision + 1)
+        self.assertNotEqual(saved.updated_at, before.updated_at)
+        self.assertFalse(saved.privacy.privacy_host_location)
+        self.assertFalse(saved.privacy.privacy_email)
+        audit, = self.privacy_audit()
+        self.assertEqual((audit["actor"], audit["target"]), ("admin", "chat_settings"))
+        self.assertEqual(json.loads(audit["change_json"]), {
+            "revision": saved.revision,
+            "changed_fields": {
+                "privacy_host_location": {"before": True, "after": False},
+                "privacy_email": {"before": True, "after": False},
+            },
+        })
+
+        html, rendered = await self.rendered_form()
+        self.assertIn("Search engines can still infer", html)
+        self.assertEqual(rendered["privacy_host_location"], "off")
+        self.assertEqual(await self.save_status(rendered), 303)
+        self.assertEqual(load_chat_settings_row(self.conn), saved)
+        self.assertEqual(len(self.privacy_audit()), 1)
+        self.provider.probe.assert_not_awaited()
+
+    def privacy_audit(self):
+        return self.conn.execute("SELECT * FROM audit_log WHERE action='chat.privacy.update'").fetchall()
+
+    async def save_status(self, form):
+        response = await self.client.post(
+            "/chat/privacy", content=urlencode(form), headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        if response.status_code == 303:
+            self.assertEqual(response.headers["location"], "/chat")
+        return response.status_code
+
+    async def test_auth_csrf_duplicate_unknown_missing_and_malformed(self):
+        _, form = await self.rendered_form()
+        before = load_chat_settings_row(self.conn)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app), base_url="http://test",
+        ) as anon:
+            response = await anon.post("/chat/privacy", data=form)
+            self.assertEqual(response.status_code, 303)
+            self.assertNotEqual(response.headers["location"], "/chat")
+        self.assertEqual(await self.save_status(dict(form, csrf_token="invalid")), 403)
+        missing = dict(form)
+        missing.pop("privacy_email")
+        for candidate in (
+            missing,
+            dict(form, revision="-1"),
+            dict(form, revision=str(2**63)),
+            dict(form, revision=" 0"),
+            dict(form, privacy_email="On"),
+            dict(form, extra="on"),
+            [*form.items(), ("privacy_email", "off")],
+            [*form.items(), ("revision", form["revision"])],
+            [*form.items(), ("csrf_token", self.csrf)],
+        ):
+            with self.subTest(candidate=candidate):
+                self.assertEqual(await self.save_status(candidate), 400)
+        self.assertEqual(load_chat_settings_row(self.conn), before)
+        self.assertEqual(self.privacy_audit(), [])
+        self.provider.probe.assert_not_awaited()
+
+    async def test_concurrent_changed_saves_and_stale_noop_use_cas(self):
+        _, form = await self.rendered_form()
+        statuses = await asyncio.gather(
+            self.save_status(dict(form, privacy_email="off")),
+            self.save_status(dict(form, privacy_secrets="off")),
+        )
+        self.assertEqual(sorted(statuses), [303, 409])
+        self.assertEqual(await self.save_status(form), 409)
+        self.assertEqual(len(self.privacy_audit()), 1)
+        self.provider.probe.assert_not_awaited()
+
 
 
 class TestSearxngComposeFilesStatic(unittest.TestCase):

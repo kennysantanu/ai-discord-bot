@@ -70,6 +70,13 @@ class Config:
     chat_local_ip: str | None = None
     chat_key_file_is_default: bool = False
     searxng_origin: str | None = None
+    privacy_host_ips: frozenset[str] = field(default_factory=frozenset, repr=False)
+
+
+def canonical_privacy_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return address.compressed.split("%", 1)[0]
 
 
 def _get_stripped(source: Mapping[str, str], key: str) -> str | None:
@@ -339,6 +346,14 @@ def load_config(
 
     raw_searxng_origin = _get_stripped(source, "AIBOT_SEARXNG_ORIGIN")
     searxng_origin = parse_searxng_origin(raw_searxng_origin)
+    raw_host_ips = _get_stripped(source, "AIBOT_PRIVACY_HOST_IPS") or ""
+    try:
+        privacy_host_ips = frozenset(
+            canonical_privacy_ip(ipaddress.ip_address(token))
+            for token in raw_host_ips.replace(",", " ").split()
+        )
+    except ValueError:
+        raise ConfigError("AIBOT_PRIVACY_HOST_IPS must contain only IP literals.") from None
     if raw_searxng_origin and searxng_origin is None:
         logger.warning(
             "invalid AIBOT_SEARXNG_ORIGIN; web search disabled",
@@ -368,4 +383,5 @@ def load_config(
         chat_local_ip=chat_local_ip,
         chat_key_file_is_default=chat_key_file_is_default,
         searxng_origin=searxng_origin,
+        privacy_host_ips=privacy_host_ips,
     )

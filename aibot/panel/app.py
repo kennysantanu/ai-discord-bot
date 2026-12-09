@@ -77,6 +77,7 @@ from aibot.core.chat_settings import (
     MIN_TOOL_TURN_TIMEOUT_S,
     MIN_WEB_SEARCH_MAX_RESULTS,
     MIN_WEB_SEARCH_REQUESTS_PER_MINUTE,
+    PRIVACY_FIELDS,
     VALID_WEB_SEARCH_TIMEOUTS,
     ChannelOverrideChange,
     ChannelToolChange,
@@ -89,6 +90,7 @@ from aibot.core.chat_settings import (
     ChatToolsUpdate,
     KeyAction,
     PreparedChatSettingsUpdate,
+    PrivacySettings,
     commit_chat_settings_update,
     derive_tool_first_round_timeout_s,
     disable_chat_settings,
@@ -96,10 +98,15 @@ from aibot.core.chat_settings import (
     load_chat_settings_row,
     load_chat_settings_view,
     prepare_chat_settings_update,
+    update_chat_privacy,
     update_chat_profiles,
     update_chat_tools,
 )
-from aibot.core.chat_tools import registered_tool_names, registered_tool_specs
+from aibot.core.chat_tools import (
+    has_valid_tool_timeout_budget,
+    registered_tool_names,
+    registered_tool_specs,
+)
 from aibot.core.db import connect, read_transaction, transaction
 from aibot.core.logging import get_logger
 from aibot.core.migrate import MigrationError, current_version, latest_migration_version
@@ -3274,6 +3281,16 @@ def create_app(
                 chat=settings,
                 profiles=profiles,
                 tools=tools_view,
+                privacy_search_ready=(
+                    config.searxng_origin is not None
+                    and has_valid_tool_timeout_budget(
+                        settings.tool_turn_timeout_s, settings.web_search_timeout_s,
+                    )
+                    and any(
+                        toggle["effective"]
+                        for channel in tools_view["channels"] for toggle in channel["toggles"]
+                    )
+                ),
                 error=error,
             ),
             status_code=status_code,
@@ -3282,6 +3299,43 @@ def create_app(
     @app.get("/chat")
     async def chat_get(request: Request) -> Response:
         return await run_in_threadpool(_chat_page, request)
+
+    def _save_chat_privacy(revision: int, privacy: PrivacySettings) -> None:
+        with db_lock:
+            update_chat_privacy(active_conn, privacy, expected_revision=revision, actor=PANEL_ACTOR)
+
+    @app.post("/chat/privacy")
+    async def chat_privacy_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            items = form.multi_items()
+            fields = dict(items)
+            if (
+                len(items) != len(fields)
+                or fields.keys() != {"csrf_token", "revision", *PRIVACY_FIELDS}
+                or any(not isinstance(value, str) for value in fields.values())
+                or any(fields[name] not in ("on", "off") for name in PRIVACY_FIELDS)
+            ):
+                raise ValueError("Invalid privacy form.")
+            raw_revision = fields["revision"]
+            if not raw_revision.isascii() or not raw_revision.isdecimal():
+                raise ValueError("Invalid settings revision.")
+            privacy = PrivacySettings(**{name: fields[name] == "on" for name in PRIVACY_FIELDS})
+            await run_in_threadpool(_save_chat_privacy, int(raw_revision), privacy)
+        except ChatSettingsConflictError:
+            return await run_in_threadpool(
+                _chat_page, request, error="Settings changed. Reload and try again.", status_code=409,
+            )
+        except (ChatSettingsValidationError, ValueError):
+            return await run_in_threadpool(
+                _chat_page, request, error="Choose On or Off for each privacy filter.", status_code=400,
+            )
+        except (ChatSettingsError, sqlite3.Error):
+            return PlainTextResponse("Chat settings unavailable.", status_code=503)
+        return RedirectResponse("/chat", status_code=303)
 
     def _disable_chat(revision: int) -> None:
         with db_lock:

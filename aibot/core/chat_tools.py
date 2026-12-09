@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 import json
 import time
 from typing import Any
 import unicodedata
 
+from aibot.core.chat_privacy import (
+    BlockedSearch,
+    PrivacyContext,
+    filter_search_field,
+    filter_search_hits,
+    prepare_search_query,
+)
 from aibot.core.chat_prompt import estimate_tokens, remaining_result_bytes_for_context
 from aibot.core.chat_provider import (
     AssistantToolCallsMessage,
@@ -38,7 +46,9 @@ from aibot.core.logging import get_logger
 from aibot.core.searxng import (
     MAX_QUERY_CHARS,
     SearchHit,
+    SearchTextFilter,
     SearxngClient,
+    filter_searxng_query,
     pack_search_hits,
     serialize_search_hits,
 )
@@ -76,6 +86,9 @@ _RECOVERABLE_ROUND_ONE_ERRORS = frozenset(
     }
 )
 _MINIMAL_RESULT_PROBE = serialize_search_hits((SearchHit(title="a", snippet="b"),))
+_PRIVATE_SEARCH_NOTE = '{"results":[],"note":"search not run: private information"}'
+_EMPTY_SEARCH_NOTE = '{"results":[],"note":"no usable search results"}'
+_BLOCKED_ARGUMENTS = '{"query":"[redacted]"}'
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +99,7 @@ class ToolInvocationContext:
     turn_remaining_s: float
     max_results: int
     requests_per_minute: int
+    search_text_filter: SearchTextFilter | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +145,7 @@ class ToolTurnOutcome:
     failure_category: str | None = None
     round_one_duration_s: float | None = None
     round_two_duration_s: float | None = None
+    trusted_reply: bool = False
 
 
 WEB_SEARCH_METADATA_SPEC = ToolSpec(
@@ -171,6 +186,8 @@ def build_runtime_tool_registry(
                 requests_per_minute=ctx.requests_per_minute,
                 search_budget_s=ctx.search_budget_s,
                 turn_remaining_s=ctx.turn_remaining_s,
+                text_filter=ctx.search_text_filter,
+                require_filtered_query=ctx.search_text_filter is not None,
             )
             if outcome.ok:
                 return ToolResult(ok=True, hits=outcome.hits)
@@ -353,6 +370,8 @@ async def run_tool_turn(
     web_search_requests_per_minute: int,
     is_fresh: Callable[[], bool],
     clock: Callable[[], float] = time.monotonic,
+    request_text: str = "",
+    privacy: PrivacyContext = PrivacyContext(),
 ) -> ToolTurnOutcome:
     """Run the bounded two-request tool-calling loop with freshness checks and plain-text recovery."""
     derived_first_round = derive_tool_first_round_timeout_s(
@@ -589,38 +608,74 @@ async def run_tool_turn(
         )
         return await _run_round_two(messages)
 
-    # Measure actual call envelope before dispatch to ensure continuation can carry minimal results.
-    assistant_msg = AssistantToolCallsMessage(tool_calls=(call,))
-    minimal_tool_msg = ToolResultMessage(tool_call_id=call.id, content=_MINIMAL_RESULT_PROBE)
-    try:
-        serialized_pair = serialize_provider_messages(
-            [assistant_msg, minimal_tool_msg],
+    def _continuation(replay: ToolCall, result: str) -> tuple[ProviderMessage, ...]:
+        return (
+            *messages,
+            AssistantToolCallsMessage(tool_calls=(replay,)),
+            ToolResultMessage(tool_call_id=replay.id, content=result),
+        )
+
+    def _continuation_wire(continuation: Sequence[ProviderMessage]) -> int:
+        return len(serialize_tool_request_bytes(
+            model, continuation, tools=None, max_tokens=DEFAULT_MAX_TOKENS,
             max_tool_calls=TOOL_MAX_CALLS,
-        )
-        call_meta_bytes = utf8_byte_length(
-            json.dumps(serialized_pair[0], ensure_ascii=False, separators=(",", ":"))
-        )
-        base_tokens = estimate_tokens(messages)
-        context_result_bytes = remaining_result_bytes_for_context(
+        ))
+
+    def _result_budget(continuation: Sequence[ProviderMessage]) -> int:
+        assistant, _ = serialize_provider_messages(continuation[2:], max_tool_calls=TOOL_MAX_CALLS)
+        metadata_bytes = utf8_byte_length(json.dumps(assistant, ensure_ascii=False, separators=(",", ":")))
+        context_bytes = remaining_result_bytes_for_context(
             context_tokens=context_tokens,
-            base_messages_tokens=base_tokens,
-            actual_call_metadata_bytes=call_meta_bytes,
+            base_messages_tokens=estimate_tokens(messages),
+            actual_call_metadata_bytes=metadata_bytes,
         )
-        effective_max_result_bytes = min(tool_output_bytes, context_result_bytes)
-        minimal_wire_bytes = len(
-            serialize_tool_request_bytes(
-                model,
-                (
-                    messages[0],
-                    messages[1],
-                    assistant_msg,
-                    minimal_tool_msg,
-                ),
-                tools=None,
-                max_tokens=DEFAULT_MAX_TOKENS,
-                max_tool_calls=TOOL_MAX_CALLS,
+        return min(context_bytes, tool_output_bytes)
+
+    async def _continue_with_note(replay: ToolCall, note: str) -> ToolTurnOutcome | None:
+        continuation = _continuation(replay, note)
+        try:
+            if (utf8_byte_length(note) > _result_budget(continuation)
+                    or _continuation_wire(continuation) > MAX_TOOL_WIRE_BYTES):
+                return None
+        except ChatProviderError:
+            return None
+        return await _run_round_two(continuation)
+
+    async def _continue_blocked(block: BlockedSearch) -> ToolTurnOutcome:
+        _log_tool_activity(
+            tool_name=spec.name, duration_ms=0.0, result_count=0, category=block.reason,
+        )
+        outcome = await _continue_with_note(replace(call, arguments=_BLOCKED_ARGUMENTS), _PRIVATE_SEARCH_NOTE)
+        if outcome is None:
+            return ToolTurnOutcome(reply=block.reply, trusted_reply=True, round_one_duration_s=round_one_duration)
+        if outcome.suppressed or not outcome.failed:
+            return outcome
+        return replace(outcome, reply=block.reply, failed=False, trusted_reply=True)
+
+    if call.name == WEB_SEARCH_TOOL_NAME and privacy.settings.enabled:
+        raw_query = validated_args["query"]
+        try:
+            filtered = filter_searxng_query(raw_query)
+            approved = (
+                prepare_search_query(filtered, request=request_text, ctx=privacy)
+                if filtered is not None else None
             )
-        )
+        except Exception:
+            approved = BlockedSearch("query_guard")
+        if approved is None:
+            _log_tool_activity(tool_name=spec.name, duration_ms=0.0, result_count=0, category="bad_args")
+            return await _run_round_two(messages)
+        if isinstance(approved, BlockedSearch):
+            return await _continue_blocked(approved)
+        validated_args["query"] = approved
+        if approved != raw_query:
+            call = replace(call, arguments=json.dumps(validated_args, ensure_ascii=False, separators=(",", ":")))
+
+    # Reserve enough space for a continuation before spending a search slot.
+    probe = _continuation(call, _MINIMAL_RESULT_PROBE)
+    try:
+        effective_max_result_bytes = _result_budget(probe)
+        minimal_wire_bytes = _continuation_wire(probe)
     except ChatProviderError:
         _log_tool_activity(
             tool_name=spec.name,
@@ -675,6 +730,10 @@ async def run_tool_turn(
                 turn_remaining_s=turn_remaining_s,
                 max_results=web_search_max_results,
                 requests_per_minute=web_search_requests_per_minute,
+                search_text_filter=(
+                    partial(filter_search_field, ctx=privacy)
+                    if call.name == WEB_SEARCH_TOOL_NAME and privacy.settings.enabled else None
+                ),
             ),
         )
     except asyncio.CancelledError:
@@ -690,39 +749,32 @@ async def run_tool_turn(
         category="ok" if tool_result.ok else (tool_result.error_category or "handler_error"),
     )
 
-    if not tool_result.ok or not tool_result.hits:
+    if tool_result.error_category == "query_not_filtered" and privacy.settings.enabled:
+        return await _continue_blocked(BlockedSearch("query_guard"))
+    if not tool_result.hits and (tool_result.ok or tool_result.error_category == "empty_results"):
+        if privacy.settings.enabled:
+            outcome = await _continue_with_note(call, _EMPTY_SEARCH_NOTE)
+            if outcome is not None:
+                return outcome
+        return await _run_round_two(messages)
+    if not tool_result.ok:
         return await _run_round_two(messages)
 
-    def _measure_continuation_wire(result_json_str: str) -> int:
-        return len(
-            serialize_tool_request_bytes(
-                model,
-                (
-                    messages[0],
-                    messages[1],
-                    assistant_msg,
-                    ToolResultMessage(tool_call_id=call.id, content=result_json_str),
-                ),
-                tools=None,
-                max_tokens=DEFAULT_MAX_TOKENS,
-                max_tool_calls=TOOL_MAX_CALLS,
-            )
-        )
+    def _measure_result_wire(result: str) -> int:
+        return _continuation_wire(_continuation(call, result))
 
-    packed = pack_search_hits(
-        tool_result.hits,
-        max_result_bytes=effective_max_result_bytes,
-        wire_limit=MAX_TOOL_WIRE_BYTES,
-        wire_bytes_fn=_measure_continuation_wire,
-    )
+    try:
+        packed = pack_search_hits(
+            tool_result.hits,
+            max_result_bytes=effective_max_result_bytes,
+            wire_limit=MAX_TOOL_WIRE_BYTES,
+            wire_bytes_fn=_measure_result_wire,
+            filter_hits=partial(filter_search_hits, ctx=privacy) if privacy.settings.enabled else None,
+        )
+    except (ChatProviderError, ValueError):
+        packed = None
     if packed is None:
         return await _run_round_two(messages)
 
-    result_json_str, _packed_hits = packed
-    continuation_messages: tuple[ProviderMessage, ...] = (
-        messages[0],
-        messages[1],
-        assistant_msg,
-        ToolResultMessage(tool_call_id=call.id, content=result_json_str),
-    )
-    return await _run_round_two(continuation_messages)
+    result_json_str, _ = packed
+    return await _run_round_two(_continuation(call, result_json_str))

@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 
+from aibot.core.chat_settings import PRIVACY_FIELDS, PrivacySettings, load_chat_settings_row
 from aibot.core.db import connect, transaction
 from aibot.core.migrate import (
     MigrationError,
@@ -471,6 +472,38 @@ class TestMigrate(unittest.TestCase):
                     self.assertEqual({column: after[column] for column in before}, before)
                 finally:
                     conn.close()
+
+    def test_privacy_migration_fresh_upgrade_constraints_and_rerun(self):
+        with default_migrations_dir() as packaged:
+            latest = latest_migration_version(packaged)
+        pre_privacy = self._copy_migrations_up_to(self.tmp / "before_privacy", 12)
+        fresh = connect(self.tmp / "fresh.db")
+        try:
+            self.assertEqual(migrate(fresh), list(range(1, latest + 1)))
+            self.assertEqual(load_chat_settings_row(fresh).privacy, PrivacySettings())
+
+            self.assertEqual(migrate(self.conn, pre_privacy), list(range(1, 13)))
+            self.conn.execute(
+                "UPDATE chat_settings SET revision=42, fallback_reply='keep', context_messages=6, "
+                "updated_at='2026-01-01T00:00:00+00:00' WHERE id=1"
+            )
+            before = dict(self.conn.execute("SELECT * FROM chat_settings").fetchone())
+            self.assertEqual(migrate(self.conn), list(range(13, latest + 1)))
+            updated = dict(self.conn.execute("SELECT * FROM chat_settings").fetchone())
+            self.assertEqual(updated, {**before, **dict.fromkeys(PRIVACY_FIELDS, 1)})
+            self.assertEqual(load_chat_settings_row(self.conn).privacy, PrivacySettings())
+            for name in PRIVACY_FIELDS:
+                for invalid in (None, -1, 2, "on"):
+                    with self.subTest(name=name, invalid=invalid):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            self.conn.execute(f"UPDATE chat_settings SET {name} = ?", (invalid,))
+            self.conn.execute("UPDATE chat_settings SET privacy_secrets = 0")
+            self.assertEqual(migrate(self.conn), [])
+            self.assertEqual(migrate(fresh), [])
+            self.assertFalse(load_chat_settings_row(self.conn).privacy.privacy_secrets)
+            self.assertEqual(current_version(self.conn), latest)
+        finally:
+            fresh.close()
 
     def test_migration_010_fresh_and_upgrade_009_null_and_numeric_defaults(self) -> None:
         from datetime import datetime
