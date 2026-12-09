@@ -1495,6 +1495,18 @@ button[aria-disabled="true"],
   padding-left: 32px;
 }
 
+.chat-settings .chat-privacy-warning {
+  color: var(--danger);
+}
+
+.chat-settings .chat-privacy-form fieldset {
+  min-inline-size: 0;
+}
+
+.chat-settings .chat-privacy-form input[type="radio"] {
+  accent-color: var(--accent);
+}
+
 .chat-settings .chat-field-grid {
   display: grid;
   grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);

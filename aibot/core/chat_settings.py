@@ -149,6 +149,23 @@ class ChatKeyOriginMismatchError(ChatKeyUnreadableError):
     """Raised when decrypted ciphertext origin binding does not match expected origin."""
 
 
+@dataclass(frozen=True, slots=True)
+class PrivacySettings:
+    privacy_host_location: bool = True
+    privacy_email: bool = True
+    privacy_government_id: bool = True
+    privacy_secrets: bool = True
+    privacy_crypto_wallet: bool = True
+    privacy_discord_identity: bool = True
+
+    @property
+    def enabled(self) -> bool:
+        return any(getattr(self, name) for name in PRIVACY_FIELDS)
+
+
+PRIVACY_FIELDS = tuple(PrivacySettings.__dataclass_fields__)
+
+
 @dataclass(frozen=True)
 class ChatSettingsRow:
     """Typed representation of the singleton ``chat_settings`` SQLite row."""
@@ -169,6 +186,7 @@ class ChatSettingsRow:
     tool_output_bytes: int = DEFAULT_TOOL_OUTPUT_BYTES
     web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
     web_search_requests_per_minute: int = DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE
+    privacy: PrivacySettings = PrivacySettings()
 
     @property
     def has_api_key(self) -> bool:
@@ -214,6 +232,7 @@ class ChatSettingsView:
     tool_output_bytes: int = DEFAULT_TOOL_OUTPUT_BYTES
     web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
     web_search_requests_per_minute: int = DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE
+    privacy: PrivacySettings = PrivacySettings()
 
     @property
     def has_api_key(self) -> bool:
@@ -248,6 +267,7 @@ class ChatRuntimeConfig:
     tool_output_bytes: int = DEFAULT_TOOL_OUTPUT_BYTES
     web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
     web_search_requests_per_minute: int = DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE
+    privacy: PrivacySettings = PrivacySettings()
 
 
 @dataclass(frozen=True)
@@ -1065,6 +1085,7 @@ def _row_from_sqlite(row: sqlite3.Row) -> ChatSettingsRow:
         else DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE
     )
     return ChatSettingsRow(
+        privacy=PrivacySettings(**{name: bool(row[name]) for name in PRIVACY_FIELDS}),
         revision=int(row["revision"]),
         enabled=bool(row["enabled"]),
         fallback_reply=str(row["fallback_reply"]),
@@ -1123,7 +1144,9 @@ def load_chat_settings_row(conn: sqlite3.Connection) -> ChatSettingsRow:
         "SELECT revision, enabled, fallback_reply, base_url, model, "
         "api_key_ciphertext, updated_at, default_character_id, context_tokens, context_messages, "
         "tools_enabled, tool_turn_timeout_s, web_search_timeout_s, tool_output_bytes, "
-        "web_search_max_results, web_search_requests_per_minute "
+        "web_search_max_results, web_search_requests_per_minute, "
+        "privacy_host_location, privacy_email, privacy_government_id, privacy_secrets, "
+        "privacy_crypto_wallet, privacy_discord_identity "
         "FROM chat_settings WHERE id = ?",
         (CHAT_SETTINGS_ROW_ID,),
     ).fetchone()
@@ -1189,6 +1212,7 @@ def load_chat_settings_view(
         tool_output_bytes=row.tool_output_bytes,
         web_search_max_results=row.web_search_max_results,
         web_search_requests_per_minute=row.web_search_requests_per_minute,
+        privacy=row.privacy,
     )
 
 
@@ -1218,6 +1242,7 @@ def load_runtime_chat_settings(
             tool_output_bytes=row.tool_output_bytes,
             web_search_max_results=row.web_search_max_results,
             web_search_requests_per_minute=row.web_search_requests_per_minute,
+            privacy=row.privacy,
         )
 
     if row.base_url is None or row.model is None:
@@ -1257,6 +1282,7 @@ def load_runtime_chat_settings(
         tool_output_bytes=row.tool_output_bytes,
         web_search_max_results=row.web_search_max_results,
         web_search_requests_per_minute=row.web_search_requests_per_minute,
+        privacy=row.privacy,
     )
 
 
@@ -2199,6 +2225,61 @@ def update_chat_tools(
             ),
         )
         return updated_row
+
+
+def update_chat_privacy(
+    conn: sqlite3.Connection,
+    privacy: PrivacySettings,
+    *,
+    expected_revision: int,
+    actor: str,
+) -> ChatSettingsRow:
+    if type(expected_revision) is not int or not 0 <= expected_revision <= 2**63 - 1:
+        raise ChatSettingsValidationError("invalid_revision", "Invalid settings revision.")
+    values = {name: getattr(privacy, name) for name in PRIVACY_FIELDS}
+    if any(type(value) is not bool for value in values.values()):
+        raise ChatSettingsValidationError("invalid_privacy", "Invalid privacy settings.")
+
+    with transaction(conn):
+        current = load_chat_settings_row(conn)
+        if current.revision != expected_revision:
+            raise ChatSettingsConflictError(
+                expected_revision=expected_revision,
+                actual_revision=current.revision,
+            )
+        changed = {
+            name: {"before": getattr(current.privacy, name), "after": value}
+            for name, value in values.items()
+            if getattr(current.privacy, name) != value
+        }
+        if not changed:
+            return current
+
+        updated_at = _utc_iso()
+        assignments = ", ".join(f"{name} = ?" for name in changed)
+        cursor = conn.execute(
+            f"UPDATE chat_settings SET {assignments}, revision = revision + 1, updated_at = ? "
+            "WHERE id = ? AND revision = ?",
+            (*(values[name] for name in changed), updated_at, CHAT_SETTINGS_ROW_ID, expected_revision),
+        )
+        if cursor.rowcount != 1:
+            raise ChatSettingsConflictError(
+                expected_revision=expected_revision,
+                actual_revision=get_chat_settings_revision(conn),
+            )
+        updated = load_chat_settings_row(conn)
+        conn.execute(
+            "INSERT INTO audit_log (at, actor, action, target, change_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                updated_at,
+                _normalize_actor(actor),
+                "chat.privacy.update",
+                "chat_settings",
+                json.dumps({"changed_fields": changed, "revision": updated.revision}, sort_keys=True),
+            ),
+        )
+        return updated
 
 
 def _load_card_snapshot_uncounted(

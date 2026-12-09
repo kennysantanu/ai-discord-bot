@@ -5,12 +5,19 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
+from aibot.core.chat_privacy import (
+    BOT_LOCATION_REPLY,
+    PRIVATE_SEARCH_REPLY,
+    PrivacyContext,
+    prepare_search_query,
+)
 from aibot.core.chat_prompt import (
     ResolvedProfile,
     assemble_tool_prompt,
@@ -38,7 +45,7 @@ from aibot.core.chat_tools import (
     validate_tool_arguments,
 )
 from aibot.core.config import Config, Secret
-from aibot.core.searxng import SearchHit, SearxngClient
+from aibot.core.searxng import SearchHit, SearxngClient, SearxngError
 
 
 class _LoopbackResolver(AbstractResolver):
@@ -832,6 +839,151 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
         finally:
             await searx_runner.cleanup()
             await prov_runner.cleanup()
+
+
+class TestPrivateSearchDispatch(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = SearxngClient("http://search.test:8080")
+        self.endpoint = AsyncMock(return_value=(SearchHit("Title", "Snippet"),))
+        patched = patch.object(self.client, "_execute_request", self.endpoint)
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.addAsyncCleanup(self.client.close)
+        self.messages = (
+            ChatMessage("system", "Notes include password=PersonaFixture42"),
+            ChatMessage("user", "Earlier password=HistoryFixture42. Now password=CurrentFixture42"),
+        )
+
+    async def turn(
+        self, query, *, request="public research", second=None, freshness=lambda: True,
+        privacy=PrivacyContext(),
+    ):
+        call = ToolCall("protected-call", "web_search", json.dumps({"query": query}))
+        self.complete = AsyncMock(side_effect=[
+            ToolCallTurn(tool_calls=(call,)), second or TextTurn(text="reply", finish_reason="stop"),
+        ])
+        return await run_tool_turn(
+            provider=SimpleNamespace(complete_turn=self.complete),
+            base_url="https://upstream.example/v1",
+            model="fixture",
+            api_key=None,
+            session_id="session",
+            messages=self.messages,
+            advertised_specs=tuple(build_runtime_tool_registry(self.client).values()),
+            context_tokens=4096,
+            tool_turn_timeout_s=30,
+            web_search_timeout_s=4,
+            tool_output_bytes=2048,
+            web_search_max_results=4,
+            web_search_requests_per_minute=1,
+            is_fresh=freshness,
+            request_text=request,
+            privacy=privacy,
+        )
+
+    def continuation(self):
+        self.assertEqual(self.complete.await_count, 2)
+        args, kwargs = self.complete.call_args
+        self.assertIsNone(kwargs["tools"])
+        self.assertEqual(args[3][:2], self.messages)
+        replay, result = args[3][2:]
+        self.assertEqual(replay.tool_calls[0].id, "protected-call")
+        self.assertEqual(result.tool_call_id, "protected-call")
+        return json.loads(replay.tool_calls[0].arguments), json.loads(result.content)
+
+    async def test_blocked_queries_skip_dispatch_and_rate_slot_and_keep_context(self):
+        fixture = "password=GeneratedFixture42"
+        outcome = await self.turn("public !g " + fixture, request=self.messages[1].content)
+        self.assertEqual(outcome.reply, "reply")
+        self.endpoint.assert_not_awaited()
+        self.assertEqual(list(self.client._start_timestamps), [])
+        args, result = self.continuation()
+        self.assertEqual(args, {"query": "[redacted]"})
+        self.assertEqual(result, {"results": [], "note": "search not run: private information"})
+
+        with patch("aibot.core.chat_tools.prepare_search_query", wraps=prepare_search_query) as guard:
+            outcome = await self.turn("+1 415 !g 555 0100")
+        self.assertEqual(guard.call_args.args, ("+1 415 555 0100",))
+        self.endpoint.assert_awaited_once()
+        self.assertEqual(self.endpoint.call_args.args, ("+1 415 555 0100",))
+        self.assertEqual(self.continuation()[0], {"query": "+1 415 555 0100"})
+        self.assertEqual(outcome.reply, "reply")
+
+    async def test_guard_exception_and_failed_round_two_return_fixed_copy(self):
+        with patch("aibot.core.chat_tools.prepare_search_query", side_effect=RuntimeError("private")):
+            outcome = await self.turn("public", second=ChatProviderError("deadline"))
+        self.assertTrue(outcome.trusted_reply)
+        self.assertEqual(outcome.reply, PRIVATE_SEARCH_REPLY)
+        self.continuation()
+        self.endpoint.assert_not_awaited()
+        self.assertEqual(list(self.client._start_timestamps), [])
+
+        outcome = await self.turn(
+            "server information", request="Where is the bot hosted?",
+            second=ChatProviderError("deadline"),
+        )
+        self.assertEqual(outcome.reply, BOT_LOCATION_REPLY)
+        self.assertTrue(outcome.trusted_reply)
+        self.endpoint.assert_not_awaited()
+
+    async def test_bracketed_ipv4_and_configured_host_never_dispatch(self):
+        for query, privacy in (
+            ("whois [52.10.20.30]", PrivacyContext()),
+            ("status of [52.10.20.30]", PrivacyContext(host_ips=frozenset({"52.10.20.30"}))),
+        ):
+            with self.subTest(query=query):
+                self.endpoint.reset_mock()
+                self.client._start_timestamps.clear()
+                await self.turn(query, privacy=privacy)
+                self.endpoint.assert_not_awaited()
+                self.assertEqual(list(self.client._start_timestamps), [])
+                self.assertEqual(
+                    self.continuation(),
+                    ({"query": "[redacted]"}, {"results": [], "note": "search not run: private information"}),
+                )
+
+    async def test_non_privacy_query_rejections_use_bad_arguments_recovery(self):
+        for query in ("public\x00query", "public\u200bquery", "!g :fr <10"):
+            with self.subTest(query=query):
+                with self.assertLogs("aibot.core.chat_tools") as logs:
+                    outcome = await self.turn(query)
+                self.assertIn("bad_args", [getattr(record, "category", None) for record in logs.records])
+                self.assertEqual(outcome.reply, "reply")
+                self.assertEqual(self.complete.await_count, 2)
+                self.assertEqual(self.complete.call_args.args[3], self.messages)
+                self.endpoint.assert_not_awaited()
+                self.assertEqual(list(self.client._start_timestamps), [])
+
+    async def test_255_and_256_reach_guard_but_257_recovers_before_guard(self):
+        for size in (255, 256, 257):
+            with self.subTest(size=size):
+                query = "x" * size
+                self.endpoint.reset_mock()
+                self.client._start_timestamps.clear()
+                with patch("aibot.core.chat_tools.prepare_search_query", wraps=prepare_search_query) as guard:
+                    outcome = await self.turn(query)
+                self.assertEqual(outcome.reply, "reply")
+                if size <= 256:
+                    self.assertEqual(guard.call_args.args, (query,))
+                    self.endpoint.assert_awaited_once()
+                    self.assertEqual(self.continuation()[0], {"query": query})
+                else:
+                    guard.assert_not_called()
+                    self.endpoint.assert_not_awaited()
+                    self.assertEqual(self.complete.call_args.args[3], self.messages)
+
+    async def test_incidental_rewrite_and_empty_results_note(self):
+        self.endpoint.side_effect = SearxngError("empty_results")
+        outcome = await self.turn(
+            "public alice@private.invalid :en notes",
+            second=ChatProviderError("deadline"),
+        )
+        self.assertTrue(outcome.failed)
+        self.assertEqual(self.endpoint.call_args.args, ("public notes",))
+        args, result = self.continuation()
+        self.assertEqual(args, {"query": "public notes"})
+        self.assertEqual(result, {"results": [], "note": "no usable search results"})
+
 
 
 if __name__ == "__main__":

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import socket
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -13,6 +15,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
+from aibot.core.chat_privacy import PrivacyContext, filter_search_field
 from aibot.core.config import load_config, parse_searxng_origin
 from aibot.core.searxng import (
     MAX_RESPONSE_BYTES,
@@ -221,6 +224,85 @@ class TestSearxngConfigAndQueryFilter(unittest.TestCase):
         self.assertIsNone(pack_search_hits(four_ascii, max_result_bytes=100))
 
 
+class TestSearchPrivacyTransport(unittest.IsolatedAsyncioTestCase):
+    async def test_unfiltered_client_request_is_rejected_before_admission(self):
+        client = SearxngClient("http://search.test:8080")
+        self.addAsyncCleanup(client.close)
+        with mock.patch.object(client, "_execute_request", new_callable=mock.AsyncMock) as endpoint:
+            outcome = await client.search(
+                "public !g query", max_results=1, requests_per_minute=1,
+                search_budget_s=2, turn_remaining_s=4,
+            )
+            self.assertFalse(outcome.ok)
+            self.assertEqual(outcome.error_category, "query_not_filtered")
+            endpoint.assert_not_awaited()
+            self.assertEqual(list(client._start_timestamps), [])
+
+    async def test_post_parse_filter_redacts_crossing_values_and_drops_unresolved_hit(self):
+        title_prefix = "t" * (MAX_TITLE_CHARS - 14) + " "
+        snippet_prefix = "s" * (MAX_SNIPPET_CHARS - 16) + " "
+        payload = {
+            "answers": ["password=HiddenAnswer"],
+            "results": [
+                {"title": title_prefix + "password=" + "x" * 120, "content": "unresolved"},
+                {
+                    "title": "<b>" + title_prefix + "</b>alice@private.invalid",
+                    "content": snippet_prefix + "bob&#64;private.invalid<br> ordinary",
+                    "url": "https://private.invalid/ignored",
+                },
+                {"title": "Ordinary", "snippet": "Ordinary text."},
+            ],
+        }
+        captured = []
+        scans = []
+
+        async def chunks(_size):
+            yield json.dumps(payload).encode()
+
+        class Session:
+            def __init__(self, *, connector, **_kwargs):
+                self.connector = connector
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                await self.close()
+
+            async def close(self):
+                await self.connector.close()
+
+            @asynccontextmanager
+            async def get(self, url, **kwargs):
+                captured.append((url, kwargs["params"]["q"]))
+                yield SimpleNamespace(
+                    status=200, headers={"Content-Type": "application/json"},
+                    content=SimpleNamespace(iter_chunked=chunks),
+                )
+
+        def scan(text, limit, truncated):
+            scans.append((text, limit, truncated))
+            return filter_search_field(text, limit, truncated, ctx=PrivacyContext())
+
+        client = SearxngClient("http://search.test:8080")
+        self.addAsyncCleanup(client.close)
+        with mock.patch("aibot.core.searxng.aiohttp.ClientSession", Session):
+            outcome = await client.search(
+                "public query", max_results=2, requests_per_minute=1,
+                search_budget_s=2, turn_remaining_s=4, text_filter=scan,
+            )
+        self.assertTrue(outcome.ok, outcome.error_category)
+        self.assertEqual(captured, [("http://search.test:8080/search", "public query")])
+        self.assertEqual(outcome.hits[0], SearchHit(
+            title_prefix + "[redacted]", (snippet_prefix + "[redacted] ordinary")[:MAX_SNIPPET_CHARS],
+        ))
+        self.assertEqual(outcome.hits[1], SearchHit("Ordinary", "Ordinary text."))
+        self.assertTrue(any(truncated for _, _, truncated in scans))
+        self.assertTrue(all(len(text) <= limit + 64 for text, limit, _ in scans))
+        self.assertNotIn("HiddenAnswer", repr(scans))
+        self.assertNotIn("/ignored", repr(scans))
+
+
 class TestSearxngClientTransport(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.requests: list[dict] = []
@@ -327,10 +409,10 @@ class TestSearxngClientTransport(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         await self.runner.cleanup()
 
-    async def test_headers_params_sanitization_and_operator_stripping(self) -> None:
+    async def test_headers_params_and_sanitization_for_filtered_query(self) -> None:
         with mock.patch.dict("os.environ", {"HTTP_PROXY": "http://unreachable.invalid:1"}):
             outcome = await self.client.search(
-                "!wp <3 C++ release :fr",
+                "C++ release",
                 max_results=4,
                 requests_per_minute=12,
                 search_budget_s=4.0,

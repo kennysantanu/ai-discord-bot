@@ -31,6 +31,7 @@ MAX_QUERY_CHARS = 256
 MAX_RESPONSE_BYTES = 256 * 1024
 MAX_TITLE_CHARS = 160
 MAX_SNIPPET_CHARS = 300
+RESULT_SCAN_LOOKAHEAD = 64
 MIN_SNIPPET_FLOOR_CHARS = 80
 MAX_INFLIGHT = 2
 CONNECT_TIMEOUT_S = 1.0
@@ -60,6 +61,7 @@ _ERROR_CATEGORIES = frozenset(
         "malformed_json",
         "empty_results",
         "bad_args",
+        "query_not_filtered",
         "unavailable",
     }
 )
@@ -71,6 +73,9 @@ class SearchHit:
 
     title: str
     snippet: str
+
+
+SearchTextFilter = Callable[[str, int, bool], str | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +107,7 @@ def _has_disallowed_query_control(text: str) -> bool:
     return False
 
 
-def _is_searxng_operator_token(token: str) -> bool:
+def _is_searxng_operator_token(token: str, *, strip_google_alias: bool = True) -> bool:
     if not token:
         return False
     if token.startswith("!!"):
@@ -111,7 +116,7 @@ def _is_searxng_operator_token(token: str) -> bool:
         if len(token) == 1:
             return False
         normalized = token[1:].replace("-", " ").replace("_", " ").lower()
-        return normalized in SEARXNG_BANG_TARGETS
+        return normalized in SEARXNG_BANG_TARGETS or (strip_google_alias and normalized == "g")
     if token.startswith(":"):
         if len(token) == 1:
             return False
@@ -132,7 +137,7 @@ def _is_searxng_operator_token(token: str) -> bool:
     return False
 
 
-def filter_searxng_query(raw_query: str) -> str | None:
+def filter_searxng_query(raw_query: str, *, strip_google_alias: bool = True) -> str | None:
     """Validate query controls/length and strip recognized SearXNG operator tokens.
 
     Returns the cleaned query string, or ``None`` if the input is invalid or empty after filtering.
@@ -146,10 +151,17 @@ def filter_searxng_query(raw_query: str) -> str | None:
     stripped = raw_query.strip()
     if not stripped:
         return None
-    kept = [token for token in stripped.split() if not _is_searxng_operator_token(token)]
+    kept = [
+        token for token in stripped.split()
+        if not _is_searxng_operator_token(token, strip_google_alias=strip_google_alias)
+    ]
     if not kept:
         return None
     return " ".join(kept)
+
+
+def has_search_operator(text: str) -> bool:
+    return any(_is_searxng_operator_token(token) for token in text.split())
 
 
 class _TextExtractor(HTMLParser):
@@ -183,8 +195,10 @@ class _TextExtractor(HTMLParser):
         return "".join(self._parts)
 
 
-def sanitize_search_text(raw: str, *, max_chars: int) -> str:
-    """Strip markup/script/style text, remove control characters, collapse whitespace, and cap."""
+def sanitize_search_text(
+    raw: str, *, max_chars: int, text_filter: SearchTextFilter | None = None,
+) -> str | None:
+    """Extract display text and optionally filter it with bounded lookahead."""
     if not isinstance(raw, str) or not raw:
         return ""
     parser = _TextExtractor()
@@ -203,8 +217,10 @@ def sanitize_search_text(raw: str, *, max_chars: int) -> str:
             continue
         cleaned_chars.append(ch)
     collapsed = " ".join("".join(cleaned_chars).split())
-    if not collapsed:
-        return ""
+    if text_filter is not None and collapsed:
+        scan_limit = max_chars + RESULT_SCAN_LOOKAHEAD
+        filtered = text_filter(collapsed[:scan_limit], max_chars, len(collapsed) > scan_limit)
+        return None if filtered is None else filtered[:max_chars].strip()
     return collapsed[:max_chars].strip()
 
 
@@ -284,6 +300,7 @@ def pack_search_hits(
     wire_limit: int | None = None,
     wire_bytes_fn: Callable[[str], int] | None = None,
     snippet_floor_chars: int = MIN_SNIPPET_FLOOR_CHARS,
+    filter_hits: Callable[[Sequence[SearchHit]], tuple[SearchHit, ...]] | None = None,
 ) -> tuple[str, tuple[SearchHit, ...]] | None:
     """Pack search hits in rank order using equal-share shortening before dropping hits.
 
@@ -346,11 +363,15 @@ def pack_search_hits(
             active.pop()
             continue
 
-        serialized = serialize_search_hits(packed)
+        checked = filter_hits(packed) if filter_hits is not None else tuple(packed)
+        if not checked:
+            active.pop()
+            continue
+        serialized = serialize_search_hits(checked)
         if _utf8_len(serialized) <= max_result_bytes and (
             wire_limit is None or wire_bytes_fn is None or wire_bytes_fn(serialized) <= wire_limit
         ):
-            return serialized, tuple(packed)
+            return serialized, checked
 
         active.pop()
 
@@ -499,17 +520,21 @@ class SearxngClient:
 
     async def search(
         self,
-        raw_query: str,
+        query: str,
         *,
         max_results: int,
         requests_per_minute: int,
         search_budget_s: float,
         turn_remaining_s: float,
+        text_filter: SearchTextFilter | None = None,
+        require_filtered_query: bool = True,
     ) -> SearxngSearchOutcome:
         """Execute one bounded search against the configured local SearXNG service."""
-        cleaned_query = filter_searxng_query(raw_query)
-        if cleaned_query is None:
+        filtered_query = filter_searxng_query(query, strip_google_alias=require_filtered_query)
+        if filtered_query is None:
             return SearxngSearchOutcome(ok=False, error_category="bad_args")
+        if require_filtered_query and filtered_query != query:
+            return SearxngSearchOutcome(ok=False, error_category="query_not_filtered")
 
         admitted_budget_s = min(float(search_budget_s), float(turn_remaining_s))
         if not math.isfinite(admitted_budget_s) or admitted_budget_s <= 0:
@@ -526,10 +551,11 @@ class SearxngClient:
         try:
             hits = await asyncio.wait_for(
                 self._execute_request(
-                    cleaned_query,
+                    filtered_query,
                     max_results=max_results,
                     timeout_limit_str=timeout_limit_str,
                     total_timeout_s=admitted_budget_s,
+                    text_filter=text_filter,
                 ),
                 timeout=admitted_budget_s,
             )
@@ -552,6 +578,7 @@ class SearxngClient:
         max_results: int,
         timeout_limit_str: str,
         total_timeout_s: float,
+        text_filter: SearchTextFilter | None = None,
     ) -> tuple[SearchHit, ...]:
         assert self._origin is not None
         assert self._host is not None
@@ -680,8 +707,12 @@ class SearxngClient:
                         raw_snippet = entry.get("snippet")
                     if not isinstance(raw_title, str) or not isinstance(raw_snippet, str):
                         continue
-                    title = sanitize_search_text(raw_title, max_chars=MAX_TITLE_CHARS)
-                    snippet = sanitize_search_text(raw_snippet, max_chars=MAX_SNIPPET_CHARS)
+                    title = sanitize_search_text(
+                        raw_title, max_chars=MAX_TITLE_CHARS, text_filter=text_filter,
+                    )
+                    snippet = sanitize_search_text(
+                        raw_snippet, max_chars=MAX_SNIPPET_CHARS, text_filter=text_filter,
+                    )
                     if not title or not snippet:
                         continue
                     hits.append(SearchHit(title=title, snippet=snippet))
