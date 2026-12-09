@@ -486,16 +486,16 @@ search** off in every channel (including existing allowed channels).
   directly allowlisted thread without an allowed parent keeps existing chat
   eligibility with zero tools.
 - **Budgets and timeouts**:
-  - `tool_turn_timeout_s`: default `30` seconds (accepted `17–30` s with a `3` s
-    search timeout, or `18–30` s with a `4` s search timeout).
+  - `tool_turn_timeout_s`: default `30` seconds (accepted `17 to 30` s with a `3` s
+    search timeout, or `18 to 30` s with a `4` s search timeout).
   - `web_search_timeout_s`: `3` or `4` seconds (default `4` s). The derived
     first-round cap is `turn − search − 6` seconds (minimum `8` s, default `20` s)
     to preserve a `6`-second round-two reserve.
-  - `tool_output_bytes`: `512–3,072` UTF-8 bytes (default `2,048`). Titles are
+  - `tool_output_bytes`: `512 to 3,072` UTF-8 bytes (default `2,048`). Titles are
     capped at `160` characters and snippets at `300`, using equal-share shortening
     before dropping hits below an `80`-character snippet floor.
-  - `web_search_max_results`: `1–6` hits (default `4`).
-  - `web_search_requests_per_minute`: `1–30` starts per rolling minute per bot
+  - `web_search_max_results`: `1 to 6` hits (default `4`).
+  - `web_search_requests_per_minute`: `1 to 30` starts per rolling minute per bot
     process (default `12`), with a process-wide in-flight ceiling of `2`.
 - **Context budget and history room**: reserving context for the tool schema and
   serialized tool result leaves less room for conversation history (and optional
