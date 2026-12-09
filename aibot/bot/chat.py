@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 import hashlib
 import re
+from secrets import token_hex
 import sqlite3
 import time
 from typing import Any
@@ -24,10 +26,17 @@ from aibot.core.chat_prompt import (
     sanitize_char_name,
     sanitize_user_name,
 )
-from aibot.core.chat_privacy import FAILURE_REPLY, PrivacyContext, filter_reply, literal_ip_reply
+from aibot.core.chat_privacy import (
+    FAILURE_REPLY,
+    PrivacyContext,
+    PromptLeakageGuard,
+    filter_reply,
+    literal_ip_reply,
+)
 from aibot.core.chat_provider import (
     ChatProviderError,
     DEFAULT_MAX_TOKENS,
+    FullReply,
     MAX_TOOL_WIRE_BYTES,
     serialize_tool_request_bytes,
 )
@@ -546,6 +555,7 @@ class MentionChat:
                             return
 
                 try:
+                    canary = token_hex(16) if row.privacy.privacy_prompt_leakage else None
                     available_specs: tuple[ToolSpec, ...] = ()
                     if (
                         row.tools_enabled
@@ -576,6 +586,7 @@ class MentionChat:
                                 history_records=history_records,
                                 tool_output_bytes=row.tool_output_bytes,
                                 schema_bytes=schema_bytes,
+                                prompt_canary=canary,
                             )
                         except ToolPromptBudgetError:
                             assembled_tool = None
@@ -607,6 +618,10 @@ class MentionChat:
                     session_id = build_mention_session_id(guild_id, channel_id, author.id)
 
                     if assembled_tool is not None and available_specs:
+                        if canary is not None:
+                            privacy = replace(privacy, prompt_leakage=PromptLeakageGuard.from_sections(
+                                canary, assembled_tool.protected_sections,
+                            ))
                         if row.context_messages > 0 and history_fetch_ok:
                             if not history_records:
                                 logger.debug(
@@ -675,7 +690,12 @@ class MentionChat:
                             context_tokens=row.context_tokens,
                             context_messages=row.context_messages,
                             history_records=history_records,
+                            prompt_canary=canary,
                         )
+                        if canary is not None:
+                            privacy = replace(privacy, prompt_leakage=PromptLeakageGuard.from_sections(
+                                canary, assembled.protected_sections,
+                            ))
                         if row.context_messages > 0 and history_fetch_ok:
                             if not history_records:
                                 logger.debug(
@@ -716,13 +736,16 @@ class MentionChat:
                                 "user_truncated": assembled.user_truncated,
                             },
                         )
-                        reply = await self.provider.complete(
+                        projection = {"full_text": True} if canary is not None else {}
+                        response = await self.provider.complete(
                             settings.base_url,
                             settings.model,
                             settings.api_key,
                             list(assembled.messages),
                             session_id=session_id,
+                            **projection,
                         )
+                        reply = response.text if isinstance(response, FullReply) else response
                         trusted_reply = False
                 except asyncio.CancelledError:
                     raise

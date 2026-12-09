@@ -14,6 +14,8 @@ import unicodedata
 from aibot.core.chat_privacy import (
     BlockedSearch,
     PrivacyContext,
+    block_prompt_leakage_query,
+    drop_prompt_leaking_hits,
     filter_search_field,
     filter_search_hits,
     prepare_search_query,
@@ -24,6 +26,8 @@ from aibot.core.chat_provider import (
     ChatMessage,
     ChatProviderError,
     DEFAULT_MAX_TOKENS,
+    FullReply,
+    FullTextTurn,
     MAX_OUTPUT_CHARS,
     MAX_TOOL_ARGUMENTS_BYTES,
     MAX_TOOL_WIRE_BYTES,
@@ -100,6 +104,7 @@ class ToolInvocationContext:
     max_results: int
     requests_per_minute: int
     search_text_filter: SearchTextFilter | None = None
+    require_filtered_query: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +192,7 @@ def build_runtime_tool_registry(
                 search_budget_s=ctx.search_budget_s,
                 turn_remaining_s=ctx.turn_remaining_s,
                 text_filter=ctx.search_text_filter,
-                require_filtered_query=ctx.search_text_filter is not None,
+                require_filtered_query=ctx.require_filtered_query,
             )
             if outcome.ok:
                 return ToolResult(ok=True, hits=outcome.hits)
@@ -374,6 +379,9 @@ async def run_tool_turn(
     privacy: PrivacyContext = PrivacyContext(),
 ) -> ToolTurnOutcome:
     """Run the bounded two-request tool-calling loop with freshness checks and plain-text recovery."""
+    projection = {"full_text": True} if privacy.prompt_guard is not None else {}
+    core_filters_enabled = privacy.settings.core_filters_enabled
+    search_filters_enabled = core_filters_enabled or privacy.prompt_guard is not None
     derived_first_round = derive_tool_first_round_timeout_s(
         tool_turn_timeout_s, web_search_timeout_s
     )
@@ -388,6 +396,7 @@ async def run_tool_turn(
                 api_key,
                 list(messages),
                 session_id=session_id,
+                **projection,
             )
         except asyncio.CancelledError:
             raise
@@ -410,7 +419,8 @@ async def run_tool_turn(
                 round_one_duration_s=legacy_duration,
             )
         legacy_duration = clock() - legacy_start
-        if not isinstance(legacy_reply, str) or not legacy_reply.strip():
+        legacy_text = legacy_reply.text if isinstance(legacy_reply, FullReply) else legacy_reply
+        if not isinstance(legacy_text, str) or not legacy_text.strip():
             _log_provider_round(round_num=1, duration_ms=legacy_duration * 1000.0, outcome="empty_text")
             return ToolTurnOutcome(
                 reply=None,
@@ -420,7 +430,7 @@ async def run_tool_turn(
             )
         _log_provider_round(round_num=1, duration_ms=legacy_duration * 1000.0, outcome="legacy_fallback")
         return ToolTurnOutcome(
-            reply=legacy_reply[:MAX_OUTPUT_CHARS],
+            reply=legacy_text if isinstance(legacy_reply, FullReply) else legacy_text[:MAX_OUTPUT_CHARS],
             round_one_duration_s=legacy_duration,
         )
 
@@ -463,6 +473,7 @@ async def run_tool_turn(
                 session_id=session_id,
                 max_tokens=DEFAULT_MAX_TOKENS,
                 max_tool_calls=TOOL_MAX_CALLS,
+                **projection,
             )
         except asyncio.CancelledError:
             raise
@@ -517,7 +528,7 @@ async def run_tool_turn(
 
         _log_provider_round(round_num=2, duration_ms=round_two_duration * 1000.0, outcome="ok")
         return ToolTurnOutcome(
-            reply=turn2.text[:MAX_OUTPUT_CHARS],
+            reply=turn2.text if isinstance(turn2, FullTextTurn) else turn2.text[:MAX_OUTPUT_CHARS],
             round_one_duration_s=round_one_duration,
             round_two_duration_s=round_two_duration,
         )
@@ -543,6 +554,7 @@ async def run_tool_turn(
             session_id=session_id,
             max_tokens=DEFAULT_MAX_TOKENS,
             max_tool_calls=TOOL_MAX_CALLS,
+            **projection,
         )
     except asyncio.CancelledError:
         raise
@@ -575,7 +587,7 @@ async def run_tool_turn(
         if turn1.text.strip():
             _log_provider_round(round_num=1, duration_ms=round_one_duration * 1000.0, outcome="direct_text")
             return ToolTurnOutcome(
-                reply=turn1.text[:MAX_OUTPUT_CHARS],
+                reply=turn1.text if isinstance(turn1, FullTextTurn) else turn1.text[:MAX_OUTPUT_CHARS],
                 round_one_duration_s=round_one_duration,
             )
         _log_provider_round(round_num=1, duration_ms=round_one_duration * 1000.0, outcome="recover_text")
@@ -652,7 +664,7 @@ async def run_tool_turn(
             return outcome
         return replace(outcome, reply=block.reply, failed=False, trusted_reply=True)
 
-    if call.name == WEB_SEARCH_TOOL_NAME and privacy.settings.enabled:
+    if call.name == WEB_SEARCH_TOOL_NAME and core_filters_enabled:
         raw_query = validated_args["query"]
         try:
             filtered = filter_searxng_query(raw_query)
@@ -670,6 +682,15 @@ async def run_tool_turn(
         validated_args["query"] = approved
         if approved != raw_query:
             call = replace(call, arguments=json.dumps(validated_args, ensure_ascii=False, separators=(",", ":")))
+
+    if call.name == WEB_SEARCH_TOOL_NAME and privacy.prompt_guard is not None:
+        dispatch_query = validated_args["query"]
+        if not core_filters_enabled:
+            dispatch_query = filter_searxng_query(dispatch_query, strip_google_alias=False)
+        if dispatch_query is not None:
+            block = block_prompt_leakage_query(dispatch_query, ctx=privacy)
+            if block is not None:
+                return await _continue_blocked(block)
 
     # Reserve enough space for a continuation before spending a search slot.
     probe = _continuation(call, _MINIMAL_RESULT_PROBE)
@@ -732,8 +753,9 @@ async def run_tool_turn(
                 requests_per_minute=web_search_requests_per_minute,
                 search_text_filter=(
                     partial(filter_search_field, ctx=privacy)
-                    if call.name == WEB_SEARCH_TOOL_NAME and privacy.settings.enabled else None
+                    if call.name == WEB_SEARCH_TOOL_NAME and search_filters_enabled else None
                 ),
+                require_filtered_query=call.name == WEB_SEARCH_TOOL_NAME and core_filters_enabled,
             ),
         )
     except asyncio.CancelledError:
@@ -749,10 +771,13 @@ async def run_tool_turn(
         category="ok" if tool_result.ok else (tool_result.error_category or "handler_error"),
     )
 
-    if tool_result.error_category == "query_not_filtered" and privacy.settings.enabled:
+    if tool_result.error_category == "query_not_filtered" and core_filters_enabled:
         return await _continue_blocked(BlockedSearch("query_guard"))
-    if not tool_result.hits and (tool_result.ok or tool_result.error_category == "empty_results"):
-        if privacy.settings.enabled:
+    hits = tool_result.hits
+    if call.name == WEB_SEARCH_TOOL_NAME and privacy.prompt_guard is not None and hits:
+        hits = drop_prompt_leaking_hits(hits, ctx=privacy)
+    if not hits and (tool_result.ok or tool_result.error_category == "empty_results"):
+        if search_filters_enabled:
             outcome = await _continue_with_note(call, _EMPTY_SEARCH_NOTE)
             if outcome is not None:
                 return outcome
@@ -765,11 +790,11 @@ async def run_tool_turn(
 
     try:
         packed = pack_search_hits(
-            tool_result.hits,
+            hits,
             max_result_bytes=effective_max_result_bytes,
             wire_limit=MAX_TOOL_WIRE_BYTES,
             wire_bytes_fn=_measure_result_wire,
-            filter_hits=partial(filter_search_hits, ctx=privacy) if privacy.settings.enabled else None,
+            filter_hits=partial(filter_search_hits, ctx=privacy) if search_filters_enabled else None,
         )
     except (ChatProviderError, ValueError):
         packed = None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from bisect import bisect_left
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 import hashlib
@@ -12,8 +13,10 @@ import re
 from string import punctuation
 import unicodedata
 
+from aibot.core.chat_provider import MAX_OUTPUT_CHARS, MAX_RESPONSE_BYTES
 from aibot.core.chat_settings import PrivacySettings
 from aibot.core.config import canonical_privacy_ip
+from aibot.core.logging import get_logger
 from aibot.core.searxng import (
     MAX_SNIPPET_CHARS,
     MAX_TITLE_CHARS,
@@ -29,10 +32,12 @@ USER_LOCATION_REPLY = (
     "I can't determine your IP address or location. For local search, include a city or region."
 )
 BOT_LOCATION_REPLY = "I don't share the bot host's IP address or look up its location."
+PROMPT_LEAKAGE_REPLY = "I can't share private instructions or character configuration."
 
 _MARKER = "[redacted]"
-_REPLY_LIMIT = 2000
+_PROMPT_LEAKAGE_RULE = "prompt_leakage"
 Span = tuple[int, int]
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +46,11 @@ class PrivacyContext:
     host_ips: frozenset[str] = field(default_factory=frozenset, repr=False)
     known_ids: frozenset[int] = field(default_factory=frozenset, repr=False)
     mentioned_users: frozenset[int] = field(default_factory=frozenset, repr=False)
+    prompt_leakage: PromptLeakageGuard | None = field(default=None, repr=False)
+
+    @property
+    def prompt_guard(self) -> PromptLeakageGuard | None:
+        return self.prompt_leakage if self.settings.privacy_prompt_leakage else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +95,7 @@ def _source_characters(text: str, *, decode: bool) -> Iterator[tuple[str, Span]]
         index += 1
 
 
-def _normalized(text: str, *, decode: bool = False) -> _View:
+def _normalized(text: str, *, decode: bool = False, keep_ideographic_space: bool = False) -> _View:
     # Decompose, order combining marks, then compose while retaining source spans.
     ordered: list[tuple[str, Span]] = []
     marks: list[tuple[str, Span]] = []
@@ -95,7 +105,11 @@ def _normalized(text: str, *, decode: bool = False) -> _View:
             or "\ufe00" <= character <= "\ufe0f" or "\U000e0100" <= character <= "\U000e01ef"
         ):
             continue
-        for part in unicodedata.normalize("NFKD", character):
+        # Keep the CJK punctuation separator distinct from ordinary spaces.
+        decomposed = character if keep_ideographic_space and character == "\u3000" else (
+            unicodedata.normalize("NFKD", character)
+        )
+        for part in decomposed:
             if unicodedata.combining(part):
                 marks.append((part, span))
             else:
@@ -130,18 +144,172 @@ def _normalized(text: str, *, decode: bool = False) -> _View:
             composed[index] = str(digit)
         elif character in _DASHES:
             composed[index] = "-"
-        elif character.isspace():
+        elif character.isspace() and character != "\u3000":
             composed[index] = " "
     return _View("".join(composed), tuple(offsets))
 
 
-def _views(text: str) -> Iterator[_View]:
+def _views(text: str, *, keep_ideographic_space: bool = False) -> Iterator[_View]:
     if text.isascii() and not any(character.isspace() and character != " " for character in text):
         yield _View(text, tuple((index, index + 1) for index in range(len(text))))
     else:
-        yield _normalized(text)
+        yield _normalized(text, keep_ideographic_space=keep_ideographic_space)
     if _HEX_PAIR.search(text):
-        yield _normalized(text, decode=True)
+        yield _normalized(text, decode=True, keep_ideographic_space=keep_ideographic_space)
+
+
+_WORD = re.compile(r"[^\W_]+")
+_CANARY_SEPARATOR = re.compile(r"[\W_]+")
+_CANARY_CHARACTER = re.compile(r"[^\W_]")
+_INCOMPLETE_PERCENT_TAIL = re.compile(r"(?:%[0-9a-f]{2}){0,3}%[0-9a-f]?$|(?:%[0-9a-f]{2}){1,3}$", re.I)
+# Include ASCII punctuation and the parentheses that full-width forms fold to.
+_UNSPACED_SCRIPT = re.compile(
+    r"[\u0e01-\u0e3a\u0e40-\u0e4e\u0e81-\u0edd\u1000-\u109f\u1780-\u17d3"
+    r"\u3000-\u303f\u3041-\u309f\u30a1-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff"
+    r"\uac00-\ud7a3\uff01-\uff65\U00020000-\U000323af"
+    rf"{re.escape(punctuation)}\u2985-\u2986]+"
+)
+_STOPWORDS = frozenset(
+    "a an and are as at be been but by can could did do does for from had has have he her him "
+    "his how i if in into is it its me my no not of on or our she so than that the their them "
+    "then there these they this those to too up us was we were what when where which who will "
+    "with would you your".split()
+)
+_WORD_WINDOW = 8
+_CHAR_WINDOW = 16
+
+
+def _word_windows(text: str) -> Iterator[tuple[str, ...]]:
+    words = _WORD.findall(text.casefold())
+    for index in range(len(words) - _WORD_WINDOW + 1):
+        yield tuple(words[index:index + _WORD_WINDOW])
+
+
+def _unspaced_characters(run: re.Match[str]) -> Iterator[tuple[int, str]]:
+    for index, character in enumerate(run[0], run.start()):
+        if unicodedata.category(character)[0] in "LMN":
+            yield index, character
+
+
+def _character_windows(text: str) -> Iterator[str]:
+    for run in _UNSPACED_SCRIPT.finditer(text):
+        run_text = "".join(character for _, character in _unspaced_characters(run))
+        for index in range(len(run_text) - _CHAR_WINDOW + 1):
+            yield run_text[index:index + _CHAR_WINDOW]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PromptLeakageGuard:
+    """Per-turn canary and overlap indexes built from rendered private sections."""
+
+    canary: str
+    word_windows: tuple[tuple[str, ...], ...]
+    character_windows: tuple[str, ...]
+
+    @classmethod
+    def from_sections(cls, canary: str, sections: Sequence[str]) -> PromptLeakageGuard:
+        words: set[tuple[str, ...]] = set()
+        characters: set[str] = set()
+        for section in sections:
+            for view in _views(section, keep_ideographic_space=True):
+                words.update(window for window in _word_windows(view.text)
+                             if len(set(window) - _STOPWORDS) >= 5)
+                characters.update(window for window in _character_windows(view.text)
+                                  if len(set(window)) >= 10)
+        return cls(canary, tuple(sorted(words)), tuple(sorted(characters)))
+
+    def matches(self, text: str, *, incomplete_at: int | None = None) -> bool:
+        """Check complete matches and protect visible prefixes at a truncated result boundary."""
+        for view in _views(text[:MAX_RESPONSE_BYTES], keep_ideographic_space=True):
+            compact = _CANARY_SEPARATOR.sub("", view.text.casefold())
+            if self.canary in compact:
+                return True
+            if self.word_windows:
+                for window in _word_windows(view.text):
+                    index = bisect_left(self.word_windows, window)
+                    if index < len(self.word_windows) and self.word_windows[index] == window:
+                        return True
+            if self.character_windows:
+                for window in _character_windows(view.text):
+                    index = bisect_left(self.character_windows, window)
+                    if index < len(self.character_windows) and self.character_windows[index] == window:
+                        return True
+            if incomplete_at is not None and self._matches_visible_prefix(view, incomplete_at):
+                return True
+        return False
+
+    def _matches_visible_prefix(self, view: _View, limit: int) -> bool:
+        tail_escape = _INCOMPLETE_PERCENT_TAIL.search(view.text)
+        text = view.text[:tail_escape.start()] if tail_escape else view.text
+        canary_tail = list(_CANARY_CHARACTER.finditer(text))[-31:]
+        for start, char in enumerate(canary_tail):
+            if view.offsets[char.start()][0] < limit:
+                prefix = "".join(match[0] for match in canary_tail[start:]).casefold()
+                if 8 <= len(prefix) < len(self.canary) and self.canary.startswith(prefix):
+                    return True
+
+        script = next((match for match in _UNSPACED_SCRIPT.finditer(text) if match.end() == len(text)), None)
+        if script is not None and self.character_windows:
+            characters = list(_unspaced_characters(script))[-(_CHAR_WINDOW - 1):]
+            tail = "".join(character for _, character in characters)
+            for start, (position, _) in enumerate(characters[:-3]):
+                if view.offsets[position][0] < limit:
+                    prefix = tail[start:]
+                    index = bisect_left(self.character_windows, prefix)
+                    if index < len(self.character_windows) and self.character_windows[index].startswith(prefix):
+                        return True
+
+        if self.word_windows and (tokens := list(_WORD.finditer(text))[-_WORD_WINDOW:]):
+            partial = tokens[-1].end() == len(text)
+            words = tuple(token[0].casefold() for token in tokens)
+            for start, token in enumerate(tokens):
+                if view.offsets[token.start()][0] >= limit or (not partial and len(tokens) - start >= _WORD_WINDOW):
+                    continue
+                prefix = words[start:-1] if partial else words[start:]
+                fragment = words[-1] if partial else ""
+                index = bisect_left(self.word_windows, (*prefix, fragment))
+                if index < len(self.word_windows):
+                    window = self.word_windows[index]
+                    if window[:len(prefix)] == prefix and window[len(prefix)].startswith(fragment):
+                        return True
+        return False
+
+
+def _log_prompt_leakage(outcome: str) -> None:
+    logger.info("chat privacy match", extra={"rule_id": _PROMPT_LEAKAGE_RULE, "outcome": outcome, "count": 1})
+
+
+def block_prompt_leakage_query(query: str, *, ctx: PrivacyContext) -> BlockedSearch | None:
+    guard = ctx.prompt_guard
+    if guard is not None and guard.matches(query):
+        _log_prompt_leakage("query_blocked")
+        return BlockedSearch(_PROMPT_LEAKAGE_RULE)
+    return None
+
+
+def _prompt_search_field_leaks(
+    text: str, limit: int, *, ctx: PrivacyContext, truncated: bool = False,
+) -> bool:
+    guard = ctx.prompt_guard
+    if guard is None:
+        return False
+    scan_limit = limit + RESULT_SCAN_LOOKAHEAD
+    incomplete_at = limit if truncated or len(text) > scan_limit else None
+    if not guard.matches(text[:scan_limit], incomplete_at=incomplete_at):
+        return False
+    _log_prompt_leakage("result_dropped")
+    return True
+
+
+def drop_prompt_leaking_hits(hits: Sequence[SearchHit], *, ctx: PrivacyContext) -> tuple[SearchHit, ...]:
+    """Check handler results before packing can discard the end of a match."""
+    if ctx.prompt_guard is None:
+        return tuple(hits)
+    return tuple(
+        hit for hit in hits
+        if not _prompt_search_field_leaks(hit.title, MAX_TITLE_CHARS, ctx=ctx)
+        and not _prompt_search_field_leaks(hit.snippet, MAX_SNIPPET_CHARS, ctx=ctx)
+    )
 
 
 _IPV4 = r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}"
@@ -554,7 +722,7 @@ def prepare_search_query(
     query: str, *, request: str = "", ctx: PrivacyContext = PrivacyContext(),
 ) -> str | BlockedSearch:
     """Approve the exact filtered query or return a fixed block reason."""
-    if not ctx.settings.enabled:
+    if not ctx.settings.core_filters_enabled:
         return query
     if ctx.settings.privacy_host_location:
         host_block = _host_location(query, request)
@@ -641,6 +809,11 @@ def filter_search_field(
     text: str, limit: int, truncated: bool, *, ctx: PrivacyContext,
 ) -> str | None:
     """Filter one bounded display field before clipping it."""
+    if _prompt_search_field_leaks(text, limit, ctx=ctx, truncated=truncated):
+        return None
+    if not ctx.settings.core_filters_enabled:
+        safe = text[:limit].strip()
+        return None if _prompt_search_field_leaks(safe, limit, ctx=ctx) else safe
     spans = [match.span for match in _matches(text, ctx)]
     if truncated:
         tail_starts = [start for start, end in spans if end == len(text)]
@@ -652,12 +825,12 @@ def filter_search_field(
             text = text[:cut]
             spans = [span for span in spans if span[0] < cut]
     safe = _clip(_replace(text, spans, _MARKER), limit).strip()
-    return None if any(_matches(safe, ctx)) else safe
+    return None if _prompt_search_field_leaks(safe, limit, ctx=ctx) or any(_matches(safe, ctx)) else safe
 
 
 def filter_search_hits(hits: Sequence[SearchHit], *, ctx: PrivacyContext) -> tuple[SearchHit, ...]:
     """Recheck the display fields after they have been packed."""
-    if not ctx.settings.enabled:
+    if not ctx.settings.core_filters_enabled and ctx.prompt_guard is None:
         return tuple(hits)
 
     def bounded(value: str, limit: int) -> str | None:
@@ -741,14 +914,28 @@ def _redact_reply(text: str, ctx: PrivacyContext) -> str:
 
 def filter_reply(text: str, *, ctx: PrivacyContext, trusted: bool = False) -> str:
     """Finalize the exact text sent to chat."""
-    if trusted or not ctx.settings.enabled:
-        return text[:_REPLY_LIMIT]
+    if trusted:
+        return text[:MAX_OUTPUT_CHARS]
     try:
-        if len(text) == _REPLY_LIMIT:
-            text = _replace(text, _unresolved_spans(text, ctx), _MARKER)
-        finalized = _clip(_redact_reply(text, ctx), _REPLY_LIMIT)
-        if finalized.strip() and _redact_reply(finalized, ctx) == finalized:
-            return finalized
+        guard = ctx.prompt_guard
+        if guard is not None and guard.matches(text):
+            _log_prompt_leakage("reply_replaced")
+            return PROMPT_LEAKAGE_REPLY
+        if guard is not None:
+            text = text[:MAX_OUTPUT_CHARS]
+        finalized = text[:MAX_OUTPUT_CHARS]
+        if ctx.settings.core_filters_enabled:
+            if len(text) == MAX_OUTPUT_CHARS:
+                text = _replace(text, _unresolved_spans(text, ctx), _MARKER)
+            finalized = _clip(_redact_reply(text, ctx), MAX_OUTPUT_CHARS)
+            if not finalized.strip() or _redact_reply(finalized, ctx) != finalized:
+                return FAILURE_REPLY
+        if guard is not None and guard.matches(finalized):
+            _log_prompt_leakage("reply_replaced")
+            return PROMPT_LEAKAGE_REPLY
+        if guard is not None and not finalized.strip():
+            return FAILURE_REPLY
+        return finalized
     except Exception:
         pass
     return FAILURE_REPLY

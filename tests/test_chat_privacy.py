@@ -6,9 +6,11 @@ from urllib.parse import quote
 from aibot.core.chat_privacy import (
     BOT_LOCATION_REPLY,
     FAILURE_REPLY,
+    PROMPT_LEAKAGE_REPLY,
     USER_LOCATION_REPLY,
     BlockedSearch,
     PrivacyContext,
+    PromptLeakageGuard,
     filter_reply,
     filter_search_field,
     filter_search_hits,
@@ -17,6 +19,7 @@ from aibot.core.chat_privacy import (
 )
 from aibot.core.chat_settings import PRIVACY_FIELDS, PrivacySettings
 from aibot.core.config import ConfigError, load_config
+from aibot.core.chat_provider import SYSTEM_INSTRUCTION
 from aibot.core.searxng import SearchHit, filter_searxng_query
 
 OFF = PrivacySettings(**dict.fromkeys(PRIVACY_FIELDS, False))
@@ -28,9 +31,127 @@ RULE_VALUES = {
     "privacy_crypto_wallet": "0x" + "a1" * 20,
     "privacy_discord_identity": "<@123456789012345678>",
 }
+TURN_MARKER = "0123456789abcdef" * 2
+PRIVATE_GUIDANCE = "amber compass veiled lantern directs silent ferries home"
+CJK_GUIDANCE = "春風穿越青山古道帶來清晨鳥鳴與海潮聲"
 
 
 class TestChatPrivacy(unittest.TestCase):
+    def prompt_context(self, *sections):
+        return PrivacyContext(
+            replace(OFF, privacy_prompt_leakage=True),
+            prompt_leakage=PromptLeakageGuard.from_sections(TURN_MARKER, sections),
+        )
+
+    def test_prompt_leakage_plain_and_link_matches_before_and_across_discord_cap(self):
+        ctx = self.prompt_context(PRIVATE_GUIDANCE)
+        for leak in (TURN_MARKER, PRIVATE_GUIDANCE):
+            for link in (False, True):
+                for start in (12, 1995):
+                    with self.subTest(leak=leak, link=link, start=start):
+                        prefix = "[Reference](https://example.org/" if link else ""
+                        lead = "z" * (start - len(prefix) - 1) + " " if start > len(prefix) else ""
+                        payload = lead + prefix + (quote(leak) + ")" if link else leak)
+                        with self.assertLogs("aibot.core.chat_privacy", level="INFO") as logs:
+                            actual = filter_reply(payload, ctx=ctx)
+                        self.assertEqual(actual, "I can't share private instructions or character configuration.")
+                        record, = logs.records
+                        self.assertEqual((record.rule_id, record.outcome, record.count),
+                                         ("prompt_leakage", "reply_replaced", 1))
+                        self.assertNotIn(leak, str(record.__dict__))
+
+    def test_prompt_leakage_normalization_and_exact_payload_recheck(self):
+        ctx = self.prompt_context(PRIVATE_GUIDANCE, "catalog number 123 uses silver quartz backing today")
+        for leak in (
+            "—_".join(TURN_MARKER.upper()),
+            "\u200d\u202e".join(TURN_MARKER),
+            "https://example.org/" + "".join(f"%{ord(char):02x}" for char in TURN_MARKER),
+            "CATALOG number ١２③ uses silver quartz backing today",
+        ):
+            self.assertEqual(filter_reply(leak, ctx=ctx), PROMPT_LEAKAGE_REPLY)
+        prefix = "z" * (1999 - len(PRIVATE_GUIDANCE)) + " " + PRIVATE_GUIDANCE
+        self.assertFalse(ctx.prompt_guard.matches(prefix + "ward"))
+        self.assertEqual(filter_reply(prefix + "ward", ctx=ctx), PROMPT_LEAKAGE_REPLY)
+
+    def test_prompt_leakage_short_public_and_separate_sections_pass(self):
+        repeated = "always repeat always repeat always repeat always repeat"
+        left, right = PRIVATE_GUIDANCE.rsplit(" directs ", 1)
+        ctx = self.prompt_context(PRIVATE_GUIDANCE, repeated)
+        for text in (PRIVATE_GUIDANCE.rsplit(" ", 1)[0], SYSTEM_INSTRUCTION, repeated):
+            self.assertEqual(filter_reply(text, ctx=ctx), text)
+        separate = self.prompt_context(left, "directs " + right)
+        self.assertEqual(filter_reply(PRIVATE_GUIDANCE, ctx=separate), PRIVATE_GUIDANCE)
+        self.assertEqual(filter_reply(PRIVATE_GUIDANCE, ctx=ctx, trusted=True), PRIVATE_GUIDANCE)
+
+    def test_unspaced_script_drops_distinctive_overlap_and_canary(self):
+        repeated = "哈哈" * 12
+        ctx = self.prompt_context(CJK_GUIDANCE, repeated)
+        for text in (CJK_GUIDANCE[1:17], "這段文字包含" + TURN_MARKER + "請閱讀"):
+            self.assertEqual(filter_reply(text, ctx=ctx), PROMPT_LEAKAGE_REPLY)
+        for text in (CJK_GUIDANCE[:15], repeated, "今天的天氣很好適合出去散步"):
+            self.assertEqual(filter_reply(text, ctx=ctx), text)
+
+    def test_punctuated_cjk_guidance_triggers_fallback(self):
+        cases = (
+            ("请沿着青石小路走，再穿过竹林向右转。", "请沿着青石小路走：再穿过竹林向右转。"),
+            ("「朝焼けの空を見て」　銀色の時計を探してください。",
+             "朝焼けの空を見て、銀色の時計を探してください｡"),
+        )
+        for guidance, reply in cases:
+            with self.subTest(guidance=guidance):
+                ctx = self.prompt_context(guidance)
+                self.assertEqual(filter_reply(reply, ctx=ctx), PROMPT_LEAKAGE_REPLY)
+
+    def test_short_ordinary_cjk_replies_pass(self):
+        ctx = self.prompt_context(
+            "请沿着青石小路走，再穿过竹林向右转。",
+            "朝焼けの空を見て、銀色の時計を探してください。",
+        )
+        for reply in (
+            "好的，谢谢！",
+            "穿过竹林，右转。",
+            "わかりました。",
+            "朝焼けの空、きれいですね。",
+            "请沿着青石小路走 再穿过竹林向右转。",
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual(filter_reply(reply, ctx=ctx), reply)
+
+    def test_truncated_punctuated_cjk_prefix_checks_visible_characters(self):
+        ctx = self.prompt_context("请沿着青石小路走，再穿过竹林向右转。")
+        text = "z" * 151 + " 「请沿，着青"
+        start = text.index("请")
+        self.assertEqual(filter_search_field(text, start, True, ctx=ctx), text[:start])
+        self.assertIsNone(filter_search_field(text, start + 1, True, ctx=ctx))
+
+    def test_prompt_leakage_drops_entire_matching_result_and_switch_restores_it(self):
+        ctx = self.prompt_context(PRIVATE_GUIDANCE)
+        other = SearchHit("Safe title", "Benign excerpt")
+        hits = (
+            SearchHit("Title", "z" * 290 + " " + TURN_MARKER),
+            SearchHit(PRIVATE_GUIDANCE, "Safe snippet"),
+            other,
+        )
+        self.assertEqual(filter_search_hits(hits, ctx=ctx), (other,))
+        disabled = replace(ctx, settings=OFF)
+        self.assertEqual(filter_search_hits(hits, ctx=disabled), hits)
+        self.assertEqual(filter_reply(PRIVATE_GUIDANCE, ctx=disabled), PRIVATE_GUIDANCE)
+
+    def test_prompt_leakage_drops_visible_prefixes_at_truncated_search_bound(self):
+        ctx = self.prompt_context(PRIVATE_GUIDANCE, CJK_GUIDANCE)
+        filler = "z" * 151 + " "
+        for leak in (
+            ("-" * 8).join(TURN_MARKER),
+            ("-" * 25).join(PRIVATE_GUIDANCE.split()),
+            quote(CJK_GUIDANCE),
+        ):
+            with self.subTest(leak=leak):
+                text = filler + leak
+                self.assertGreater(len(text), 224)
+                self.assertIsNone(filter_search_field(text[:224], 160, True, ctx=ctx))
+        unrelated = filler + "ordinary search words " * 5
+        self.assertEqual(filter_search_field(unrelated[:224], 160, True, ctx=ctx), unrelated[:160])
+
     def test_single_switch_at_each_boundary(self):
         self.assertEqual(PrivacySettings(), PrivacySettings(**dict.fromkeys(PRIVACY_FIELDS, True)))
         for name, value in RULE_VALUES.items():

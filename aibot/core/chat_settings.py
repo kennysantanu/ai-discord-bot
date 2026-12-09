@@ -157,10 +157,18 @@ class PrivacySettings:
     privacy_secrets: bool = True
     privacy_crypto_wallet: bool = True
     privacy_discord_identity: bool = True
+    privacy_prompt_leakage: bool = True
 
     @property
     def enabled(self) -> bool:
         return any(getattr(self, name) for name in PRIVACY_FIELDS)
+
+    @property
+    def core_filters_enabled(self) -> bool:
+        return any(
+            getattr(self, name) for name in PRIVACY_FIELDS
+            if name != "privacy_prompt_leakage"
+        )
 
 
 PRIVACY_FIELDS = tuple(PrivacySettings.__dataclass_fields__)
@@ -1146,7 +1154,7 @@ def load_chat_settings_row(conn: sqlite3.Connection) -> ChatSettingsRow:
         "tools_enabled, tool_turn_timeout_s, web_search_timeout_s, tool_output_bytes, "
         "web_search_max_results, web_search_requests_per_minute, "
         "privacy_host_location, privacy_email, privacy_government_id, privacy_secrets, "
-        "privacy_crypto_wallet, privacy_discord_identity "
+        "privacy_crypto_wallet, privacy_discord_identity, privacy_prompt_leakage "
         "FROM chat_settings WHERE id = ?",
         (CHAT_SETTINGS_ROW_ID,),
     ).fetchone()

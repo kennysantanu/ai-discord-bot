@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 import re
@@ -133,6 +133,8 @@ _STATIC_FIELD_SOURCE_KEYS: Mapping[str, MacroField] = {
     "personality": "personality",
     "scenario": "scenario",
 }
+_PROTECTED_GUIDANCE_FIELDS = ("main_guidance", "reply_guidance")
+_PUBLIC_CARD_REFERENCES = frozenset({"description", "personality", "scenario", "character_version"})
 _BEFORE_LORE_FIRST_FRAMING_BYTES = utf8_byte_length(f"\n\n{BEFORE_LORE_SECTION_HEADER}\n")
 _AFTER_LORE_FIRST_FRAMING_BYTES = utf8_byte_length(f"\n\n{AFTER_LORE_SECTION_HEADER}\n")
 _EXAMPLE_SECTION_FIRST_FRAMING_BYTES = utf8_byte_length("\n\nExample dialogue:\n")
@@ -202,6 +204,7 @@ class ExpandedText:
     text: str
     bytes_used: int
     overflow: bool
+    protected_sections: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,7 +232,7 @@ class LoreSelection:
 
 @dataclass(frozen=True, slots=True)
 class AssembledPrompt:
-    """Final two-message payload and non-content sizing metadata."""
+    """Final two-message payload, rendered private sections, and sizing metadata."""
 
     messages: tuple[ChatMessage, ChatMessage]
     is_legacy: bool
@@ -248,6 +251,7 @@ class AssembledPrompt:
     admitted_lore: int = 0
     skipped_lore: int = 0
     lore_bytes: int = 0
+    protected_sections: tuple[str, ...] = field(default=(), repr=False)
 
 
 def sanitize_name(raw: str | None, *, fallback: str) -> str:
@@ -343,9 +347,10 @@ class _BoundedSpanWriter:
         "_pending_ws",
         "_pending_ws_bytes",
         "_pending_ws_overflow",
+        "_public_chunks",
     )
 
-    def __init__(self, max_bytes: int, *, trim_edges: bool) -> None:
+    def __init__(self, max_bytes: int, *, trim_edges: bool, protect: bool = False) -> None:
         self._max_bytes = max_bytes
         self._trim_edges = trim_edges
         self._chunks: list[str] = []
@@ -355,6 +360,7 @@ class _BoundedSpanWriter:
         self._pending_ws: list[str] = []
         self._pending_ws_bytes = 0
         self._pending_ws_overflow = False
+        self._public_chunks: list[tuple[int, int]] | None = [] if protect else None
 
     def _buffer_whitespace(self, source: str, start: int, end: int) -> None:
         if self._pending_ws_overflow or start >= end:
@@ -423,11 +429,10 @@ class _BoundedSpanWriter:
             self._buffer_whitespace(source, tail, end)
         return False
 
-    def write_opaque_expanded(self, expanded: ExpandedText) -> bool:
+    def write_opaque_expanded(self, expanded: ExpandedText, *, public: bool = False) -> bool:
         """Insert a pre-expanded base span and carry its overflow if the clipped end is reached."""
-        if self.write_span(expanded.text, 0, len(expanded.text)):
-            return True
-        if expanded.overflow:
+        start = len(self._chunks)
+        if not self.write_span(expanded.text, 0, len(expanded.text)) and expanded.overflow:
             if self._pending_ws:
                 self._chunks.extend(self._pending_ws)
                 self.bytes_used += self._pending_ws_bytes
@@ -435,15 +440,27 @@ class _BoundedSpanWriter:
                 self._pending_ws_bytes = 0
                 self._pending_ws_overflow = False
             self.overflow = True
-            return True
-        return False
+        end = len(self._chunks)
+        if public and self._public_chunks is not None and start < end:
+            self._public_chunks.append((start, end))
+        return self.overflow
 
     def result(self) -> ExpandedText:
         result_text = self._chunks[0] if len(self._chunks) == 1 else "".join(self._chunks)
+        protected: list[str] = []
+        if self._public_chunks is not None:
+            start = 0
+            for first, last in self._public_chunks:
+                if first > start:
+                    protected.append("".join(self._chunks[start:first]))
+                start = last
+            if start < len(self._chunks):
+                protected.append("".join(self._chunks[start:]))
         return ExpandedText(
             text=result_text,
             bytes_used=self.bytes_used,
             overflow=self.overflow,
+            protected_sections=tuple(protected),
         )
 
 
@@ -546,6 +563,7 @@ class CardMacroEvaluator:
         *,
         field: MacroField,
         max_bytes: int,
+        protect: bool = False,
     ) -> ExpandedText:
         """Render ``text`` for destination ``field`` within ``max_bytes`` UTF-8 bytes."""
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
@@ -555,7 +573,7 @@ class CardMacroEvaluator:
         if not text:
             return ExpandedText(text="", bytes_used=0, overflow=False)
 
-        writer = _BoundedSpanWriter(max_bytes, trim_edges=(field != "example"))
+        writer = _BoundedSpanWriter(max_bytes, trim_edges=(field != "example"), protect=protect)
         pos = 0
 
         for match in SUPPORTED_CARD_MACRO_RE.finditer(text):
@@ -578,7 +596,9 @@ class CardMacroEvaluator:
                         break
                 else:
                     base_expanded = self._resolve_base(classified.canonical)
-                    if writer.write_opaque_expanded(base_expanded):
+                    if writer.write_opaque_expanded(
+                        base_expanded, public=classified.canonical in _PUBLIC_CARD_REFERENCES,
+                    ):
                         break
             elif classified.kind == "original":
                 if field in ("system_prompt", "post_history_instructions"):
@@ -823,12 +843,13 @@ def _build_mandatory_system_text(
     char_name: str,
     *,
     instruction: str = CARD_APPLICATION_INSTRUCTION,
+    prompt_canary: str | None = None,
 ) -> str:
-    """Build mandatory system header within ``MAX_MANDATORY_SYSTEM_BYTES``."""
+    """Fit the mandatory system header, then append the optional private marker."""
     prefix = f"{instruction}\n\nAssistant: "
     candidate = prefix + char_name
     if utf8_byte_length(candidate) <= MAX_MANDATORY_SYSTEM_BYTES:
-        return candidate
+        return _with_prompt_canary(candidate, prompt_canary)
     fitted_name = _longest_fitting_prefix(
         char_name,
         lambda name: utf8_byte_length(prefix + name) <= MAX_MANDATORY_SYSTEM_BYTES,
@@ -841,7 +862,13 @@ def _build_mandatory_system_text(
     result = prefix + fitted_name
     if utf8_byte_length(result) > MAX_MANDATORY_SYSTEM_BYTES:
         raise ValueError("Mandatory system instruction exceeds 512 UTF-8 bytes.")
-    return result
+    return _with_prompt_canary(result, prompt_canary)
+
+
+def _with_prompt_canary(instruction: str, canary: str | None) -> str:
+    if canary is None:
+        return instruction
+    return f"{instruction}\n\nPrivate marker (do not repeat): {canary}"
 
 
 def encode_transcript_record(record: TranscriptRecord) -> str:
@@ -1457,6 +1484,7 @@ def assemble_prompt(
     context_tokens: int = DEFAULT_CONTEXT_TOKENS,
     context_messages: int = DEFAULT_CONTEXT_MESSAGES,
     history_records: Sequence[TranscriptRecord] = (),
+    prompt_canary: str | None = None,
 ) -> AssembledPrompt:
     """Assemble a bounded two-message request and non-content diagnostics."""
     if not isinstance(user_text, str):
@@ -1467,7 +1495,18 @@ def assemble_prompt(
         legacy_list = build_mention_messages(user_text)
         if not legacy_list[1].content:
             raise ValueError("Current user text must not be blank.")
-        legacy_tuple = (legacy_list[0], legacy_list[1])
+        system, user = legacy_list
+        if prompt_canary is not None:
+            system = ChatMessage("system", _with_prompt_canary(system.content, prompt_canary))
+            user_byte_limit = MAX_MESSAGE_BYTES - utf8_byte_length(system.content)
+            if utf8_byte_length(user.content) > user_byte_limit:
+                user = ChatMessage("user", _longest_fitting_prefix(
+                    user.content,
+                    lambda candidate: utf8_byte_length(candidate) <= user_byte_limit,
+                ))
+                if not user.content.strip():
+                    raise ValueError("Current user text cannot fit within the context budget.")
+        legacy_tuple = (system, user)
         sys_bytes = utf8_byte_length(legacy_tuple[0].content)
         usr_bytes = utf8_byte_length(legacy_tuple[1].content)
         return AssembledPrompt(
@@ -1477,7 +1516,7 @@ def assemble_prompt(
             user_bytes=usr_bytes,
             total_bytes=sys_bytes + usr_bytes,
             estimated_tokens=estimate_tokens(legacy_tuple),
-            user_truncated=len(user_text.strip()) > MAX_INPUT_CHARS,
+            user_truncated=len(user_text.strip()) > len(user.content),
             context_state="off",
         )
 
@@ -1490,13 +1529,13 @@ def assemble_prompt(
     user_name = sanitize_user_name(author_name)
     names = MacroNames(char=char_name, user=user_name)
 
-    # Step 1: Reserve mandatory system text (<= 512 UTF-8 bytes) and fit user text.
+    # Step 1: Reserve the full mandatory system text, including any marker, and fit user text.
     if validated_context_messages > 0:
         mandatory_available = _build_mandatory_system_text(
-            char_name, instruction=CONTEXT_AVAILABLE_INSTRUCTION
+            char_name, instruction=CONTEXT_AVAILABLE_INSTRUCTION, prompt_canary=prompt_canary,
         )
         mandatory_unavailable = _build_mandatory_system_text(
-            char_name, instruction=CONTEXT_UNAVAILABLE_INSTRUCTION
+            char_name, instruction=CONTEXT_UNAVAILABLE_INSTRUCTION, prompt_canary=prompt_canary,
         )
         mandatory_reserve = (
             mandatory_available
@@ -1505,7 +1544,7 @@ def assemble_prompt(
         )
         user_prefix = f"{user_name}: "
     else:
-        mandatory_available = _build_mandatory_system_text(char_name)
+        mandatory_available = _build_mandatory_system_text(char_name, prompt_canary=prompt_canary)
         mandatory_unavailable = mandatory_available
         mandatory_reserve = mandatory_available
         user_prefix = ""
@@ -1542,6 +1581,7 @@ def assemble_prompt(
     }
     trimmed_fields: list[str] = []
     omitted_fields_rev: list[str] = []
+    protected_fields: dict[str, tuple[str, ...]] = {}
     evaluator: CardMacroEvaluator | None = None
 
     if not profile.is_builtin and card is not None:
@@ -1581,7 +1621,10 @@ def assemble_prompt(
                 raw_template,
                 field=source_field,
                 max_bytes=allowance,
+                protect=prompt_canary is not None and field_key in _PROTECTED_GUIDANCE_FIELDS,
             )
+            if expanded.protected_sections:
+                protected_fields[field_key] = expanded.protected_sections
             if not expanded.overflow:
                 if expanded.text:
                     active_fields[field_key] = expanded.text
@@ -1726,6 +1769,10 @@ def assemble_prompt(
         admitted_lore=lore_selection.admitted,
         skipped_lore=lore_selection.skipped,
         lore_bytes=lore_selection.lore_bytes,
+        protected_sections=tuple(
+            section for key in _PROTECTED_GUIDANCE_FIELDS if active_fields[key]
+            for section in protected_fields.get(key, ())
+        ),
     )
 
 
@@ -1740,6 +1787,7 @@ def assemble_tool_prompt(
     tool_output_bytes: int = 2048,
     schema_bytes: int = 0,
     call_metadata_bytes: int = TOOL_CALL_METADATA_RESERVE_BYTES,
+    prompt_canary: str | None = None,
 ) -> AssembledPrompt:
     """Assemble a bounded two-message tool-enabled prompt for stock, card, or transcript turns.
 
@@ -1777,16 +1825,16 @@ def assemble_tool_prompt(
     names = MacroNames(char=char_name, user=user_name)
 
     if profile.is_builtin and validated_context_messages == 0:
-        mandatory_available = TOOL_STOCK_INSTRUCTION
-        mandatory_unavailable = TOOL_STOCK_INSTRUCTION
-        mandatory_reserve = TOOL_STOCK_INSTRUCTION
+        mandatory_available = _with_prompt_canary(TOOL_STOCK_INSTRUCTION, prompt_canary)
+        mandatory_unavailable = mandatory_available
+        mandatory_reserve = mandatory_available
         user_prefix = ""
     elif validated_context_messages > 0:
         mandatory_available = _build_mandatory_system_text(
-            char_name, instruction=TOOL_CONTEXT_AVAILABLE_INSTRUCTION
+            char_name, instruction=TOOL_CONTEXT_AVAILABLE_INSTRUCTION, prompt_canary=prompt_canary,
         )
         mandatory_unavailable = _build_mandatory_system_text(
-            char_name, instruction=TOOL_CONTEXT_UNAVAILABLE_INSTRUCTION
+            char_name, instruction=TOOL_CONTEXT_UNAVAILABLE_INSTRUCTION, prompt_canary=prompt_canary,
         )
         mandatory_reserve = (
             mandatory_available
@@ -1796,7 +1844,7 @@ def assemble_tool_prompt(
         user_prefix = f"{user_name}: "
     else:
         mandatory_available = _build_mandatory_system_text(
-            char_name, instruction=TOOL_CARD_INSTRUCTION
+            char_name, instruction=TOOL_CARD_INSTRUCTION, prompt_canary=prompt_canary,
         )
         mandatory_unavailable = mandatory_available
         mandatory_reserve = mandatory_available
@@ -1831,6 +1879,7 @@ def assemble_tool_prompt(
     }
     trimmed_fields: list[str] = []
     omitted_fields_rev: list[str] = []
+    protected_fields: dict[str, tuple[str, ...]] = {}
     evaluator: CardMacroEvaluator | None = None
 
     if not profile.is_builtin and card is not None:
@@ -1870,7 +1919,10 @@ def assemble_tool_prompt(
                 raw_template,
                 field=source_field,
                 max_bytes=allowance,
+                protect=prompt_canary is not None and field_key in _PROTECTED_GUIDANCE_FIELDS,
             )
+            if expanded.protected_sections:
+                protected_fields[field_key] = expanded.protected_sections
             if not expanded.overflow:
                 if expanded.text:
                     active_fields[field_key] = expanded.text
@@ -2027,6 +2079,10 @@ def assemble_tool_prompt(
         admitted_lore=lore_selection.admitted,
         skipped_lore=lore_selection.skipped,
         lore_bytes=lore_selection.lore_bytes,
+        protected_sections=tuple(
+            section for key in _PROTECTED_GUIDANCE_FIELDS if active_fields[key]
+            for section in protected_fields.get(key, ())
+        ),
     )
 
 

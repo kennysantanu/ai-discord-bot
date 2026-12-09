@@ -531,10 +531,10 @@ class TestChatPanel(_ChatPanelFixture):
                 self.assertEqual(msg.reply.call_args.kwargs["allowed_mentions"].to_dict(), {"parse": []})
                 self.assertFalse(msg.reply.call_args.kwargs["mention_author"])
                 self.assertEqual(calls[1][0], "https://provider.example/v1/chat/completions")
-                self.assertEqual(calls[1][1]["json"]["messages"], [
-                    {"role": "system", "content": SYSTEM_INSTRUCTION},
-                    {"role": "user", "content": "current question <@123> <#456> <@&789>"},
-                ])
+                system, user = calls[1][1]["json"]["messages"]
+                self.assertEqual(system["role"], "system")
+                self.assertRegex(system["content"], rf"^{re.escape(SYSTEM_INSTRUCTION)}\n\n.*[0-9a-f]{{32}}$")
+                self.assertEqual(user, {"role": "user", "content": "current question <@123> <#456> <@&789>"})
                 self.assertEqual(calls[1][1]["headers"]["Authorization"], "Bearer fixture-only-key")
                 await bot.on_message(message(user=2, channel=12, parent=10))
                 self.assertEqual(len(calls), 2)
@@ -1462,7 +1462,8 @@ class TestChatPanel(_ChatPanelFixture):
                 await chat.handle(m_seed_1, 99)
                 self.assertEqual(len(calls), 2)
                 m_seed_1.reply.assert_awaited_once()
-                self.assertEqual(calls[-1][1]["json"]["messages"][0]["content"], SYSTEM_INSTRUCTION)
+                self.assertRegex(calls[-1][1]["json"]["messages"][0]["content"],
+                                 rf"^{re.escape(SYSTEM_INSTRUCTION)}\n\n.*[0-9a-f]{{32}}$")
 
                 # Edit seed via real edit form to SEED_OLD_MARKER -> zero outbound calls, same selected ID.
                 rev = load_chat_settings_row(self.conn).revision
@@ -2095,6 +2096,31 @@ class TestChatToolsPanel(_ChatPanelFixture):
             [{"after": True, "before": False, "channel_id": "10", "guild_id": "7", "tool_name": "web_search"}],
         )
 
+    async def test_prompt_leakage_effective_badge_describes_enabled_paths(self) -> None:
+        self._seed_guild_and_channels()
+        self.assertEqual((await self.save_provider()).status_code, 303)
+        app = create_app(replace(self.config, searxng_origin="http://search.example"), self.conn)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", cookies=self.client.cookies,
+        ) as client:
+            reply_only = await client.get("/chat")
+            self.assertEqual(reply_only.status_code, 200)
+            self.assertIn(
+                'data-privacy-effective="privacy_prompt_leakage">Effective: replies</span>',
+                reply_only.text,
+            )
+            response = await client.post(
+                "/chat/tools",
+                data=self._tools_form(tools_enabled="on", **{"channel_tool:10:web_search": "on"}),
+            )
+            self.assertEqual(response.status_code, 303)
+            reply_and_search = await client.get("/chat")
+            self.assertEqual(reply_and_search.status_code, 200)
+            self.assertIn(
+                'data-privacy-effective="privacy_prompt_leakage">Effective: replies and search</span>',
+                reply_and_search.text,
+            )
+
     async def test_channels_remove_explicitly_clears_tools_records_audit_and_reallow_starts_off(self) -> None:
         self._seed_guild_and_channels((("10", "general"),))
         r_enable = await self.client.post(
@@ -2346,17 +2372,38 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
         self.assertIn('aria-describedby="privacy_host_location-help privacy_host_location-warning"', html)
         self.assertIn("Search engines can still infer", html)
         self.assertIn("Effective: off", html)
+        warning_text = (
+            "We recommend keeping this guard on. Turning it off can expose private instructions "
+            "or character configuration."
+        )
+        warning = html.index('class="help chat-privacy-warning" id="privacy_prompt_leakage-warning"')
+        self.assertLess(html.index('name="privacy_prompt_leakage" value="off"'), warning)
+        self.assertLess(warning, html.index('data-privacy-saved="privacy_prompt_leakage"'))
+        self.assertRegex(
+            html,
+            r'<fieldset class="field" aria-describedby="privacy_prompt_leakage-help privacy_prompt_leakage-warning">\s*'
+            r'<legend>Prompt leakage</legend>',
+        )
+        self.assertIn(warning_text, html)
+        self.assertEqual(form["privacy_prompt_leakage"], "on")
+        self.assertIn('data-privacy-saved="privacy_prompt_leakage">Saved: on', html)
+        self.assertIn(
+            'data-privacy-effective="privacy_prompt_leakage">Effective: off (generated replies disabled)',
+            html,
+        )
 
         before = load_chat_settings_row(self.conn)
         self.assertEqual(await self.save_status(form), 303)
         self.assertEqual(load_chat_settings_row(self.conn), before)
         self.assertEqual(self.privacy_audit(), [])
-        self.assertEqual(await self.save_status(dict(form, privacy_host_location="off", privacy_email="off")), 303)
+        changed = dict(form, privacy_host_location="off", privacy_email="off", privacy_prompt_leakage="off")
+        self.assertEqual(await self.save_status(changed), 303)
         saved = load_chat_settings_row(self.conn)
         self.assertEqual(saved.revision, before.revision + 1)
         self.assertNotEqual(saved.updated_at, before.updated_at)
         self.assertFalse(saved.privacy.privacy_host_location)
         self.assertFalse(saved.privacy.privacy_email)
+        self.assertFalse(saved.privacy.privacy_prompt_leakage)
         audit, = self.privacy_audit()
         self.assertEqual((audit["actor"], audit["target"]), ("admin", "chat_settings"))
         self.assertEqual(json.loads(audit["change_json"]), {
@@ -2364,12 +2411,16 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
             "changed_fields": {
                 "privacy_host_location": {"before": True, "after": False},
                 "privacy_email": {"before": True, "after": False},
+                "privacy_prompt_leakage": {"before": True, "after": False},
             },
         })
 
         html, rendered = await self.rendered_form()
         self.assertIn("Search engines can still infer", html)
         self.assertEqual(rendered["privacy_host_location"], "off")
+        self.assertEqual(rendered["privacy_prompt_leakage"], "off")
+        self.assertIn(warning_text, html)
+        self.assertIn('data-privacy-saved="privacy_prompt_leakage">Saved: off', html)
         self.assertEqual(await self.save_status(rendered), 303)
         self.assertEqual(load_chat_settings_row(self.conn), saved)
         self.assertEqual(len(self.privacy_audit()), 1)
@@ -2395,17 +2446,19 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
             response = await anon.post("/chat/privacy", data=form)
             self.assertEqual(response.status_code, 303)
             self.assertNotEqual(response.headers["location"], "/chat")
-        self.assertEqual(await self.save_status(dict(form, csrf_token="invalid")), 403)
+        self.assertEqual(
+            await self.save_status(dict(form, csrf_token="invalid", privacy_prompt_leakage="off")), 403,
+        )
         missing = dict(form)
-        missing.pop("privacy_email")
+        missing.pop("privacy_prompt_leakage")
         for candidate in (
             missing,
             dict(form, revision="-1"),
             dict(form, revision=str(2**63)),
             dict(form, revision=" 0"),
-            dict(form, privacy_email="On"),
+            dict(form, privacy_prompt_leakage="On"),
             dict(form, extra="on"),
-            [*form.items(), ("privacy_email", "off")],
+            [*form.items(), ("privacy_prompt_leakage", "off")],
             [*form.items(), ("revision", form["revision"])],
             [*form.items(), ("csrf_token", self.csrf)],
         ):
@@ -2418,7 +2471,7 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
     async def test_concurrent_changed_saves_and_stale_noop_use_cas(self):
         _, form = await self.rendered_form()
         statuses = await asyncio.gather(
-            self.save_status(dict(form, privacy_email="off")),
+            self.save_status(dict(form, privacy_prompt_leakage="off")),
             self.save_status(dict(form, privacy_secrets="off")),
         )
         self.assertEqual(sorted(statuses), [303, 409])

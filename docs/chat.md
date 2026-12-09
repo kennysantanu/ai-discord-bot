@@ -360,9 +360,10 @@ input-token limit of `context_tokens - 1024` (reserving `512` output tokens and
 messages, leaving `context_tokens - 1048` estimated content tokens across both
 messages). For bounded requests, the bot reserves the mandatory fixed system
 text (application instruction, context state guidance, and sanitized assistant
-name, up to `512` UTF-8 bytes) and the current user text (first capped at 4,000
-Unicode code points, prefixed with `DisplayName: ` when **Recent channel
-context** is above `0`, and trimmed if needed to fit). For a character card, it expands supported card macros inside active card
+name, up to `512` UTF-8 bytes), the optional private marker, and the current user
+text (first capped at 4,000 Unicode code points, prefixed with `DisplayName: `
+when **Recent channel context** is above `0`, and trimmed if needed to fit).
+For a character card, it expands supported card macros inside active card
 fields, active lore content, and example turn content only (never in Discord
 text, names, or mandatory instructions): `{{char}}` and `{{user}}` (sanitized
 names), six pre-fit field references (`{{description}}`, `{{personality}}`,
@@ -548,11 +549,30 @@ tokens, crypto wallet addresses, and Discord IDs and mentions. To disable a
 filter, open **Chat → Privacy filters**, select **Off**, and save. The next
 eligible turn uses the saved settings.
 
-The filters check outgoing Web search queries, search result text, and generated
-replies. With any filter on, the baseline search guard strips recognized
+These six filters check outgoing Web search queries, search result text, and generated
+replies. With any of the six on, the baseline search guard strips recognized
 SearXNG selectors, including `!g`, before the privacy check. With all six
 filters off, SearXNG query cleanup runs in the search client and the follow-up
 request to the model keeps the original tool call arguments.
+
+Migration 014 turns on **Prompt leakage** for existing and new installations.
+It blocks matching Web search queries, drops matching search results, and
+replaces matching generated replies with a fixed message. To disable it, select
+**Off** for **Prompt leakage** in **Chat → Privacy filters** and save.
+
+Use card field macros such as `{{description}}`, `{{personality}}`, or
+`{{scenario}}` to reference lore in `system_prompt` or
+`post_history_instructions`. Pasting lore directly into either field makes it
+protected guidance. A verbatim catchphrase triggers the fallback by design when
+it repeats an eight-token span of guidance with at least five distinct
+non-stopwords.
+
+The filter can miss words broken by separators, paraphrases or translations,
+matches split into chunks of seven tokens or fewer, matches split across a
+search result's title and snippet, and canaries written with Cyrillic
+lookalikes. Stateful gateway sessions retain canaries from earlier turns. The
+filter checks the current turn's canary and still checks protected text in
+those sessions.
 
 Search engines can still infer the host's approximate location from its
 connection. To protect known host or search egress addresses, set

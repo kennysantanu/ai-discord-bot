@@ -505,6 +505,29 @@ class TestMigrate(unittest.TestCase):
         finally:
             fresh.close()
 
+    def test_prompt_leakage_migration_preserves_existing_privacy_settings(self) -> None:
+        with default_migrations_dir() as packaged:
+            prompt_migration = next(packaged.glob("*_chat_prompt_leakage.sql"))
+            prompt_version = int(prompt_migration.name.split("_", 1)[0])
+            latest = latest_migration_version(packaged)
+        pre_prompt_leakage = self._copy_migrations_up_to(
+            self.tmp / "before_prompt_leakage", prompt_version - 1,
+        )
+        self.assertEqual(migrate(self.conn, pre_prompt_leakage), list(range(1, prompt_version)))
+        self.conn.execute(
+            "UPDATE chat_settings SET privacy_host_location = 0, privacy_discord_identity = 0, "
+            "revision = 17, updated_at = '2026-01-01T00:00:00+00:00' WHERE id = 1"
+        )
+        before = dict(self.conn.execute("SELECT * FROM chat_settings").fetchone())
+        self.assertEqual(migrate(self.conn), list(range(prompt_version, latest + 1)))
+        after = dict(self.conn.execute("SELECT * FROM chat_settings").fetchone())
+        self.assertEqual({key: after[key] for key in before}, before)
+        self.assertEqual(after["privacy_prompt_leakage"], 1)
+
+        self.conn.execute("UPDATE chat_settings SET privacy_prompt_leakage = 0 WHERE id = 1")
+        self.assertEqual(migrate(self.conn), [])
+        self.assertFalse(load_chat_settings_row(self.conn).privacy.privacy_prompt_leakage)
+
     def test_migration_010_fresh_and_upgrade_009_null_and_numeric_defaults(self) -> None:
         from datetime import datetime
         from aibot.core.character_cards import (

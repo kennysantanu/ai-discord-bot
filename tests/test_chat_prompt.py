@@ -36,7 +36,9 @@ from aibot.core.chat_prompt import (
     _system_byte_limit,
     aggregate_content_bytes,
     assemble_prompt,
+    assemble_tool_prompt,
     build_messages,
+    compute_tool_reserve_tokens,
     effective_content_byte_ceiling,
     encode_transcript_record,
     estimate_tokens,
@@ -134,6 +136,90 @@ def _settings_row(
         default_character_id=default_character_id,
         context_tokens=context_tokens,
     )
+
+
+class TestPromptLeakageAssembly(unittest.TestCase):
+    def test_marker_preserves_assistant_name_with_context(self):
+        canary = "0123456789abcdef" * 2
+        history = (TranscriptRecord(source="member", speaker="River", text="Earlier question"),)
+        for name in ("A" * 64, "星空図書館の司書"):
+            card = _make_card_record(name=name)
+            profile = ResolvedProfile(False, card, card.id, "default", False)
+            for assemble, options in (
+                (assemble_prompt, {}),
+                (assemble_tool_prompt, {"tool_output_bytes": 256}),
+            ):
+                with self.subTest(assembler=assemble.__name__, name=name):
+                    kwargs = dict(
+                        profile=profile, user_text="Current question", author_name="River",
+                        context_tokens=MIN_CONTEXT_TOKENS, context_messages=1,
+                        history_records=history, **options,
+                    )
+                    unguarded = assemble(**kwargs)
+                    guarded = assemble(**kwargs, prompt_canary=canary)
+                    self.assertEqual(guarded.context_state, "available")
+                    self.assertIn(f"Assistant: {name}", unguarded.messages[0].content.splitlines())
+                    assistant_line = next(
+                        line for line in guarded.messages[0].content.splitlines()
+                        if line.startswith("Assistant: ")
+                    )
+                    self.assertEqual(assistant_line, f"Assistant: {name}")
+                    self.assertIn(
+                        f"\n\n{assistant_line}\n\nPrivate marker (do not repeat): {canary}",
+                        guarded.messages[0].content,
+                    )
+
+    def test_rendered_private_sections_contain_only_expanded_and_fitted_guidance(self):
+        canary = "0123456789abcdef" * 2
+        omitted = "granite tides guide distant vessels between dormant islands"
+        card = _make_card_record(
+            description="Description intended for roleplay.",
+            system_prompt="Speak to {{user}}.",
+            post_history_instructions="Begin by greeting {{user}}. " + "cedar " * 400 + omitted,
+        )
+        profile = ResolvedProfile(False, card, card.id, "default", False)
+        for assemble, options in (
+            (assemble_prompt, {}),
+            (assemble_tool_prompt, {"tool_output_bytes": 256}),
+        ):
+            with self.subTest(assembler=assemble.__name__):
+                assembled = assemble(
+                    profile=profile, user_text="Current public text", author_name="River",
+                    context_tokens=MIN_CONTEXT_TOKENS, prompt_canary=canary, **options,
+                )
+                self.assertIn(canary, assembled.messages[0].content)
+                self.assertNotIn(canary, assembled.messages[1].content)
+                main, reply = assembled.protected_sections
+                self.assertEqual(main, "Speak to River.")
+                self.assertIn(f"System guidance:\n{main}", assembled.messages[0].content)
+                self.assertNotIn(omitted, reply)
+                self.assertTrue(reply.startswith("Begin by greeting River."))
+                self.assertIn(f"Reply guidance:\n{reply}", assembled.messages[0].content)
+                reserve = compute_tool_reserve_tokens(
+                    tool_output_bytes=256, schema_bytes=0,
+                ) if options else 0
+                self.assertLessEqual(assembled.estimated_tokens + INPUT_TOKEN_RESERVE + reserve,
+                                     MIN_CONTEXT_TOKENS)
+
+    def test_guarded_stock_prompt_reserves_marker_space_within_legacy_wire_budget(self):
+        profile = ResolvedProfile(True, None, None, "builtin", False)
+        canary = "0123456789abcdef" * 2
+        text = "雪" * 4001
+        guarded = assemble_prompt(
+            profile=profile, user_text=text, context_tokens=MIN_CONTEXT_TOKENS, context_messages=0,
+            prompt_canary=canary,
+        )
+        system, user = guarded.messages
+        self.assertTrue(guarded.is_legacy)
+        self.assertTrue(guarded.user_truncated)
+        self.assertIn(canary, system.content)
+        self.assertEqual(guarded.protected_sections, ())
+        self.assertLessEqual(guarded.total_bytes, MAX_MESSAGE_BYTES)
+        self.assertEqual(user.content, "雪" * 4000)
+        unguarded = assemble_prompt(
+            profile=profile, user_text=text, context_tokens=MIN_CONTEXT_TOKENS, context_messages=0,
+        )
+        self.assertEqual(unguarded.messages, (ChatMessage("system", SYSTEM_INSTRUCTION), user))
 
 
 class TestSanitizationAndMacros(unittest.TestCase):
