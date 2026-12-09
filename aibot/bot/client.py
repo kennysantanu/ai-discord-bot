@@ -252,13 +252,16 @@ class AIBot(_BotBase):
 
         from aibot.bot.chat import MentionChat
         from aibot.core.chat_provider import ChatProvider
+        from aibot.core.searxng import SearxngClient
 
         self.chat_provider = ChatProvider(config)
+        self.searxng_client = SearxngClient(config.searxng_origin)
         self.mention_chat = MentionChat(
             config,
             conn,
             self.chat_provider,
             message_content_enabled=self.message_content_enabled,
+            search_client=self.searxng_client,
         )
 
         from aibot.bot.reconcile import default_capabilities
@@ -336,8 +339,13 @@ class AIBot(_BotBase):
             await self.mention_chat.handle(message, self.user.id)
 
     async def close(self) -> None:
-        await self.chat_provider.close()
-        await super().close()
+        try:
+            await self.searxng_client.close()
+        finally:
+            try:
+                await self.chat_provider.close()
+            finally:
+                await super().close()
 
     async def setup_hook(self) -> None:
         """Run migrations, seed features, purge global commands, and reconcile once."""

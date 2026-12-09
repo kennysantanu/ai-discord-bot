@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import re
 import sqlite3
@@ -15,22 +15,39 @@ import discord
 from aibot.core.channels import channel_allowed
 from aibot.core.chat_prompt import (
     ResolvedProfile,
+    ToolPromptBudgetError,
     TranscriptRecord,
     assemble_prompt,
+    assemble_tool_prompt,
     is_factory_prompt_definition,
     resolve_profile,
     sanitize_char_name,
     sanitize_user_name,
 )
-from aibot.core.chat_provider import ChatProviderError
+from aibot.core.chat_provider import (
+    ChatProviderError,
+    DEFAULT_MAX_TOKENS,
+    MAX_TOOL_WIRE_BYTES,
+    serialize_tool_request_bytes,
+)
 from aibot.core.chat_settings import (
     capture_mention_snapshot,
+    check_tool_turn_freshness,
     get_chat_settings_revision,
     load_runtime_chat_settings,
+)
+from aibot.core.chat_tools import (
+    TOOL_MAX_CALLS,
+    ToolSpec,
+    build_runtime_tool_registry,
+    has_valid_tool_timeout_budget,
+    measure_tool_schema_bytes,
+    run_tool_turn,
 )
 from aibot.core.config import Config
 from aibot.core.db import read_transaction
 from aibot.core.logging import get_logger
+from aibot.core.searxng import SearxngClient
 
 logger = get_logger(__name__)
 FAILURE_REPLY = "Chat is temporarily unavailable."
@@ -287,6 +304,9 @@ class MentionChat:
         cooldowns: MentionCooldowns | None = None,
         message_content_enabled: bool = True,
         history_timeout: float = HISTORY_FETCH_TIMEOUT_SECONDS,
+        search_client: SearxngClient | None = None,
+        tool_registry: Mapping[str, ToolSpec] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.config = config
         self.conn = conn
@@ -294,7 +314,15 @@ class MentionChat:
         self.cooldowns = cooldowns if cooldowns is not None else MentionCooldowns()
         self.message_content_enabled = bool(message_content_enabled)
         self.history_timeout = history_timeout
+        self.search_client = search_client
+        self._explicit_tool_registry = tool_registry
+        self.clock = clock
         self._inflight_keys: set[tuple[int, int]] = set()
+
+    def _active_tool_registry(self) -> Mapping[str, ToolSpec]:
+        if self._explicit_tool_registry is not None:
+            return self._explicit_tool_registry
+        return build_runtime_tool_registry(self.search_client)
 
     def eligible(self, message: Any) -> bool:
         guild_id = getattr(getattr(message, "guild", None), "id", None)
@@ -446,6 +474,7 @@ class MentionChat:
         try:
             reply = row.fallback_reply
             read_history_denied = False
+            tool_turn_freshness: Callable[[], bool] | None = None
             if row.enabled:
                 profile = resolve_profile(
                     row,
@@ -496,31 +525,40 @@ class MentionChat:
                             return
 
                 try:
-                    assembled = assemble_prompt(
-                        profile=prompt_profile,
-                        user_text=text,
-                        author_name=author_name,
-                        context_tokens=row.context_tokens,
-                        context_messages=row.context_messages,
-                        history_records=history_records,
-                    )
-                    if row.context_messages > 0 and history_fetch_ok:
-                        if not history_records:
-                            logger.debug(
-                                "channel_context_unavailable",
-                                extra={
-                                    "category": "channel_context_unavailable",
-                                    "reason": "empty_window",
-                                },
+                    available_specs: tuple[ToolSpec, ...] = ()
+                    if (
+                        row.tools_enabled
+                        and snapshot.enabled_tools
+                        and hasattr(self.provider, "complete_turn")
+                        and has_valid_tool_timeout_budget(
+                            row.tool_turn_timeout_s,
+                            row.web_search_timeout_s,
+                        )
+                    ):
+                        runtime_registry = self._active_tool_registry()
+                        available_specs = tuple(
+                            runtime_registry[name]
+                            for name in snapshot.enabled_tools
+                            if name in runtime_registry and runtime_registry[name].handler is not None
+                        )
+
+                    assembled_tool = None
+                    if available_specs:
+                        schema_bytes = measure_tool_schema_bytes(available_specs)
+                        try:
+                            assembled_tool = assemble_tool_prompt(
+                                profile=prompt_profile,
+                                user_text=text,
+                                author_name=author_name,
+                                context_tokens=row.context_tokens,
+                                context_messages=row.context_messages,
+                                history_records=history_records,
+                                tool_output_bytes=row.tool_output_bytes,
+                                schema_bytes=schema_bytes,
                             )
-                        elif assembled.admitted_history == 0:
-                            logger.debug(
-                                "channel_context_unavailable",
-                                extra={
-                                    "category": "channel_context_unavailable",
-                                    "reason": "history_budget",
-                                },
-                            )
+                        except ToolPromptBudgetError:
+                            assembled_tool = None
+
                     settings = load_runtime_chat_settings(
                         self.conn, key_file=self.config.chat_key_file
                     )
@@ -530,35 +568,139 @@ class MentionChat:
                         or not self._current_and_eligible(message, row.revision)
                     ):
                         return
-                    logger.debug(
-                        "chat prompt assembled",
-                        extra={
-                            "is_legacy": assembled.is_legacy,
-                            "context_state": assembled.context_state,
-                            "admitted_history": assembled.admitted_history,
-                            "skipped_history": assembled.skipped_history,
-                            "system_bytes": assembled.system_bytes,
-                            "user_bytes": assembled.user_bytes,
-                            "total_bytes": assembled.total_bytes,
-                            "estimated_tokens": assembled.estimated_tokens,
-                            "trimmed_fields": list(assembled.trimmed_fields),
-                            "omitted_fields": list(assembled.omitted_fields),
-                            "admitted_examples": assembled.admitted_examples,
-                            "skipped_examples": assembled.skipped_examples,
-                            "admitted_lore": assembled.admitted_lore,
-                            "skipped_lore": assembled.skipped_lore,
-                            "lore_bytes": assembled.lore_bytes,
-                            "user_truncated": assembled.user_truncated,
-                        },
-                    )
+
+                    if assembled_tool is not None and available_specs:
+                        try:
+                            r1_wire = serialize_tool_request_bytes(
+                                settings.model,
+                                assembled_tool.messages,
+                                tools=[spec.to_provider_tool() for spec in available_specs],
+                                max_tokens=DEFAULT_MAX_TOKENS,
+                                max_tool_calls=TOOL_MAX_CALLS,
+                            )
+                            if len(r1_wire) > MAX_TOOL_WIRE_BYTES:
+                                assembled_tool = None
+                        except ChatProviderError:
+                            assembled_tool = None
+
                     session_id = build_mention_session_id(guild_id, channel_id, author.id)
-                    reply = await self.provider.complete(
-                        settings.base_url,
-                        settings.model,
-                        settings.api_key,
-                        list(assembled.messages),
-                        session_id=session_id,
-                    )
+
+                    if assembled_tool is not None and available_specs:
+                        if row.context_messages > 0 and history_fetch_ok:
+                            if not history_records:
+                                logger.debug(
+                                    "channel_context_unavailable",
+                                    extra={
+                                        "category": "channel_context_unavailable",
+                                        "reason": "empty_window",
+                                    },
+                                )
+                            elif assembled_tool.admitted_history == 0:
+                                logger.debug(
+                                    "channel_context_unavailable",
+                                    extra={
+                                        "category": "channel_context_unavailable",
+                                        "reason": "history_budget",
+                                    },
+                                )
+                        advertised_names = tuple(spec.name for spec in available_specs)
+
+                        def _is_tool_fresh() -> bool:
+                            return check_tool_turn_freshness(
+                                self.conn,
+                                expected_revision=row.revision,
+                                guild_id=guild_id,
+                                channel_id=channel_id,
+                                parent_id=parent_id,
+                                required_tools=advertised_names,
+                            )
+
+                        tool_turn_freshness = _is_tool_fresh
+                        outcome = await run_tool_turn(
+                            provider=self.provider,
+                            base_url=settings.base_url,
+                            model=settings.model,
+                            api_key=settings.api_key,
+                            session_id=session_id,
+                            messages=assembled_tool.messages,
+                            advertised_specs=available_specs,
+                            context_tokens=row.context_tokens,
+                            tool_turn_timeout_s=row.tool_turn_timeout_s,
+                            web_search_timeout_s=row.web_search_timeout_s,
+                            tool_output_bytes=row.tool_output_bytes,
+                            web_search_max_results=row.web_search_max_results,
+                            web_search_requests_per_minute=row.web_search_requests_per_minute,
+                            is_fresh=_is_tool_fresh,
+                            clock=self.clock,
+                        )
+                        if outcome.suppressed:
+                            return
+                        if outcome.failed or outcome.reply is None:
+                            logger.warning(
+                                "chat request failed",
+                                extra={"category": outcome.failure_category or "request_failed"},
+                            )
+                            reply = FAILURE_REPLY
+                        else:
+                            reply = outcome.reply
+                    else:
+                        assembled = assemble_prompt(
+                            profile=prompt_profile,
+                            user_text=text,
+                            author_name=author_name,
+                            context_tokens=row.context_tokens,
+                            context_messages=row.context_messages,
+                            history_records=history_records,
+                        )
+                        if row.context_messages > 0 and history_fetch_ok:
+                            if not history_records:
+                                logger.debug(
+                                    "channel_context_unavailable",
+                                    extra={
+                                        "category": "channel_context_unavailable",
+                                        "reason": "empty_window",
+                                    },
+                                )
+                            elif assembled.admitted_history == 0:
+                                logger.debug(
+                                    "channel_context_unavailable",
+                                    extra={
+                                        "category": "channel_context_unavailable",
+                                        "reason": "history_budget",
+                                    },
+                                )
+                        if not self._current_and_eligible(message, row.revision):
+                            return
+                        logger.debug(
+                            "chat prompt assembled",
+                            extra={
+                                "is_legacy": assembled.is_legacy,
+                                "context_state": assembled.context_state,
+                                "admitted_history": assembled.admitted_history,
+                                "skipped_history": assembled.skipped_history,
+                                "system_bytes": assembled.system_bytes,
+                                "user_bytes": assembled.user_bytes,
+                                "total_bytes": assembled.total_bytes,
+                                "estimated_tokens": assembled.estimated_tokens,
+                                "trimmed_fields": list(assembled.trimmed_fields),
+                                "omitted_fields": list(assembled.omitted_fields),
+                                "admitted_examples": assembled.admitted_examples,
+                                "skipped_examples": assembled.skipped_examples,
+                                "admitted_lore": assembled.admitted_lore,
+                                "skipped_lore": assembled.skipped_lore,
+                                "lore_bytes": assembled.lore_bytes,
+                                "user_truncated": assembled.user_truncated,
+                            },
+                        )
+                        reply = await self.provider.complete(
+                            settings.base_url,
+                            settings.model,
+                            settings.api_key,
+                            list(assembled.messages),
+                            session_id=session_id,
+                        )
+                except asyncio.CancelledError:
+                    raise
                 except ChatProviderError as exc:
                     logger.warning("chat request failed", extra={"category": exc.category})
                     reply = FAILURE_REPLY
@@ -568,6 +710,8 @@ class MentionChat:
 
             try:
                 if not self._current_and_eligible(message, row.revision):
+                    return
+                if tool_turn_freshness is not None and not tool_turn_freshness():
                     return
                 use_ordinary_send = (
                     row.enabled

@@ -703,6 +703,95 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cm.exception.category, "deadline")
         self.assertEqual(len(self.request_calls), 2)
 
+    async def test_tool_round_retries_blank_answer_with_reasoning_evidence(self) -> None:
+        from aibot.core.chat_provider import TextTurn
+
+        tool = {"type": "function", "function": {"name": "search", "description": "Search.", "parameters": {}}}
+        cases = (
+            ([tool], _completion(None, reasoning_content="analysis")),
+            (None, _completion(" \t", finish_reason="length")),
+        )
+        for tools, blank in cases:
+            with self.subTest(advertised=tools is not None):
+                self.request_calls.clear()
+                self.responses = deque([blank, _completion("recovered")])
+
+                result = await self.provider.complete_turn(
+                    "https://opencode.ai/v1", "m", Secret("CANDIDATE_KEY"), _msg(),
+                    tools=tools, timeout=5.0, session_id="aibot-retry",
+                )
+
+                self.assertEqual(result, TextTurn("recovered", finish_reason="stop"))
+                self.assertEqual(len(self.request_calls), 2)
+                (first_url, first), (second_url, second) = self.request_calls
+                self.assertEqual(second_url, first_url)
+                payload = json.loads(first["data"])
+                self.assertNotIn("reasoning_effort", payload)
+                self.assertEqual(payload.get("tools"), tools)
+                self.assertEqual(json.loads(second["data"]), {**payload, "reasoning_effort": "none"})
+                self.assertEqual(first["headers"]["x-opencode-session"], "aibot-retry")
+                self.assertEqual(second["headers"], first["headers"])
+                self.assertFalse(second["allow_redirects"])
+
+    async def test_tool_round_with_calls_and_reasoning_does_not_retry(self) -> None:
+        from aibot.core.chat_provider import TextTurn, ToolCall, ToolCallTurn
+
+        call = {"id": "c1", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+        cases = (
+            ("tool_calls", ToolCallTurn((ToolCall("c1", "search", "{}"),))),
+            ("length", TextTurn("", finish_reason="length", had_tool_calls=True)),
+            ("stop", TextTurn("", finish_reason="stop", had_tool_calls=True)),
+        )
+        for finish, expected in cases:
+            with self.subTest(finish=finish):
+                self.request_calls.clear()
+                self.response = _FakeResponse(json.dumps({"choices": [{
+                    "finish_reason": finish,
+                    "message": {"content": None, "reasoning_content": "analysis", "tool_calls": [call]},
+                }]}).encode())
+
+                self.assertEqual(await self.provider.complete_turn("https://arky.test/v1", "m", None, _msg()), expected)
+                self.assertEqual(len(self.request_calls), 1)
+                self.assertNotIn("reasoning_effort", json.loads(self.request_calls[0][1]["data"]))
+
+    async def test_tool_round_returns_invalid_response_when_retry_is_blank(self) -> None:
+        from aibot.core.chat_provider import TextTurn
+
+        self.responses.extend([
+            _completion(" "),
+            _completion(None, finish_reason="length"),
+            _completion(" \t", reasoning_content="more analysis"),
+        ])
+        base = "https://arky.test/v1"
+
+        self.assertEqual(await self.provider.complete_turn(base, "m", None, _msg()), TextTurn("", finish_reason="stop"))
+        self.assertEqual(len(self.request_calls), 1)
+        self.assertNotIn("reasoning_effort", json.loads(self.request_calls[0][1]["data"]))
+        with self.assertRaises(ChatProviderError) as cm:
+            await self.provider.complete_turn(base, "m", None, _msg())
+
+        self.assertEqual(cm.exception.category, "invalid_response")
+        self.assertEqual(len(self.request_calls), 3)
+
+    async def test_tool_round_retry_shares_the_call_timeout(self) -> None:
+        release = asyncio.Event()
+        retry = _completion("late answer")
+        retry.wait = release
+        self.responses.extend([_completion(None, finish_reason="length"), retry])
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        offsets = (0, 0.02, 0.05)
+        with mock.patch.object(loop, "time", side_effect=lambda: started_at + offsets[len(self.request_calls)]):
+            release_handle = loop.call_at(started_at + 0.05, release.set)
+            try:
+                with self.assertRaises(ChatProviderError) as cm:
+                    await self.provider.complete_turn("https://arky.test/v1", "m", None, _msg(), timeout=0.04)
+            finally:
+                release_handle.cancel()
+
+        self.assertEqual(cm.exception.category, "deadline")
+        self.assertEqual(len(self.request_calls), 2)
+
     async def test_auth_request_probe_and_limits(self) -> None:
         result = await self.provider.complete(
             "HTTPS://ARKY.TEST:443/v1/", "m", Secret("CANDIDATE_KEY"), build_mention_messages("CURRENT_TEXT"),
@@ -1016,6 +1105,339 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(cm.exception.category, "invalid_request")
         self.assertEqual(self.request_calls, [])
+
+
+@unittest.skipUnless(HAS_AIOHTTP, "aiohttp is not installed")
+class TestChatProviderCompleteTurn(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.raw_requests: list[dict] = []
+        self.redirect_hits = 0
+        self.responses: list[tuple[int, dict, dict | None]] = []
+
+        async def endpoint(request: web.Request) -> web.Response:
+            raw_body = await request.read()
+            self.raw_requests.append(
+                {
+                    "path": request.path,
+                    "headers": dict(request.headers),
+                    "raw_body": raw_body,
+                    "json": json.loads(raw_body.decode("utf-8")),
+                }
+            )
+            status, headers, payload = self.responses.pop(0)
+            if payload is None:
+                return web.Response(status=status, headers=headers)
+            return web.json_response(payload, status=status, headers=headers)
+
+        async def redirect_target(request: web.Request) -> web.Response:
+            self.redirect_hits += 1
+            return web.json_response({"choices": [{"message": {"content": "bad"}}]})
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", endpoint)
+        app.router.add_post("/redirect-target", redirect_target)
+        self.runner = web.AppRunner(app, access_log=None, shutdown_timeout=0.05)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        try:
+            await site.start()
+        except PermissionError:
+            await self.runner.cleanup()
+            self.skipTest("sandbox forbids loopback server sockets")
+        self.port = site._server.sockets[0].getsockname()[1]
+        self.origin = f"http://arky.test:{self.port}"
+        self.base = self.origin + "/v1"
+        self.config = Config(
+            env="test",
+            db_path=Path("unused-test-provider-turn.db"),
+            guild_id=1,
+            discord_token=None,
+            log_level="WARNING",
+            chat_local_origin=self.origin,
+            chat_local_ip="127.0.0.1",
+        )
+        self.provider = ChatProvider(self.config, resolver=ControlledResolver())
+
+    async def asyncTearDown(self) -> None:
+        await self.provider.close()
+        await self.runner.cleanup()
+
+    async def test_round_one_length_finish_and_exact_round_two_continuation_and_redirect(self) -> None:
+        from aibot.core.chat_provider import (
+            AssistantToolCallsMessage,
+            MAX_OUTPUT_CHARS,
+            TextTurn,
+            ToolCall,
+            ToolCallTurn,
+            ToolResultMessage,
+        )
+
+        # Round 1 direct length answer preserves up to MAX_OUTPUT_CHARS.
+        self.responses.append(
+            (
+                200,
+                {},
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {"role": "assistant", "content": "Z" * (MAX_OUTPUT_CHARS + 50)},
+                        }
+                    ]
+                },
+            )
+        )
+        tool_defs = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "web_search",
+                    "description": "Search web.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                        "additionalProperties": False,
+                    },
+                },
+            }
+        ]
+        turn = await self.provider.complete_turn(
+            self.base,
+            "test-model",
+            None,
+            [ChatMessage("system", "sys"), ChatMessage("user", "hi")],
+            tools=tool_defs,
+            timeout=10.0,
+        )
+        self.assertIsInstance(turn, TextTurn)
+        assert isinstance(turn, TextTurn)
+        self.assertEqual(len(turn.text), MAX_OUTPUT_CHARS)
+        self.assertEqual(self.raw_requests[0]["json"]["max_tokens"], 512)
+        self.assertEqual(self.raw_requests[0]["json"]["tool_choice"], "auto")
+
+        # Round 2 continuation exact body and redirect refusal.
+        self.responses.append(
+            (
+                200,
+                {},
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "Final grounded answer."},
+                        }
+                    ]
+                },
+            )
+        )
+        call = ToolCall(id="call_42", name="web_search", arguments='{"query":"python"}')
+        r2_msgs = [
+            ChatMessage("system", "sys"),
+            ChatMessage("user", "hi"),
+            AssistantToolCallsMessage(tool_calls=(call,)),
+            ToolResultMessage(tool_call_id="call_42", content='{"results":[{"title":"T","snippet":"S"}]}'),
+        ]
+        turn2 = await self.provider.complete_turn(
+            self.base,
+            "test-model",
+            None,
+            r2_msgs,
+            tools=None,
+            timeout=6.0,
+        )
+        self.assertIsInstance(turn2, TextTurn)
+        assert isinstance(turn2, TextTurn)
+        self.assertEqual(turn2.text, "Final grounded answer.")
+        r2_json = self.raw_requests[1]["json"]
+        self.assertNotIn("tools", r2_json)
+        self.assertNotIn("tool_choice", r2_json)
+        self.assertEqual(r2_json["max_tokens"], 512)
+        self.assertIsNone(r2_json["messages"][2]["content"])
+        self.assertEqual(r2_json["messages"][2]["tool_calls"][0]["id"], "call_42")
+        self.assertEqual(r2_json["messages"][2]["tool_calls"][0]["function"]["arguments"], '{"query":"python"}')
+        self.assertEqual(r2_json["messages"][3]["role"], "tool")
+        self.assertEqual(r2_json["messages"][3]["tool_call_id"], "call_42")
+
+        # Redirect on round two must not follow redirect target.
+        self.responses.append((302, {"Location": "/redirect-target"}, None))
+        with self.assertRaises(ChatProviderError) as cm:
+            await self.provider.complete_turn(
+                self.base,
+                "test-model",
+                None,
+                r2_msgs,
+                tools=None,
+                timeout=6.0,
+            )
+        self.assertEqual(cm.exception.category, "upstream_status")
+        self.assertEqual(self.redirect_hits, 0)
+
+    async def test_multilingual_wire_bytes_exact_match_and_24kib_boundary(self) -> None:
+        from aibot.core.chat_provider import MAX_TOOL_WIRE_BYTES, serialize_tool_request_bytes
+
+        # Construct a multilingual user message that puts the full compact UTF-8 request right at 24 KiB.
+        base_msgs = [ChatMessage("system", "sys"), ChatMessage("user", "")]
+        empty_len = len(serialize_tool_request_bytes("test-model", [ChatMessage("system", "sys"), ChatMessage("user", "x")])) - 1
+        # Use 3-byte UTF-8 characters ("中") plus ASCII padding to hit exact 24 KiB.
+        remaining = MAX_TOOL_WIRE_BYTES - empty_len
+        cjk_count = (remaining // 3) - 1
+        pad_ascii = remaining - (cjk_count * 3)
+        exact_user = ("\u4e2d" * cjk_count) + ("a" * pad_ascii)
+        exact_msgs = [ChatMessage("system", "sys"), ChatMessage("user", exact_user)]
+        measured = serialize_tool_request_bytes("test-model", exact_msgs)
+        self.assertEqual(len(measured), MAX_TOOL_WIRE_BYTES)
+
+        self.responses.append(
+            (200, {}, {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]})
+        )
+        await self.provider.complete_turn(self.base, "test-model", None, exact_msgs, timeout=5.0)
+        self.assertEqual(self.raw_requests[-1]["raw_body"], measured)
+
+        # One byte over 24 KiB is rejected before sending.
+        over_msgs = [ChatMessage("system", "sys"), ChatMessage("user", exact_user + "b")]
+        with self.assertRaises(ChatProviderError) as cm:
+            await self.provider.complete_turn(self.base, "test-model", None, over_msgs, timeout=5.0)
+        self.assertEqual(cm.exception.category, "invalid_request")
+
+    async def test_opencode_headers_and_credential_identical_across_rounds_and_ordering_validation(self) -> None:
+        from aibot.core.chat_provider import (
+            AssistantToolCallsMessage,
+            ToolCall,
+            ToolResultMessage,
+            serialize_provider_messages,
+        )
+
+        # Provider boundary validation rejects orphaned, duplicate, missing tool results and oversized IDs/args.
+        call = ToolCall("c1", "web_search", '{"query":"a"}')
+        for bad_seq in (
+            [ChatMessage("user", "hi"), ToolResultMessage("c1", '{"results":[]}')],
+            [ChatMessage("user", "hi"), AssistantToolCallsMessage((call,))],
+            [
+                ChatMessage("user", "hi"),
+                AssistantToolCallsMessage((call,)),
+                ToolResultMessage("c1", '{"results":[]}'),
+                ToolResultMessage("c1", '{"results":[]}'),
+            ],
+            [
+                ChatMessage("user", "hi"),
+                AssistantToolCallsMessage((ToolCall("x" * 129, "web_search", "{}"),)),
+                ToolResultMessage("x" * 129, '{"results":[]}'),
+            ],
+            [
+                ChatMessage("user", "hi"),
+                AssistantToolCallsMessage((ToolCall("c1", "web_search", "a" * 4097),)),
+                ToolResultMessage("c1", '{"results":[]}'),
+            ],
+        ):
+            with self.assertRaises(ChatProviderError) as cm:
+                serialize_provider_messages(bad_seq)
+            self.assertEqual(cm.exception.category, "invalid_request")
+
+        # Verify identical Authorization and x-opencode-session headers across round 1 and round 2.
+        sent_headers: list[dict[str, str]] = []
+
+        async def _fake_post(*, base, host, port, local_ip, headers, timeout, json_payload=None, raw_body=None):
+            sent_headers.append(dict(headers))
+            return {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}
+
+        with mock.patch.object(self.provider, "_post_and_read_json", side_effect=_fake_post):
+            key = Secret("opencode-fixture-key")
+            await self.provider.complete_turn(
+                "https://opencode.ai/inference/go/openai/v1",
+                "deepseek-v4.1-flash",
+                key,
+                [ChatMessage("system", "sys"), ChatMessage("user", "q")],
+                session_id="aibot-same-session",
+                timeout=10.0,
+            )
+            await self.provider.complete_turn(
+                "https://opencode.ai/inference/go/openai/v1",
+                "deepseek-v4.1-flash",
+                key,
+                [
+                    ChatMessage("system", "sys"),
+                    ChatMessage("user", "q"),
+                    AssistantToolCallsMessage((call,)),
+                    ToolResultMessage("c1", '{"results":[{"title":"T","snippet":"S"}]}'),
+                ],
+                session_id="aibot-same-session",
+                timeout=10.0,
+            )
+        self.assertEqual(len(sent_headers), 2)
+        self.assertEqual(sent_headers[0]["Authorization"], "Bearer opencode-fixture-key")
+        self.assertEqual(sent_headers[1]["Authorization"], "Bearer opencode-fixture-key")
+        self.assertEqual(sent_headers[0]["x-opencode-session"], "aibot-same-session")
+        self.assertEqual(sent_headers[1]["x-opencode-session"], "aibot-same-session")
+
+    async def test_replay_batch_call_count_bound_enforced_at_provider_boundary(self) -> None:
+        from aibot.core.chat_provider import (
+            AssistantToolCallsMessage,
+            ToolCall,
+            ToolResultMessage,
+            serialize_provider_messages,
+            serialize_tool_request_bytes,
+        )
+
+        call1 = ToolCall("c1", "web_search", '{"query":"a"}')
+        call2 = ToolCall("c2", "web_search", '{"query":"b"}')
+        two_call_msgs = [
+            ChatMessage("system", "sys"),
+            ChatMessage("user", "hi"),
+            AssistantToolCallsMessage((call1, call2)),
+            ToolResultMessage("c1", '{"results":[{"title":"T1","snippet":"S1"}]}'),
+            ToolResultMessage("c2", '{"results":[{"title":"T2","snippet":"S2"}]}'),
+        ]
+
+        # Serializer rejects a two-call replay batch under the default max_tool_calls=1 bound.
+        with self.assertRaises(ChatProviderError) as cm_ser:
+            serialize_provider_messages(two_call_msgs)
+        self.assertEqual(cm_ser.exception.category, "invalid_request")
+
+        with self.assertRaises(ChatProviderError) as cm_bytes:
+            serialize_tool_request_bytes("test-model", two_call_msgs)
+        self.assertEqual(cm_bytes.exception.category, "invalid_request")
+
+        # Invalid max_tool_calls values are rejected as invalid_request.
+        for bad_limit in (0, -1, True):
+            with self.subTest(bad_limit=bad_limit):
+                with self.assertRaises(ChatProviderError) as cm_bad:
+                    serialize_provider_messages(
+                        [ChatMessage("user", "hi")],
+                        max_tool_calls=bad_limit,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(cm_bad.exception.category, "invalid_request")
+
+        # Provider boundary (complete_turn) rejects the two-call replay batch before sending.
+        before = len(self.raw_requests)
+        with self.assertRaises(ChatProviderError) as cm_turn:
+            await self.provider.complete_turn(
+                self.base,
+                "test-model",
+                None,
+                two_call_msgs,
+                tools=None,
+                timeout=5.0,
+            )
+        self.assertEqual(cm_turn.exception.category, "invalid_request")
+        self.assertEqual(len(self.raw_requests), before)
+
+        # Raising max_tool_calls=2 threads through the serializer and accepts two calls
+        # while still rejecting three.
+        serialized_two = serialize_provider_messages(two_call_msgs, max_tool_calls=2)
+        self.assertEqual(len(serialized_two[2]["tool_calls"]), 2)
+        call3 = ToolCall("c3", "web_search", '{"query":"c"}')
+        three_call_msgs = [
+            ChatMessage("system", "sys"),
+            ChatMessage("user", "hi"),
+            AssistantToolCallsMessage((call1, call2, call3)),
+            ToolResultMessage("c1", '{"results":[]}'),
+            ToolResultMessage("c2", '{"results":[]}'),
+            ToolResultMessage("c3", '{"results":[]}'),
+        ]
+        with self.assertRaises(ChatProviderError) as cm_three:
+            serialize_provider_messages(three_call_msgs, max_tool_calls=2)
+        self.assertEqual(cm_three.exception.category, "invalid_request")
 
 
 if __name__ == "__main__":
