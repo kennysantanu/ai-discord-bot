@@ -21,7 +21,7 @@ from aibot.bot import runner as runner_mod
 from aibot.core.config import Config, Secret
 from aibot.core.db import connect
 from aibot.core.logging import configure_logging, get_logger
-from aibot.core.migrate import MigrationError
+from aibot.core.migrate import MigrationError, latest_migration_version
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -50,16 +50,21 @@ class TestCli(unittest.TestCase):
         )
 
     def test_migrate_exits_zero_and_prints_expected_line(self) -> None:
+        latest = latest_migration_version()
+        expected_migrated = list(range(1, latest + 1))
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "aibot.db"
             first = self._run_cli("migrate", env_overrides={"AIBOT_DB_PATH": str(db_path)})
             self.assertEqual(first.returncode, 0, msg=first.stderr)
-            self.assertEqual(first.stdout.strip(), "migrated=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10] features=1 version=10")
+            self.assertEqual(
+                first.stdout.strip(),
+                f"migrated={expected_migrated} features=1 version={latest}",
+            )
             self.assertEqual(first.stderr, "")
 
             second = self._run_cli("migrate", env_overrides={"AIBOT_DB_PATH": str(db_path)})
             self.assertEqual(second.returncode, 0, msg=second.stderr)
-            self.assertEqual(second.stdout.strip(), "migrated=[] features=1 version=10")
+            self.assertEqual(second.stdout.strip(), f"migrated=[] features=1 version={latest}")
             self.assertEqual(second.stderr, "")
 
     def test_migrate_error_exits_one_without_traceback(self) -> None:

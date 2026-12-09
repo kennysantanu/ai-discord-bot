@@ -1,0 +1,20 @@
+use_default_settings: true
+
+general:
+  debug: false
+
+search:
+  default_lang: auto
+  safe_search: 1
+  formats:
+    - html
+    - json
+
+server:
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+outgoing:
+  request_timeout: 2.0
+  max_request_timeout: 2.5

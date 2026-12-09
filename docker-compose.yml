@@ -14,6 +14,10 @@ services:
       AIBOT_CHAT_KEY_FILE: ${AIBOT_CHAT_KEY_FILE:-}
       AIBOT_CHAT_LOCAL_ORIGIN: ${AIBOT_CHAT_LOCAL_ORIGIN:-}
       AIBOT_CHAT_LOCAL_IP: ${AIBOT_CHAT_LOCAL_IP:-}
+      AIBOT_SEARXNG_ORIGIN: ${AIBOT_SEARXNG_ORIGIN:-http://searxng:8080}
+    networks:
+      - default
+      - search
     volumes:
       - aibot-data:/app/data
     restart: unless-stopped
@@ -47,6 +51,8 @@ services:
       # Listen on all container interfaces so Docker's loopback port map reaches uvicorn.
       AIBOT_PANEL_HOST: "0.0.0.0"
       AIBOT_PANEL_PORT: ${AIBOT_PANEL_PORT:-8080}
+    networks:
+      - default
     volumes:
       - aibot-data:/app/data
     ports:
@@ -67,6 +73,38 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+
+  searxng:
+    build:
+      context: ./docker/searxng
+      dockerfile: Dockerfile
+    pull_policy: build
+    networks:
+      - search
+    ports:
+      - "127.0.0.1:${AIBOT_SEARXNG_PUBLISH_PORT:-8888}:8080"
+    restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "2"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/usr/local/searxng/.venv/bin/python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=1.5); sys.exit(0 if r.status == 200 else 1)"
+        ]
+      interval: 30s
+      timeout: 2s
+      retries: 3
+      start_period: 20s
+
+networks:
+  search:
+    driver: bridge
 
 volumes:
   aibot-data:

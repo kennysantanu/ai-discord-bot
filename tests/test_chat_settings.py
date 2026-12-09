@@ -57,7 +57,7 @@ from aibot.core.chat_settings import (
 )
 from aibot.core.config import Secret
 from aibot.core.db import connect, transaction
-from aibot.core.migrate import current_version, default_migrations_dir, migrate
+from aibot.core.migrate import current_version, default_migrations_dir, latest_migration_version, migrate
 
 
 class TestChatSettingsStorage(unittest.TestCase):
@@ -125,8 +125,9 @@ class TestChatSettingsStorage(unittest.TestCase):
                 uconn.execute(
                     "INSERT INTO config (key, value_json) VALUES ('keep_me', '\"yes\"')"
                 )
-            self.assertEqual(migrate(uconn), [6, 7, 8, 9, 10])
-            self.assertEqual(current_version(uconn), 10)
+            latest = latest_migration_version()
+            self.assertEqual(migrate(uconn), list(range(6, latest + 1)))
+            self.assertEqual(current_version(uconn), latest)
 
             kept = uconn.execute(
                 "SELECT value_json FROM config WHERE key = 'keep_me'"
@@ -1260,6 +1261,171 @@ class TestChatSettingsStorage(unittest.TestCase):
         self.assertEqual(view.key_status, StoredKeyStatus.UNREADABLE)
         self.assertFalse(view.key_file_ready)
         self.assertEqual(view.key_diagnostic, "key_file_missing")
+
+    def test_chat_tools_budgets_validation_snapshots_freshness_and_cas(self) -> None:
+        from aibot.core.chat_settings import (
+            ChannelToolChange,
+            ChatToolsUpdate,
+            check_tool_turn_freshness,
+            derive_tool_first_round_timeout_s,
+            update_chat_tools,
+        )
+
+        # Default 30/4 derives 20s first-round cap.
+        row = load_chat_settings_row(self.conn)
+        self.assertFalse(row.tools_enabled)
+        self.assertEqual(row.tool_turn_timeout_s, 30)
+        self.assertEqual(row.web_search_timeout_s, 4)
+        self.assertEqual(row.tool_output_bytes, 2048)
+        self.assertEqual(row.web_search_max_results, 4)
+        self.assertEqual(row.web_search_requests_per_minute, 12)
+        self.assertEqual(derive_tool_first_round_timeout_s(30, 4), 20)
+
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO guild_channels (guild_id, channel_id, name, kind, updated_at) "
+                "VALUES ('7', '10', 'general', 'text', '2026-12-08T00:00:00+00:00')"
+            )
+            self.conn.execute(
+                "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('7', '10', '2026-12-08T00:00:00+00:00', 'panel'), "
+                "('7', '999', '2026-12-08T00:00:00+00:00', 'panel')"
+            )
+
+        # Reject 1s and 2s search budgets, 16/3, 17/4, turns > 30s, out-of-range output/results/rpm.
+        for bad_kwargs in (
+            {"web_search_timeout_s": 1, "tool_turn_timeout_s": 30},
+            {"web_search_timeout_s": 2, "tool_turn_timeout_s": 30},
+            {"web_search_timeout_s": 5, "tool_turn_timeout_s": 30},
+            {"web_search_timeout_s": 3, "tool_turn_timeout_s": 16},
+            {"web_search_timeout_s": 4, "tool_turn_timeout_s": 17},
+            {"web_search_timeout_s": 4, "tool_turn_timeout_s": 31},
+            {"tool_output_bytes": 511},
+            {"tool_output_bytes": 3073},
+            {"web_search_max_results": 0},
+            {"web_search_max_results": 7},
+            {"web_search_requests_per_minute": 0},
+            {"web_search_requests_per_minute": 31},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                params = dict(
+                    expected_revision=load_chat_settings_row(self.conn).revision,
+                    tools_enabled=False,
+                    tool_turn_timeout_s=30,
+                    web_search_timeout_s=4,
+                    tool_output_bytes=2048,
+                    web_search_max_results=4,
+                    web_search_requests_per_minute=12,
+                )
+                params.update(bad_kwargs)
+                with self.assertRaises(ChatSettingsValidationError):
+                    update_chat_tools(
+                        self.conn,
+                        ChatToolsUpdate(**params),
+                        registered_tools=("web_search",),
+                        actor="panel",
+                    )
+
+        # Accept 17/3 and 18/4 and enable channel 10 web_search.
+        rev = load_chat_settings_row(self.conn).revision
+        updated = update_chat_tools(
+            self.conn,
+            ChatToolsUpdate(
+                expected_revision=rev,
+                tools_enabled=True,
+                tool_turn_timeout_s=17,
+                web_search_timeout_s=3,
+                tool_output_bytes=2048,
+                web_search_max_results=4,
+                web_search_requests_per_minute=12,
+                channel_tools=(ChannelToolChange("7", "10", "web_search", True),),
+            ),
+            registered_tools=("web_search",),
+            actor="panel",
+        )
+        self.assertEqual(updated.tool_first_round_timeout_s, 8)
+        updated2 = update_chat_tools(
+            self.conn,
+            ChatToolsUpdate(
+                expected_revision=updated.revision,
+                tools_enabled=True,
+                tool_turn_timeout_s=18,
+                web_search_timeout_s=4,
+                tool_output_bytes=2048,
+                web_search_max_results=4,
+                web_search_requests_per_minute=12,
+            ),
+            registered_tools=("web_search",),
+            actor="panel",
+        )
+        self.assertEqual(updated2.tool_first_round_timeout_s, 8)
+
+        # Snapshot: ordinary channel 10 and child thread inherit web_search;
+        # directly allowlisted thread 999 with unallowed parent 888 gets chat eligibility but zero tools.
+        snap_ch = capture_mention_snapshot(self.conn, guild_id=7, channel_id=10, parent_id=None)
+        assert snap_ch is not None
+        self.assertEqual(snap_ch.enabled_tools, ("web_search",))
+
+        snap_thread = capture_mention_snapshot(self.conn, guild_id=7, channel_id=11, parent_id=10)
+        assert snap_thread is not None
+        self.assertEqual(snap_thread.enabled_tools, ("web_search",))
+
+        snap_direct_thread = capture_mention_snapshot(self.conn, guild_id=7, channel_id=999, parent_id=888)
+        assert snap_direct_thread is not None
+        self.assertEqual(snap_direct_thread.enabled_tools, ())
+
+        # Freshness check requires enabled chat + tools_enabled + matching revision + tool row.
+        self.assertFalse(
+            check_tool_turn_freshness(
+                self.conn,
+                expected_revision=updated2.revision,
+                guild_id=7,
+                channel_id=10,
+                required_tools=("web_search",),
+            )
+        )
+        with transaction(self.conn):
+            self.conn.execute("UPDATE chat_settings SET enabled = 1 WHERE id = 1")
+        self.assertTrue(
+            check_tool_turn_freshness(
+                self.conn,
+                expected_revision=updated2.revision,
+                guild_id=7,
+                channel_id=11,
+                parent_id=10,
+                required_tools=("web_search",),
+            )
+        )
+        self.assertFalse(
+            check_tool_turn_freshness(
+                self.conn,
+                expected_revision=updated2.revision + 1,
+                guild_id=7,
+                channel_id=10,
+                required_tools=("web_search",),
+            )
+        )
+
+        # Cross-connection CAS conflict.
+        other = connect(self.tmp / "chat.db")
+        try:
+            with self.assertRaises(ChatSettingsConflictError):
+                update_chat_tools(
+                    other,
+                    ChatToolsUpdate(
+                        expected_revision=updated2.revision - 1,
+                        tools_enabled=False,
+                        tool_turn_timeout_s=30,
+                        web_search_timeout_s=4,
+                        tool_output_bytes=2048,
+                        web_search_max_results=4,
+                        web_search_requests_per_minute=12,
+                    ),
+                    registered_tools=("web_search",),
+                    actor="other",
+                )
+        finally:
+            other.close()
 
 
 if __name__ == "__main__":

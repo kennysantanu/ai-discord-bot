@@ -10,6 +10,10 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from aibot.core.logging import get_logger
+
+logger = get_logger(__name__)
+
 VALID_ENVS = frozenset({"dev", "prod", "test"})
 VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 
@@ -65,6 +69,7 @@ class Config:
     chat_local_origin: str | None = None
     chat_local_ip: str | None = None
     chat_key_file_is_default: bool = False
+    searxng_origin: str | None = None
 
 
 def _get_stripped(source: Mapping[str, str], key: str) -> str | None:
@@ -169,6 +174,81 @@ def _parse_chat_local_policy(
     return f"http://{canonical_host}:{port}", expected_ip.compressed
 
 
+def parse_searxng_origin(raw_origin: str | None) -> str | None:
+    """Validate and canonicalize one exact internal HTTP origin with an explicit port.
+
+    Returns ``None`` when absent or invalid so search is unavailable while chat remains usable.
+    """
+    if not isinstance(raw_origin, str):
+        return None
+    origin_text = raw_origin.strip()
+    if not origin_text:
+        return None
+
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in origin_text):
+        return None
+    if "?" in origin_text or "#" in origin_text or "\\" in origin_text:
+        return None
+
+    try:
+        parsed = urlsplit(origin_text)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "http":
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if parsed.path != "":
+        return None
+    if not parsed.netloc or not parsed.netloc.isascii() or parsed.netloc.endswith(":"):
+        return None
+
+    raw_host = parsed.hostname
+    if not raw_host or "%" in raw_host or raw_host.endswith("."):
+        return None
+
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None or not 1 <= port <= 65535:
+        return None
+
+    try:
+        host_ip = ipaddress.ip_address(raw_host)
+    except ValueError:
+        host_ip = None
+
+    if host_ip is not None:
+        if not isinstance(host_ip, ipaddress.IPv4Address):
+            return None
+        canonical_host = host_ip.compressed
+    else:
+        ascii_host = raw_host.lower()
+        labels = ascii_host.split(".")
+        if not labels or len(ascii_host) > 253:
+            return None
+        for label in labels:
+            if (
+                not label
+                or len(label) > 63
+                or label.startswith("-")
+                or label.endswith("-")
+                or not all(ch.isalnum() or ch == "-" for ch in label)
+            ):
+                return None
+        final_label = labels[-1]
+        if final_label.isdigit() or (
+            final_label.startswith("0x")
+            and len(final_label) > 2
+            and all(ch in "0123456789abcdef" for ch in final_label[2:])
+        ):
+            return None
+        canonical_host = ascii_host
+
+    return f"http://{canonical_host}:{port}"
+
+
 def load_config(
     env: Mapping[str, str] | None = None,
     *,
@@ -257,6 +337,14 @@ def load_config(
         raw_local_ip,
     )
 
+    raw_searxng_origin = _get_stripped(source, "AIBOT_SEARXNG_ORIGIN")
+    searxng_origin = parse_searxng_origin(raw_searxng_origin)
+    if raw_searxng_origin and searxng_origin is None:
+        logger.warning(
+            "invalid AIBOT_SEARXNG_ORIGIN; web search disabled",
+            extra={"category": "invalid_searxng_origin"},
+        )
+
     if require_bot:
         missing: list[str] = []
         if discord_token is None:
@@ -279,4 +367,5 @@ def load_config(
         chat_local_origin=chat_local_origin,
         chat_local_ip=chat_local_ip,
         chat_key_file_is_default=chat_key_file_is_default,
+        searxng_origin=searxng_origin,
     )

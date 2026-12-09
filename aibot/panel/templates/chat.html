@@ -238,5 +238,181 @@
       </div>
     </section>
   </form>
+
+  <form method="post" action="/chat/tools" autocomplete="off" class="chat-tools-form" data-chat-tools-form>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="revision" value="{{ chat.revision }}">
+    {% if tools.guild_id %}
+    <input type="hidden" name="guild_id" value="{{ tools.guild_id }}">
+    {% endif %}
+
+    <section class="card chat-section" aria-labelledby="chat-tools-heading" data-chat-tools>
+      <h2 id="chat-tools-heading" class="card-heading">Tools</h2>
+      <p class="card-intro muted">Configure tool calling and local SearXNG web search. Saving tools never contacts the provider or runs a search. Search queries can contain Discord text and are forwarded by SearXNG to external search engines. Threads inherit tool opt-ins only from an allowed parent channel.</p>
+
+      <p class="chat-status-line" data-tools-master-status>
+        Master switch:
+        <span class="badge {{ 'badge-ok' if chat.tools_enabled else 'badge-disabled' }}" data-tools-saved-state>Saved: {{ "on" if chat.tools_enabled else "off" }}</span>
+        <span class="badge {{ 'badge-ok' if tools.effective_master else 'badge-disabled' }}" data-tools-effective-state>Effective: {{ "on" if tools.effective_master else "off" }}</span>
+      </p>
+
+      <div class="field">
+        <label class="chat-check">
+          <input type="checkbox" name="tools_enabled" value="on" aria-describedby="tools-enabled-help"{% if chat.tools_enabled %} checked{% endif %}>
+          <span>Enable chat tools globally</span>
+        </label>
+        <p id="tools-enabled-help" class="help">Off by default. Both model replies and this switch must be on for any channel tool toggle to take effect. Enabling tools requires enough model context size for the 256-token tool schema reserve, tool output cap, and at least 1,024 remaining prompt tokens.</p>
+      </div>
+
+      <div class="chat-field-grid">
+        <div class="field">
+          <label for="tool_turn_timeout_s">Turn timeout (seconds)</label>
+          <input
+            id="tool_turn_timeout_s"
+            name="tool_turn_timeout_s"
+            type="number"
+            min="{{ tools.min_turn_timeout_s }}"
+            max="{{ tools.max_turn_timeout_s }}"
+            step="1"
+            value="{{ chat.tool_turn_timeout_s }}"
+            required
+            aria-describedby="tool-turn-timeout-help"
+          >
+          <p id="tool-turn-timeout-help" class="help">Accepted combinations: 17 to 30 s with a 3 s search timeout, or 18 to 30 s with a 4 s search timeout (default {{ tools.default_turn_timeout_s }} s). Derived first-round cap: <strong data-tools-derived-timeout>{{ tools.first_round_timeout_s }} s</strong> (turn − search − 6 s, minimum 8 s).</p>
+        </div>
+
+        <div class="field">
+          <label for="web_search_timeout_s">Web search timeout (seconds)</label>
+          <select id="web_search_timeout_s" name="web_search_timeout_s" aria-describedby="web-search-timeout-help">
+            {% for secs in tools.valid_search_timeouts %}
+            <option value="{{ secs }}"{% if chat.web_search_timeout_s == secs %} selected{% endif %}>{{ secs }} s</option>
+            {% endfor %}
+          </select>
+          <p id="web-search-timeout-help" class="help">Search phase budget: 3 or 4 seconds (default {{ tools.default_search_timeout_s }} s). Preserves a 6-second reserve for round two.</p>
+        </div>
+
+        <div class="field">
+          <label for="tool_output_bytes">Tool output cap (UTF-8 bytes)</label>
+          <input
+            id="tool_output_bytes"
+            name="tool_output_bytes"
+            type="number"
+            min="{{ tools.min_output_bytes }}"
+            max="{{ tools.max_output_bytes }}"
+            step="1"
+            value="{{ chat.tool_output_bytes }}"
+            required
+            aria-describedby="tool-output-bytes-help"
+          >
+          <p id="tool-output-bytes-help" class="help">Integer from {{ tools.min_output_bytes }} to {{ "{:,}".format(tools.max_output_bytes) }} UTF-8 bytes (default {{ "{:,}".format(tools.default_output_bytes) }} bytes).</p>
+        </div>
+
+        <div class="field">
+          <label for="web_search_max_results">Web search max results (hits)</label>
+          <input
+            id="web_search_max_results"
+            name="web_search_max_results"
+            type="number"
+            min="{{ tools.min_max_results }}"
+            max="{{ tools.max_max_results }}"
+            step="1"
+            value="{{ chat.web_search_max_results }}"
+            required
+            aria-describedby="web-search-max-results-help"
+          >
+          <p id="web-search-max-results-help" class="help">Integer from {{ tools.min_max_results }} to {{ tools.max_max_results }} search hits (default {{ tools.default_max_results }}).</p>
+        </div>
+
+        <div class="field">
+          <label for="web_search_requests_per_minute">Web search rate limit (requests / minute)</label>
+          <input
+            id="web_search_requests_per_minute"
+            name="web_search_requests_per_minute"
+            type="number"
+            min="{{ tools.min_rpm }}"
+            max="{{ tools.max_rpm }}"
+            step="1"
+            value="{{ chat.web_search_requests_per_minute }}"
+            required
+            aria-describedby="web-search-rpm-help"
+          >
+          <p id="web-search-rpm-help" class="help">Integer from {{ tools.min_rpm }} to {{ tools.max_rpm }} search starts per rolling minute per bot process (default {{ tools.default_rpm }}).</p>
+        </div>
+      </div>
+
+      <div class="chat-channel-tools" data-chat-channel-tools>
+        <h3 class="chat-subheading">Per-channel tool opt-ins</h3>
+        <p class="help">Tools start off in every channel. Opting a channel into Web search allows mentions in that channel and its threads (when the parent is allowed) to send public search queries to external engines via SearXNG. Removing a channel from the allowlist clears its tool rows.</p>
+        {% if tools.channels %}
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Per-channel tool toggles">
+          <table>
+            <thead>
+              <tr>
+                <th>Channel</th>
+                {% for tool in tools.tools %}
+                <th>{{ tool.label }}</th>
+                {% endfor %}
+                <th>State</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for ch in tools.channels %}
+              <tr data-tool-channel="{{ ch.channel_id }}"{% if not ch.in_catalog %} data-uncatalogued-channel="1"{% endif %}>
+                <td data-label="Channel">
+                  {% if ch.in_catalog %}
+                  <span>#{{ ch.name }}</span>
+                  <div class="muted chat-channel-meta">{{ ch.category_name }}</div>
+                  {% else %}
+                  <code>{{ ch.channel_id }}</code>
+                  <div class="muted chat-channel-meta">Not in catalog</div>
+                  {% endif %}
+                </td>
+                {% for toggle in ch.toggles %}
+                <td data-label="{{ toggle.label }}">
+                  {% if ch.in_catalog %}
+                  <label>
+                    <span class="sr-only">{{ toggle.label }} for #{{ ch.name }}</span>
+                    <select id="channel-tool-{{ ch.channel_id }}-{{ toggle.name }}" name="channel_tool:{{ ch.channel_id }}:{{ toggle.name }}">
+                      <option value="off"{% if not toggle.saved %} selected{% endif %}>Off</option>
+                      <option value="on"{% if toggle.saved %} selected{% endif %}>On</option>
+                    </select>
+                  </label>
+                  {% elif toggle.saved %}
+                  <label>
+                    <span class="sr-only">{{ toggle.label }} for {{ ch.channel_id }}</span>
+                    <select id="channel-tool-{{ ch.channel_id }}-{{ toggle.name }}" name="channel_tool:{{ ch.channel_id }}:{{ toggle.name }}">
+                      <option value="keep" selected>On (saved)</option>
+                      <option value="off">Off (clear)</option>
+                    </select>
+                  </label>
+                  {% else %}
+                  <span class="muted">Off</span>
+                  {% endif %}
+                </td>
+                {% endfor %}
+                <td data-label="State">
+                  {% for toggle in ch.toggles %}
+                  <div data-tool-state="{{ ch.channel_id }}:{{ toggle.name }}">
+                    <span>{{ toggle.label }}:</span>
+                    <span class="badge {{ 'badge-ok' if toggle.saved else 'badge-disabled' }}" data-tool-saved="{{ ch.channel_id }}:{{ toggle.name }}">Saved: {{ "on" if toggle.saved else "off" }}</span>
+                    <span class="badge {{ 'badge-ok' if toggle.effective else 'badge-disabled' }}" data-tool-effective="{{ ch.channel_id }}:{{ toggle.name }}">Effective: {{ "on" if toggle.effective else "off" }}</span>
+                  </div>
+                  {% endfor %}
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% else %}
+        <p class="muted chat-channel-empty">No catalogued allowed channels yet. Allow channels on the <a href="/channels">Channels</a> page to configure per-channel tools.</p>
+        {% endif %}
+      </div>
+
+      <div class="form-actions">
+        <button type="submit" class="btn btn-secondary">Save tool settings</button>
+      </div>
+    </section>
+  </form>
 </div>
 {% endblock %}

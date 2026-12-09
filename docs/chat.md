@@ -421,7 +421,8 @@ anonymize text or redact secrets typed into messages. Inform guild users that
 enabled mentions (and recent messages from the same channel or thread when
 recent channel context is above `0`) forward text to the configured provider and
 are subject to that provider's data handling. Attachments, embeds, reply
-reference bodies, and saved persona are not sent. No tools are available.
+reference bodies, and saved persona are not sent. Tools are off by default unless
+enabled globally and opted in per channel below.
 
 Both modes accept at most one mention per user per 10 seconds and per channel or
 thread per 3 seconds. Cooldowns use monotonic time and at most 4,096 expiring
@@ -471,3 +472,68 @@ at send time with positive context, the bot posts one ordinary no-ping message
 to the channel instead of a referenced reply. Real gateway delivery and content
 visibility still require verification in a separate test application and test
 guild. See [verification](chat-verification.md).
+
+## Chat tools and local web search
+
+After migration `011_chat_tools.sql`, **Chat settings** includes a **Tools** form
+(`POST /chat/tools`) that ships with **Enable chat tools globally** off and **Web
+search** off in every channel (including existing allowed channels).
+
+- **Enablement**: turn on **Enable chat tools globally** and opt in individual
+  catalogued allowed channels without restarting the bot. Both **Enable model
+  replies** and the global tools switch must be on for any channel opt-in to take
+  effect. Threads inherit tool opt-ins only from an allowed parent channel; a
+  directly allowlisted thread without an allowed parent keeps existing chat
+  eligibility with zero tools.
+- **Budgets and timeouts**:
+  - `tool_turn_timeout_s`: default `30` seconds (accepted `17 to 30` s with a `3` s
+    search timeout, or `18 to 30` s with a `4` s search timeout).
+  - `web_search_timeout_s`: `3` or `4` seconds (default `4` s). The derived
+    first-round cap is `turn − search − 6` seconds (minimum `8` s, default `20` s)
+    to preserve a `6`-second round-two reserve.
+  - `tool_output_bytes`: `512 to 3,072` UTF-8 bytes (default `2,048`). Titles are
+    capped at `160` characters and snippets at `300`, using equal-share shortening
+    before dropping hits below an `80`-character snippet floor.
+  - `web_search_max_results`: `1 to 6` hits (default `4`).
+  - `web_search_requests_per_minute`: `1 to 30` starts per rolling minute per bot
+    process (default `12`), with a process-wide in-flight ceiling of `2`.
+- **Context budget and history room**: reserving context for the tool schema and
+  serialized tool result leaves less room for conversation history (and optional
+  character card fields) when tools are offered. Both **Assistant profiles and
+  context** (`POST /chat/profiles`) and **Tools** (`POST /chat/tools`) reject saves
+  while tools are enabled if `context_tokens - 1048 - ceil(tool_output_bytes / 2) - 256 < 1024`.
+  Saving with tools off keeps the `2,048`-token minimum, and turning tools off is
+  always allowed. If a tool-enabled prompt plus its reserve cannot fit within
+  `context_tokens` (or the 24 KiB wire cap) at runtime, the mention falls back to
+  the legacy single request with no tools offered.
+- **Turn behavior and privacy**: at most one tool call and two provider requests
+  run per mention (`max_tokens: 512` on both requests; no third request). Discord
+  receives one final plain-text reply with no progress message, edits, citations,
+  or sources footer. Search queries can contain Discord text and are forwarded by
+  SearXNG to external search engines; results are returned as untrusted reference
+  text (`title` and `snippet` only, no URLs). Any search failure or empty/unusable
+  result falls back to a plain-text recovery request without exposing internal
+  error categories.
+- **Channel removal and uncatalogued channels**: removing a channel on `/channels`
+  explicitly clears its tool rows and records a sorted `tools_cleared` array in the
+  `channel.remove` audit entry; re-allowing starts with search off. If an allowed
+  channel with saved tool rows drops out of the catalog, `/chat` displays it by ID
+  as **Not in catalog** so its saved rows can be turned off while rejecting new
+  opt-ins.
+
+## Upgrade and roll back migration 011
+
+1. Back up the SQLite database and matching Fernet key file together before
+   deploying migration `011_chat_tools.sql`.
+2. Start the upgraded bot so it applies migration `011_chat_tools.sql` (additive on
+   a v10 database; creates zero opt-ins and leaves tools off globally), then start
+   the upgraded panel and `searxng` service.
+3. For a quick operational rollback, turn **Chat → Tools → Enable chat tools
+   globally** off in the panel; the revision bump blocks subsequent tool-loop
+   dispatches and suppresses stale replies while leaving ordinary chat available.
+   Stop `searxng` separately if needed.
+4. For an application/Compose code rollback after migration `011_chat_tools.sql`
+   has run, retain the byte-identical `aibot/migrations/011_chat_tools.sql` file in
+   both rebuilt bot and panel images so the bot migration runner and panel
+   `/healthz` schema check remain aligned at version 11. Restoring a pre-011
+   database backup discards writes committed after the backup.

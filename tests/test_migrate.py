@@ -15,6 +15,7 @@ from aibot.core.migrate import (
     MigrationError,
     current_version,
     default_migrations_dir,
+    latest_migration_version,
     migrate,
 )
 
@@ -38,9 +39,11 @@ class TestMigrate(unittest.TestCase):
     def test_fresh_db_creates_expected_tables_and_is_idempotent(self) -> None:
         self.assertEqual(current_version(self.conn), 0)
 
+        latest = latest_migration_version()
+        expected_range = list(range(1, latest + 1))
         applied = migrate(self.conn)
-        self.assertEqual(applied, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
-        self.assertEqual(current_version(self.conn), 10)
+        self.assertEqual(applied, expected_range)
+        self.assertEqual(current_version(self.conn), latest)
 
         tables = {
             row["name"]
@@ -67,6 +70,7 @@ class TestMigrate(unittest.TestCase):
                 "chat_settings",
                 "character_cards",
                 "channel_chat_overrides",
+                "channel_chat_tools",
             },
         )
 
@@ -88,8 +92,9 @@ class TestMigrate(unittest.TestCase):
 
     def test_checksum_change_raises_migration_error(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
+        latest = latest_migration_version(mig_dir)
 
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual(migrate(self.conn, mig_dir), list(range(1, latest + 1)))
 
         sql_file = mig_dir / "001_foundation.sql"
         sql_file.write_text(sql_file.read_text(encoding="utf-8") + "\n-- tampered\n", encoding="utf-8")
@@ -99,20 +104,22 @@ class TestMigrate(unittest.TestCase):
 
     def test_failing_migration_leaves_no_partial_version(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
+        latest = latest_migration_version(mig_dir)
+        next_ver = latest + 1
 
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual(migrate(self.conn, mig_dir), list(range(1, latest + 1)))
 
-        bad_file = mig_dir / "011_broken.sql"
+        bad_file = mig_dir / f"{next_ver:03d}_broken.sql"
         bad_file.write_text(
             "CREATE TABLE partial_table (id INTEGER PRIMARY KEY);\n"
             "THIS IS NOT VALID SQL;\n",
             encoding="utf-8",
         )
 
-        with self.assertRaisesRegex(MigrationError, "migration 11"):
+        with self.assertRaisesRegex(MigrationError, f"migration {next_ver}"):
             migrate(self.conn, mig_dir)
 
-        self.assertEqual(current_version(self.conn), 10)
+        self.assertEqual(current_version(self.conn), latest)
         partial = self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partial_table'"
         ).fetchone()
@@ -120,32 +127,36 @@ class TestMigrate(unittest.TestCase):
 
     def test_deleted_applied_migration_raises(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
-        (mig_dir / "011_extra.sql").write_text(
+        next_ver = latest_migration_version(mig_dir) + 1
+        (mig_dir / f"{next_ver:03d}_extra.sql").write_text(
             "CREATE TABLE extra (id INTEGER PRIMARY KEY);\n",
             encoding="utf-8",
         )
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+        self.assertEqual(migrate(self.conn, mig_dir), list(range(1, next_ver + 1)))
 
-        # Delete earlier applied migration while version 11 remains on disk.
+        # Delete earlier applied migration while latest+1 remains on disk.
         (mig_dir / "001_foundation.sql").unlink()
         with self.assertRaisesRegex(MigrationError, "no corresponding file"):
             migrate(self.conn, mig_dir)
 
     def test_database_version_ahead_of_disk_raises(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
-        (mig_dir / "011_extra.sql").write_text(
+        next_ver = latest_migration_version(mig_dir) + 1
+        extra_file = mig_dir / f"{next_ver:03d}_extra.sql"
+        extra_file.write_text(
             "CREATE TABLE extra (id INTEGER PRIMARY KEY);\n",
             encoding="utf-8",
         )
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+        self.assertEqual(migrate(self.conn, mig_dir), list(range(1, next_ver + 1)))
 
-        (mig_dir / "011_extra.sql").unlink()
+        extra_file.unlink()
         with self.assertRaisesRegex(MigrationError, "ahead of migrations on disk"):
             migrate(self.conn, mig_dir)
 
     def test_renamed_applied_migration_raises(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        latest = latest_migration_version(mig_dir)
+        self.assertEqual(migrate(self.conn, mig_dir), list(range(1, latest + 1)))
 
         (mig_dir / "001_foundation.sql").rename(mig_dir / "001_renamed.sql")
         with self.assertRaisesRegex(MigrationError, "name mismatch"):
@@ -163,7 +174,8 @@ class TestMigrate(unittest.TestCase):
         for keyword, sql in cases:
             with self.subTest(keyword=keyword):
                 mig_dir = _copy_packaged_migrations(self.tmp / f"mig_{keyword.lower()}")
-                (mig_dir / "011_tx.sql").write_text(sql, encoding="utf-8")
+                next_ver = latest_migration_version(mig_dir) + 1
+                (mig_dir / f"{next_ver:03d}_tx.sql").write_text(sql, encoding="utf-8")
                 conn = connect(self.tmp / f"tx_{keyword.lower()}.db")
                 try:
                     with self.assertRaisesRegex(MigrationError, keyword):
@@ -174,14 +186,15 @@ class TestMigrate(unittest.TestCase):
 
     def test_quoted_literal_containing_commit_is_accepted_and_applied(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "mig_literal_commit")
-        (mig_dir / "011_literal_commit.sql").write_text(
+        next_ver = latest_migration_version(mig_dir) + 1
+        (mig_dir / f"{next_ver:03d}_literal_commit.sql").write_text(
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);\n"
             "INSERT INTO notes (body) VALUES ('hello; COMMIT; world');\n",
             encoding="utf-8",
         )
 
-        self.assertEqual(migrate(self.conn, mig_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
-        self.assertEqual(current_version(self.conn), 11)
+        self.assertEqual(migrate(self.conn, mig_dir), list(range(1, next_ver + 1)))
+        self.assertEqual(current_version(self.conn), next_ver)
         row = self.conn.execute("SELECT body FROM notes").fetchone()
         self.assertIsNotNone(row)
         self.assertEqual(row["body"], "hello; COMMIT; world")
@@ -206,7 +219,8 @@ class TestMigrate(unittest.TestCase):
 
     def test_non_utf8_migration_raises_migration_error(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "mig_bad_utf8")
-        (mig_dir / "011_invalid_utf8.sql").write_bytes(b"\xff\xfeCREATE TABLE x (id INT);\n")
+        next_ver = latest_migration_version(mig_dir) + 1
+        (mig_dir / f"{next_ver:03d}_invalid_utf8.sql").write_bytes(b"\xff\xfeCREATE TABLE x (id INT);\n")
 
         with self.assertRaisesRegex(MigrationError, "UTF-8"):
             migrate(self.conn, mig_dir)
@@ -227,10 +241,11 @@ class TestMigrate(unittest.TestCase):
             futures = [pool.submit(worker), pool.submit(worker)]
             results = sorted(f.result() for f in futures)
 
-        self.assertEqual(results, [[], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]])
+        latest = latest_migration_version()
+        self.assertEqual(results, [[], list(range(1, latest + 1))])
         verify_conn = connect(db_path)
         try:
-            self.assertEqual(current_version(verify_conn), 10)
+            self.assertEqual(current_version(verify_conn), latest)
         finally:
             verify_conn.close()
 
@@ -268,8 +283,9 @@ class TestMigrate(unittest.TestCase):
                     "VALUES ('Archivist', 'chara_card_v2', 1, '{}', 'hash007', '2026-12-07T00:00:00+00:00')"
                 )
 
-            self.assertEqual(migrate(uconn), [8, 9, 10])
-            self.assertEqual(current_version(uconn), 10)
+            latest = latest_migration_version()
+            self.assertEqual(migrate(uconn), list(range(8, latest + 1)))
+            self.assertEqual(current_version(uconn), latest)
 
             seed_row = uconn.execute(
                 "SELECT id FROM character_cards WHERE import_hash = 'builtin:default'"
@@ -353,8 +369,9 @@ class TestMigrate(unittest.TestCase):
                     "context_tokens = 8192, revision = 7 WHERE id = 1"
                 )
 
-            self.assertEqual(migrate(uconn), [9, 10])
-            self.assertEqual(current_version(uconn), 10)
+            latest = latest_migration_version()
+            self.assertEqual(migrate(uconn), list(range(9, latest + 1)))
+            self.assertEqual(current_version(uconn), latest)
 
             seed_row = uconn.execute(
                 "SELECT id FROM character_cards WHERE import_hash = 'builtin:default'"
@@ -422,7 +439,8 @@ class TestMigrate(unittest.TestCase):
         expected_seed_json = canonical_definition_json(factory_character_definition())
 
         # 1. Fresh DB: seeds one Assistant row, sets default_character_id, canonical JSON, UTC ISO timestamp.
-        self.assertEqual(migrate(self.conn), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        latest = latest_migration_version()
+        self.assertEqual(migrate(self.conn), list(range(1, latest + 1)))
         self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
         seed_rows = self.conn.execute(
             "SELECT id, name, source_spec, normalizer_version, definition_json, import_hash, created_at "
@@ -495,8 +513,8 @@ class TestMigrate(unittest.TestCase):
                 null_conn.execute("SELECT * FROM character_cards WHERE id = ?", (imp.card_id,)).fetchone()
             )
 
-            self.assertEqual(migrate(null_conn), [10])
-            self.assertEqual(current_version(null_conn), 10)
+            self.assertEqual(migrate(null_conn), list(range(10, latest + 1)))
+            self.assertEqual(current_version(null_conn), latest)
             self.assertEqual(null_conn.execute("PRAGMA foreign_key_check").fetchall(), [])
 
             seed = get_character_card_by_catalog_key(null_conn, BUILTIN_DEFAULT_CATALOG_KEY)
@@ -557,7 +575,7 @@ class TestMigrate(unittest.TestCase):
                     "VALUES ('7', '10', NULL)"
                 )
 
-            self.assertEqual(migrate(num_conn), [10])
+            self.assertEqual(migrate(num_conn), list(range(10, latest + 1)))
             self.assertEqual(num_conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             seed = get_character_card_by_catalog_key(num_conn, BUILTIN_DEFAULT_CATALOG_KEY)
             assert seed is not None
@@ -606,8 +624,9 @@ class TestMigrate(unittest.TestCase):
             # Touch reader_conn on 009 before migration 010 runs on writer_conn.
             self.assertEqual(current_version(reader_conn), 9)
 
-            self.assertEqual(migrate(writer_conn), [10])
-            self.assertEqual(current_version(writer_conn), 10)
+            latest = latest_migration_version()
+            self.assertEqual(migrate(writer_conn), list(range(10, latest + 1)))
+            self.assertEqual(current_version(writer_conn), latest)
 
             # Start a fresh read on the original 009 reader connection using the exact pre-010 query.
             def _old_bot_query(conn: sqlite3.Connection, card_id: int) -> CharacterCardRecord:
@@ -717,6 +736,103 @@ class TestMigrate(unittest.TestCase):
         finally:
             reader_conn.close()
             writer_conn.close()
+
+    def test_migration_011_upgrade_from_010_and_rollback_chain_behavior(self) -> None:
+        mig_010_dir = self._copy_migrations_up_to(self.tmp / "mig_010", 10)
+        mig_011_dir = self._copy_migrations_up_to(self.tmp / "mig_011", 11)
+        uconn = connect(self.tmp / "upgrade_010.db")
+        try:
+            self.assertEqual(migrate(uconn, mig_010_dir), list(range(1, 11)))
+            self.assertEqual(current_version(uconn), 10)
+            with transaction(uconn):
+                uconn.execute(
+                    "UPDATE chat_settings SET enabled = 1, fallback_reply = 'stay-v10', "
+                    "base_url = 'https://provider.example/v1', model = 'model-v10', "
+                    "api_key_ciphertext = 'cipher-v10', revision = 6, "
+                    "context_tokens = 8192, context_messages = 5 WHERE id = 1"
+                )
+                uconn.execute(
+                    "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                    "VALUES ('7', '10', '2026-12-08T00:00:00+00:00', 'test')"
+                )
+
+            latest = latest_migration_version()
+            self.assertEqual(migrate(uconn), list(range(11, latest + 1)))
+            self.assertEqual(current_version(uconn), latest)
+            self.assertEqual(uconn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+            row = uconn.execute(
+                "SELECT revision, enabled, fallback_reply, base_url, model, api_key_ciphertext, "
+                "context_tokens, context_messages, tools_enabled, tool_turn_timeout_s, "
+                "web_search_timeout_s, tool_output_bytes, web_search_max_results, "
+                "web_search_requests_per_minute FROM chat_settings WHERE id = 1"
+            ).fetchone()
+            assert row is not None
+            self.assertEqual(row["revision"], 6)
+            self.assertEqual(row["enabled"], 1)
+            self.assertEqual(row["fallback_reply"], "stay-v10")
+            self.assertEqual(row["base_url"], "https://provider.example/v1")
+            self.assertEqual(row["model"], "model-v10")
+            self.assertEqual(row["api_key_ciphertext"], "cipher-v10")
+            self.assertEqual(row["context_tokens"], 8192)
+            self.assertEqual(row["context_messages"], 5)
+            self.assertEqual(row["tools_enabled"], 0)
+            self.assertEqual(row["tool_turn_timeout_s"], 30)
+            self.assertEqual(row["web_search_timeout_s"], 4)
+            self.assertEqual(row["tool_output_bytes"], 2048)
+            self.assertEqual(row["web_search_max_results"], 4)
+            self.assertEqual(row["web_search_requests_per_minute"], 12)
+            self.assertEqual(
+                uconn.execute("SELECT COUNT(*) FROM channel_chat_tools").fetchone()[0],
+                0,
+            )
+
+            # Column CHECK constraints and FK cascade on channel_allowlist.
+            for bad_sql in (
+                "UPDATE chat_settings SET tools_enabled = 2 WHERE id = 1",
+                "UPDATE chat_settings SET tool_turn_timeout_s = 16 WHERE id = 1",
+                "UPDATE chat_settings SET tool_turn_timeout_s = 31 WHERE id = 1",
+                "UPDATE chat_settings SET web_search_timeout_s = 2 WHERE id = 1",
+                "UPDATE chat_settings SET web_search_timeout_s = 5 WHERE id = 1",
+                "UPDATE chat_settings SET tool_output_bytes = 511 WHERE id = 1",
+                "UPDATE chat_settings SET tool_output_bytes = 3073 WHERE id = 1",
+                "UPDATE chat_settings SET web_search_max_results = 0 WHERE id = 1",
+                "UPDATE chat_settings SET web_search_max_results = 7 WHERE id = 1",
+                "UPDATE chat_settings SET web_search_requests_per_minute = 0 WHERE id = 1",
+                "UPDATE chat_settings SET web_search_requests_per_minute = 31 WHERE id = 1",
+            ):
+                with self.subTest(bad_sql=bad_sql):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        with transaction(uconn):
+                            uconn.execute(bad_sql)
+
+            with transaction(uconn):
+                uconn.execute(
+                    "INSERT INTO channel_chat_tools (guild_id, channel_id, tool_name) "
+                    "VALUES ('7', '10', 'web_search')"
+                )
+            with transaction(uconn):
+                uconn.execute(
+                    "DELETE FROM channel_allowlist WHERE guild_id = '7' AND channel_id = '10'"
+                )
+            self.assertEqual(
+                uconn.execute("SELECT COUNT(*) FROM channel_chat_tools").fetchone()[0],
+                0,
+            )
+
+            # Against a v11 DB, a 001-010 chain fails as ahead of expected, while retaining
+            # byte-identical 011 succeeds with zero migrations reapplied.
+            v11_conn = connect(self.tmp / "disposable_v11.db")
+            try:
+                self.assertEqual(migrate(v11_conn, mig_011_dir), list(range(1, 12)))
+                self.assertEqual(current_version(v11_conn), 11)
+                with self.assertRaisesRegex(MigrationError, "ahead of migrations on disk"):
+                    migrate(v11_conn, mig_010_dir)
+                self.assertEqual(migrate(v11_conn, mig_011_dir), [])
+            finally:
+                v11_conn.close()
+        finally:
+            uconn.close()
 
 
 if __name__ == "__main__":

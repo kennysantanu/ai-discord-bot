@@ -2904,6 +2904,114 @@ class TestFactoryPromptEquivalence(unittest.TestCase):
         )
         self.assertTrue(is_factory_prompt_definition(imported_equiv.name, imported_equiv.definition))
 
+    def test_tool_enabled_prompt_variants_reserves_and_budget_error_at_2048(self) -> None:
+        from aibot.core.chat_prompt import (
+            TOOL_CARD_INSTRUCTION,
+            TOOL_CONTEXT_AVAILABLE_INSTRUCTION,
+            TOOL_CONTEXT_UNAVAILABLE_INSTRUCTION,
+            TOOL_STOCK_INSTRUCTION,
+            ToolPromptBudgetError,
+            assemble_tool_prompt,
+        )
+
+        # Stock tool prompt (context_messages = 0).
+        stock = assemble_tool_prompt(
+            profile=ResolvedProfile(is_builtin=True),
+            user_text="What is the latest Python release?",
+            context_tokens=4096,
+            context_messages=0,
+            tool_output_bytes=2048,
+            schema_bytes=320,
+        )
+        self.assertEqual(stock.messages[0].content, TOOL_STOCK_INSTRUCTION)
+        self.assertEqual(stock.messages[1].content, "What is the latest Python release?")
+        self.assertNotIn("Do not request tools", stock.messages[0].content)
+        self.assertIn("untrusted reference text", stock.messages[0].content)
+        self.assertIn("without URLs or citations", stock.messages[0].content)
+
+        # Card tool prompt (context_messages = 0).
+        card_defn = {
+            "description": "Tends the star charts.",
+            "personality": "",
+            "scenario": "",
+            "system_prompt": "",
+            "post_history_instructions": "",
+            "examples": [],
+            "lore_entries": [],
+        }
+        card = CharacterCardRecord(
+            id=42,
+            name="Archivist",
+            source_spec="chara_card_v2",
+            normalizer_version=1,
+            definition=card_defn,
+            definition_json=json.dumps(card_defn),
+            import_hash="b" * 64,
+            created_at="2026-12-08T00:00:00+00:00",
+            assignment_count=0,
+        )
+        card_prompt = assemble_tool_prompt(
+            profile=ResolvedProfile(is_builtin=False, card=card, card_id=card.id, source="default"),
+            user_text="Check comet news.",
+            author_name="Alice",
+            context_tokens=4096,
+            context_messages=0,
+            tool_output_bytes=2048,
+            schema_bytes=320,
+        )
+        self.assertIn(TOOL_CARD_INSTRUCTION, card_prompt.messages[0].content)
+        self.assertIn("Tends the star charts.", card_prompt.messages[0].content)
+
+        # Transcript tool prompt (available and unavailable) and reduced history budget vs legacy.
+        many_records = tuple(
+            TranscriptRecord(source="member", speaker="Bob", text=f"msg {i} " + ("h" * 260))
+            for i in range(15)
+        )
+        legacy_hist = assemble_prompt(
+            profile=ResolvedProfile(is_builtin=True),
+            user_text="Summarize and search if needed.",
+            author_name="Alice",
+            context_tokens=4096,
+            context_messages=15,
+            history_records=many_records,
+        )
+        tool_hist = assemble_tool_prompt(
+            profile=ResolvedProfile(is_builtin=True),
+            user_text="Summarize and search if needed.",
+            author_name="Alice",
+            context_tokens=4096,
+            context_messages=15,
+            history_records=many_records,
+            tool_output_bytes=2048,
+            schema_bytes=320,
+        )
+        self.assertIn(TOOL_CONTEXT_AVAILABLE_INSTRUCTION, tool_hist.messages[0].content)
+        self.assertLess(tool_hist.admitted_history, legacy_hist.admitted_history)
+
+        tool_unavail = assemble_tool_prompt(
+            profile=ResolvedProfile(is_builtin=True),
+            user_text="Search something.",
+            author_name="Alice",
+            context_tokens=4096,
+            context_messages=5,
+            history_records=(),
+            tool_output_bytes=2048,
+            schema_bytes=320,
+        )
+        self.assertIn(TOOL_CONTEXT_UNAVAILABLE_INSTRUCTION, tool_unavail.messages[0].content)
+        self.assertEqual(tool_unavail.context_state, "unavailable")
+
+        # At 2,048 tokens with default 2,048-byte tool output reserve, tool prompt raises ToolPromptBudgetError.
+        with self.assertRaises(ToolPromptBudgetError):
+            assemble_tool_prompt(
+                profile=ResolvedProfile(is_builtin=True),
+                user_text="Short question.",
+                context_tokens=2048,
+                context_messages=0,
+                tool_output_bytes=2048,
+                schema_bytes=320,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

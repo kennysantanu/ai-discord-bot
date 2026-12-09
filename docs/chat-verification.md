@@ -9,7 +9,7 @@ guild, data volume, or provider key for automated tests.
 Install `requirements.txt` in an isolated environment. Run these checks:
 
 ```sh
-python -m unittest tests.test_chat_prompt tests.test_chat_provider tests.test_chat_listener tests.test_chat_panel tests.test_chat_settings tests.test_client_startup tests.test_runner tests.test_reconcile tests.test_migrate tests.test_cli -v
+python -m unittest tests.test_chat_provider tests.test_chat_prompt tests.test_chat_listener tests.test_chat_tools tests.test_searxng tests.test_chat_settings tests.test_chat_panel tests.test_channels tests.test_character_cards tests.test_migrate -v
 python -m unittest discover -s tests -v
 ```
 
@@ -94,3 +94,32 @@ versions, model identifier, and outcome without credentials or message contents.
 
 No real Discord, LM Studio, OpenAI, or OpenCode Go compatibility is claimed by
 the local fixture suite. Do not deploy as part of verification.
+
+## Tool calling and SearXNG checks
+
+1. **Automated tool and search checks**: `tests.test_chat_tools` and
+   `tests.test_searxng` cover the two-request loop, all `finish_reason` paths,
+   strict JSON-schema validation, freshness suppression on mid-turn mutations,
+   operator filtering, equal-share hit packing, 24 KiB wire measurement, inflight
+   and rolling rate limits, destination/redirect/size/encoding/media-type
+   rejection, and a full fake-provider → fake-SearXNG → fake-provider canary round
+   trip verifying query/title/snippet log redaction.
+2. **Isolated Compose verification**: use a dedicated project (`-p aibot-verify`)
+   with a disposable env file (`AIBOT_PANEL_PUBLISH_PORT=18080`,
+   `AIBOT_SEARXNG_PUBLISH_PORT=18888`, dummy Discord settings) without touching
+   production data or volumes. Validate `docker compose config --format json` for
+   base and `docker-compose.chat.yml`, verify `searxng` publishes only
+   `127.0.0.1:<port>:8080` and joins only the non-internal bridge `search`
+   network, confirm `bot` receives `AIBOT_SEARXNG_ORIGIN`, and run a one-shot
+   `bot` probe (`--no-deps`) testing `/healthz`, the real `aibot.core.searxng`
+   client, and a raw `timeout_limit=10` JSON query completing under `3.5` seconds.
+   Confirm `127.0.0.1:18888/healthz` answers on loopback and fails from a LAN peer,
+   repeat after `docker compose restart searxng`, and clean up with `down -v`.
+3. **Gateway timing and Discord smoke test**: before opting in any live channel,
+   measure repeated max-length (`max_tokens: 512`) round-one direct answers with
+   tools advertised and verify p95 is at or below the derived first-round cap
+   (`20` s at default `30/4` budgets), and verify a forced search continuation fits
+   within the turn deadline and `6`-second reserve. Opt in one authorized test
+   channel, verify one direct answer and one public search question (single final
+   message, no edits/citations), and verify turning the global tools switch off
+   returns the next mention to the legacy single request.

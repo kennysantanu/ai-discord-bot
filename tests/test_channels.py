@@ -25,7 +25,7 @@ from aibot.core.channels import channel_allowed
 from aibot.core.config import Config
 from aibot.core.db import connect, transaction
 from aibot.core.logging import configure_logging
-from aibot.core.migrate import current_version, default_migrations_dir, migrate
+from aibot.core.migrate import current_version, default_migrations_dir, latest_migration_version, migrate
 
 
 class _FakeResponse:
@@ -510,8 +510,9 @@ class TestBotChannelEnforcementAndCatalog(unittest.IsolatedAsyncioTestCase):
                 uconn.execute(
                     "INSERT INTO config (key, value_json) VALUES ('test_key', '\"kept\"')"
                 )
-            self.assertEqual(migrate(uconn), [5, 6, 7, 8, 9, 10])
-            self.assertEqual(current_version(uconn), 10)
+            latest = latest_migration_version()
+            self.assertEqual(migrate(uconn), list(range(5, latest + 1)))
+            self.assertEqual(current_version(uconn), latest)
             kept = uconn.execute("SELECT value_json FROM config WHERE key = 'test_key'").fetchone()
             self.assertEqual(kept["value_json"], '"kept"')
             self.assertEqual(

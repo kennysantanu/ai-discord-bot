@@ -1779,6 +1779,419 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             await self.chat.handle(msg_off, 99)
         msg_off.reply.assert_not_awaited()
 
+    async def test_tool_loop_dispatch_thread_inheritance_freshness_and_2048_legacy_fallback(self) -> None:
+        from aibot.core.chat_provider import TextTurn, ToolCall, ToolCallTurn
+        from aibot.core.chat_settings import (
+            ChannelToolChange,
+            ChatToolsUpdate,
+            load_chat_settings_row,
+            update_chat_tools,
+        )
+        from aibot.core.chat_tools import (
+            ToolResult,
+            ToolSpec,
+            WEB_SEARCH_PARAMETERS,
+            WEB_SEARCH_TOOL_NAME,
+        )
+        from aibot.core.searxng import SearchHit
+
+        self.enable()
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO guild_channels (guild_id, channel_id, name, kind, updated_at) "
+                "VALUES ('7', '10', 'general', 'text', '2026-12-08T00:00:00+00:00')"
+            )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('7', '10', '2026-12-08T00:00:00+00:00', 'panel'), "
+                "('7', '77', '2026-12-08T00:00:00+00:00', 'panel')"
+            )
+
+        rev = load_chat_settings_row(self.conn).revision
+        update_chat_tools(
+            self.conn,
+            ChatToolsUpdate(
+                expected_revision=rev,
+                tools_enabled=True,
+                tool_turn_timeout_s=30,
+                web_search_timeout_s=4,
+                tool_output_bytes=2048,
+                web_search_max_results=4,
+                web_search_requests_per_minute=12,
+                channel_tools=(ChannelToolChange("7", "10", "web_search", True),),
+            ),
+            registered_tools=("web_search",),
+            actor="panel",
+        )
+
+        # 1. Eligible mention in opted-in channel runs tool loop and posts one final reply.
+        search_calls: list[str] = []
+
+        async def _fake_search(args, _ctx):
+            search_calls.append(str(args["query"]))
+            return ToolResult(ok=True, hits=(SearchHit("Python", "Python 3.13 released."),))
+
+        tool_provider = SimpleNamespace(
+            complete=AsyncMock(return_value="legacy reply"),
+            complete_turn=AsyncMock(
+                side_effect=[
+                    ToolCallTurn(tool_calls=(ToolCall("c1", "web_search", '{"query":"python release"}'),)),
+                    TextTurn(text="Python 3.13 is the latest release.", finish_reason="stop"),
+                ]
+            ),
+        )
+        registry = {
+            WEB_SEARCH_TOOL_NAME: ToolSpec(
+                name=WEB_SEARCH_TOOL_NAME,
+                label="Web search",
+                description="Search web.",
+                parameters=WEB_SEARCH_PARAMETERS,
+                handler=_fake_search,
+            )
+        }
+        chat = MentionChat(
+            self.config,
+            self.conn,
+            tool_provider,
+            cooldowns=MentionCooldowns(clock=lambda: self.now),
+            tool_registry=registry,
+        )
+        msg1 = message("<@99> latest python?")
+        await chat.handle(msg1, 99)
+        self.assertEqual(search_calls, ["python release"])
+        self.assertEqual(tool_provider.complete_turn.await_count, 2)
+        tool_provider.complete.assert_not_awaited()
+        self.assert_reply(msg1, "Python 3.13 is the latest release.")
+
+        # 2. Thread under allowed parent inherits web_search; directly allowlisted thread without
+        # allowed parent uses legacy single request with zero tools.
+        self.now += 20
+        tool_provider.complete_turn = AsyncMock(
+            side_effect=[TextTurn(text="thread tool answer", finish_reason="stop")]
+        )
+        msg_thread = message("<@99> thread question", channel=11, parent=10)
+        await chat.handle(msg_thread, 99)
+        self.assertEqual(tool_provider.complete_turn.await_count, 1)
+        self.assert_reply(msg_thread, "thread tool answer")
+
+        self.now += 20
+        tool_provider.complete = AsyncMock(return_value="direct thread legacy")
+        tool_provider.complete_turn = AsyncMock()
+        msg_direct_thread = message("<@99> direct thread", channel=77, parent=88)
+        await chat.handle(msg_direct_thread, 99)
+        tool_provider.complete.assert_awaited_once()
+        tool_provider.complete_turn.assert_not_awaited()
+        self.assert_reply(msg_direct_thread, "direct thread legacy")
+
+        # 3. Freshness mutations inside fake handler (for both hit-returning and failing handlers)
+        # suppress round two and suppress Discord delivery.
+        mutation_cases = (
+            ("bump_rev_hit", True, "UPDATE chat_settings SET revision = revision + 1 WHERE id = 1"),
+            ("bump_rev_fail", False, "UPDATE chat_settings SET revision = revision + 1 WHERE id = 1"),
+            ("disable_chat", True, "UPDATE chat_settings SET enabled = 0 WHERE id = 1"),
+            ("disable_tools", True, "UPDATE chat_settings SET tools_enabled = 0 WHERE id = 1"),
+            ("remove_tool_row", True, "DELETE FROM channel_chat_tools WHERE guild_id = '7' AND channel_id = '10'"),
+            ("remove_channel", True, "DELETE FROM channel_allowlist WHERE guild_id = '7' AND channel_id = '10'"),
+        )
+        for label, returns_hits, mutation_sql in mutation_cases:
+            with self.subTest(label=label):
+                # Restore clean enabled state before each mutation case.
+                with transaction(self.conn):
+                    self.conn.execute(
+                        "UPDATE chat_settings SET enabled = 1, tools_enabled = 1 WHERE id = 1"
+                    )
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                        "VALUES ('7', '10', '2026-12-08T00:00:00+00:00', 'panel')"
+                    )
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO channel_chat_tools (guild_id, channel_id, tool_name) "
+                        "VALUES ('7', '10', 'web_search')"
+                    )
+
+                async def _mutating_search(_args, _ctx, sql=mutation_sql, ok=returns_hits):
+                    with transaction(self.conn):
+                        self.conn.execute(sql)
+                    if ok:
+                        return ToolResult(ok=True, hits=(SearchHit("T", "S"),))
+                    return ToolResult(ok=False, error_category="empty_results")
+
+                mut_provider = SimpleNamespace(
+                    complete=AsyncMock(),
+                    complete_turn=AsyncMock(
+                        return_value=ToolCallTurn(
+                            tool_calls=(ToolCall("c1", "web_search", '{"query":"check"}'),)
+                        )
+                    ),
+                )
+                mut_chat = MentionChat(
+                    self.config,
+                    self.conn,
+                    mut_provider,
+                    cooldowns=MentionCooldowns(clock=lambda: self.now),
+                    tool_registry={
+                        WEB_SEARCH_TOOL_NAME: ToolSpec(
+                            name=WEB_SEARCH_TOOL_NAME,
+                            label="Web search",
+                            description="Search web.",
+                            parameters=WEB_SEARCH_PARAMETERS,
+                            handler=_mutating_search,
+                        )
+                    },
+                )
+                self.now += 20
+                mut_msg = message("<@99> check freshness")
+                await mut_chat.handle(mut_msg, 99)
+                self.assertEqual(mut_provider.complete_turn.await_count, 1)
+                mut_msg.reply.assert_not_awaited()
+
+        # 4. Runtime fixture at context_tokens=2048 with search available falls back to legacy
+        # single request when the tool prompt plus reserve cannot fit.
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE chat_settings SET enabled = 1, tools_enabled = 1, "
+                "context_tokens = 2048, tool_output_bytes = 2048 WHERE id = 1"
+            )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('7', '10', '2026-12-08T00:00:00+00:00', 'panel')"
+            )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO channel_chat_tools (guild_id, channel_id, tool_name) "
+                "VALUES ('7', '10', 'web_search')"
+            )
+        fallback_search = AsyncMock()
+        fallback_provider = SimpleNamespace(
+            complete=AsyncMock(return_value="legacy 2048 reply"),
+            complete_turn=AsyncMock(),
+        )
+        fallback_chat = MentionChat(
+            self.config,
+            self.conn,
+            fallback_provider,
+            cooldowns=MentionCooldowns(clock=lambda: self.now),
+            tool_registry={
+                WEB_SEARCH_TOOL_NAME: ToolSpec(
+                    name=WEB_SEARCH_TOOL_NAME,
+                    label="Web search",
+                    description="Search web.",
+                    parameters=WEB_SEARCH_PARAMETERS,
+                    handler=fallback_search,
+                )
+            },
+        )
+        self.now += 20
+        msg_2048 = message("<@99> Short prompt fitting legacy at 2048")
+        await fallback_chat.handle(msg_2048, 99)
+        fallback_provider.complete.assert_awaited_once()
+        fallback_provider.complete_turn.assert_not_awaited()
+        fallback_search.assert_not_awaited()
+        self.assert_reply(msg_2048, "legacy 2048 reply")
+
+        # 5. Round-two failure returns generic FAILURE_REPLY without exposing error categories.
+        with transaction(self.conn):
+            self.conn.execute("UPDATE chat_settings SET context_tokens = 4096 WHERE id = 1")
+        r2_fail_provider = SimpleNamespace(
+            complete=AsyncMock(),
+            complete_turn=AsyncMock(
+                side_effect=[
+                    ToolCallTurn(tool_calls=(ToolCall("c1", "web_search", '{"query":"q"}'),)),
+                    TextTurn(text="", finish_reason="stop"),
+                ]
+            ),
+        )
+        r2_fail_chat = MentionChat(
+            self.config,
+            self.conn,
+            r2_fail_provider,
+            cooldowns=MentionCooldowns(clock=lambda: self.now),
+            tool_registry=registry,
+        )
+        self.now += 20
+        msg_fail = message("<@99> trigger round two blank")
+        with self.assertLogs("aibot.bot.chat", level="WARNING") as fail_logs:
+            await r2_fail_chat.handle(msg_fail, 99)
+        self.assert_reply(msg_fail, FAILURE_REPLY)
+        self.assertNotIn("invalid_response", msg_fail.reply.call_args.args[0])
+        self.assertEqual([r.category for r in fail_logs.records], ["invalid_response"])
+
+    async def test_db_injected_invalid_timeout_pair_falls_back_to_legacy_single_request(self) -> None:
+        from aibot.core.chat_settings import (
+            ChannelToolChange,
+            ChatToolsUpdate,
+            load_chat_settings_row,
+            update_chat_tools,
+        )
+        from aibot.core.chat_tools import (
+            ToolSpec,
+            WEB_SEARCH_PARAMETERS,
+            WEB_SEARCH_TOOL_NAME,
+        )
+
+        self.enable()
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO guild_channels (guild_id, channel_id, name, kind, updated_at) "
+                "VALUES ('7', '10', 'general', 'text', '2026-12-08T00:00:00+00:00')"
+            )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('7', '10', '2026-12-08T00:00:00+00:00', 'panel')"
+            )
+        rev = load_chat_settings_row(self.conn).revision
+        update_chat_tools(
+            self.conn,
+            ChatToolsUpdate(
+                expected_revision=rev,
+                tools_enabled=True,
+                tool_turn_timeout_s=30,
+                web_search_timeout_s=4,
+                tool_output_bytes=2048,
+                web_search_max_results=4,
+                web_search_requests_per_minute=12,
+                channel_tools=(ChannelToolChange("7", "10", "web_search", True),),
+            ),
+            registered_tools=("web_search",),
+            actor="panel",
+        )
+        # Inject an invalid stored pair (17 s turn / 4 s search -> derived 7 s < 8 s minimum)
+        # directly into SQLite, bypassing the panel validator.
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE chat_settings SET tool_turn_timeout_s = 17, web_search_timeout_s = 4 WHERE id = 1"
+            )
+
+        search_handler = AsyncMock()
+        provider = SimpleNamespace(
+            complete=AsyncMock(return_value="legacy reply for invalid timeout pair"),
+            complete_turn=AsyncMock(),
+        )
+        chat = MentionChat(
+            self.config,
+            self.conn,
+            provider,
+            cooldowns=MentionCooldowns(clock=lambda: self.now),
+            tool_registry={
+                WEB_SEARCH_TOOL_NAME: ToolSpec(
+                    name=WEB_SEARCH_TOOL_NAME,
+                    label="Web search",
+                    description="Search web.",
+                    parameters=WEB_SEARCH_PARAMETERS,
+                    handler=search_handler,
+                )
+            },
+        )
+        msg = message("<@99> hello with invalid timeout pair")
+        await chat.handle(msg, 99)
+        provider.complete.assert_awaited_once()
+        provider.complete_turn.assert_not_awaited()
+        search_handler.assert_not_awaited()
+        sent_messages = provider.complete.call_args.args[3]
+        self.assertEqual(sent_messages[0].content, SYSTEM_INSTRUCTION)
+        self.assert_reply(msg, "legacy reply for invalid timeout pair")
+
+    async def test_round_one_tool_payload_over_24kib_falls_back_to_legacy_request(self) -> None:
+        from aibot.core.chat_prompt import assemble_tool_prompt as real_assemble_tool_prompt
+        from aibot.core.chat_provider import MAX_TOOL_WIRE_BYTES, serialize_tool_request_bytes
+        from aibot.core.chat_settings import (
+            ChannelToolChange,
+            ChatToolsUpdate,
+            load_chat_settings_row,
+            update_chat_tools,
+        )
+        from aibot.core.chat_tools import (
+            ToolSpec,
+            WEB_SEARCH_PARAMETERS,
+            WEB_SEARCH_TOOL_NAME,
+        )
+
+        self.enable()
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO guild_channels (guild_id, channel_id, name, kind, updated_at) "
+                "VALUES ('7', '10', 'general', 'text', '2026-12-08T00:00:00+00:00')"
+            )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('7', '10', '2026-12-08T00:00:00+00:00', 'panel')"
+            )
+        # A card full of quote characters fits raw UTF-8 content and context budgets in
+        # assemble_tool_prompt(), but JSON escaping doubles its serialized wire size past 24 KiB.
+        quote_card_id = self._import_card(
+            "QuoteHeavy",
+            description='"' * 14000,
+        )
+        rev = load_chat_settings_row(self.conn).revision
+        update_chat_profiles(
+            self.conn,
+            ChatProfilesUpdate(
+                expected_revision=rev,
+                default_character_id=quote_card_id,
+                context_tokens=32768,
+            ),
+            actor="panel",
+        )
+        rev = load_chat_settings_row(self.conn).revision
+        update_chat_tools(
+            self.conn,
+            ChatToolsUpdate(
+                expected_revision=rev,
+                tools_enabled=True,
+                tool_turn_timeout_s=30,
+                web_search_timeout_s=4,
+                tool_output_bytes=512,
+                web_search_max_results=4,
+                web_search_requests_per_minute=12,
+                channel_tools=(ChannelToolChange("7", "10", "web_search", True),),
+            ),
+            registered_tools=("web_search",),
+            actor="panel",
+        )
+
+        assembled_results = []
+
+        def _spy_assemble_tool_prompt(*args, **kwargs):
+            result = real_assemble_tool_prompt(*args, **kwargs)
+            assembled_results.append(result)
+            return result
+
+        search_handler = AsyncMock()
+        tool_spec = ToolSpec(
+            name=WEB_SEARCH_TOOL_NAME,
+            label="Web search",
+            description="Search web.",
+            parameters=WEB_SEARCH_PARAMETERS,
+            handler=search_handler,
+        )
+        provider = SimpleNamespace(
+            complete=AsyncMock(return_value="legacy reply after 24kib fallback"),
+            complete_turn=AsyncMock(),
+        )
+        chat = MentionChat(
+            self.config,
+            self.conn,
+            provider,
+            cooldowns=MentionCooldowns(clock=lambda: self.now),
+            tool_registry={WEB_SEARCH_TOOL_NAME: tool_spec},
+        )
+        msg = message("<@99> hello quote heavy")
+        with patch("aibot.bot.chat.assemble_tool_prompt", side_effect=_spy_assemble_tool_prompt):
+            await chat.handle(msg, 99)
+
+        # Confirm assemble_tool_prompt succeeded and its serialized round-one payload exceeded 24 KiB.
+        self.assertEqual(len(assembled_results), 1)
+        wire = serialize_tool_request_bytes(
+            "test-model",
+            assembled_results[0].messages,
+            tools=[tool_spec.to_provider_tool()],
+        )
+        self.assertGreater(len(wire), MAX_TOOL_WIRE_BYTES)
+
+        provider.complete.assert_awaited_once()
+        provider.complete_turn.assert_not_awaited()
+        search_handler.assert_not_awaited()
+        self.assert_reply(msg, "legacy reply after 24kib fallback")
+
 
 if __name__ == "__main__":
     unittest.main()
