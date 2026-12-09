@@ -9,7 +9,7 @@ A single-guild Discord bot with a SQLite-backed feature registry and a small adm
 - Features are rows in SQLite. Toggling one loads or unloads its module and re-syncs the guild command tree, without a restart.
 - The panel covers a live dashboard, feature switches, persona editing with history and restore, an audit log of every change, and settings for password rotation and session revocation.
 - The persona, tone and behaviour text lives in the database and is edited in the panel, with history and restore. It is never committed.
-- The bot replies to direct mentions in allowed channels and threads. Chat starts off and replies locally with `zzz`. The **Chat** panel page configures a Chat Completions provider, a write-only API key, assistant profiles, model context size, and opt-in **Recent channel context** (`0–25`, default `0`). See [chat setup and behavior](docs/chat.md).
+- The bot replies to direct mentions in allowed channels and threads. Chat starts off and replies locally with `zzz`. The **Chat** panel page configures a Chat Completions provider, a write-only API key, assistant profiles, model context size, and **Recent channel context** (`0 to 25`, default `10`). See [chat setup and behavior](docs/chat.md).
 
 ## Layout
 
@@ -27,7 +27,7 @@ tests/          unittest suite
 
 ## Quick start
 
-Python 3.11 and a Discord application with a bot token. Enable the **Message Content** privileged intent in the Discord Developer Portal and grant **Read Message History** in allowed channels if you plan to use opt-in recent channel context; if Discord rejects Message Content at startup (`4014`), the bot logs `channel_context_unavailable` (`message_content_denied`) and reconnects once in degraded mode without Message Content so direct mentions keep working without channel history.
+Python 3.11 and a Discord application with a bot token. To use recent channel context, which defaults to 10 messages, enable the **Message Content** privileged intent in the Discord Developer Portal and grant **Read Message History** in allowed channels. If Discord rejects Message Content at startup (`4014`), the bot logs `channel_context_unavailable` (`message_content_denied`) and reconnects once in degraded mode without Message Content so direct mentions keep working without channel history.
 
 ```sh
 python3 -m venv .venv && . .venv/bin/activate

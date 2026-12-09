@@ -203,16 +203,18 @@ context-free payload. Use a coordinated restart of both services:
    matching Fernet key file.
 3. Record the previous bot and panel image versions so you can restore them if
    needed.
-4. Start the upgraded bot service first so it applies migration 010, then start
-   the upgraded panel service.
+4. Start the upgraded bot service first so it applies pending migrations. Then
+   start the upgraded panel service.
 5. Verify that both services start cleanly and that startup logs report
-   `version=10`. Running `python -m aibot migrate` applies pending migrations
-   rather than performing a read-only check.
+   `version=12`. The `python -m aibot migrate` command applies pending migrations.
 
 To roll back migration 010, stop both services, restore the pre-010 SQLite
 backup and its matching Fernet key file, and start both previous images.
 Changes saved after the backup are lost on restore. Do not delete rows from
 `schema_migrations` or manually alter the database to bypass the version check.
+
+After migration 012, an older image refuses to start because the database
+version is ahead of the migrations in that image.
 
 ## Manage and edit characters
 
@@ -312,15 +314,15 @@ and context** form (`POST /chat/profiles`) with four controls:
   to `4096`. The help text shows an approximate usable request size estimate
   after subtracting the mandatory fixed system text. Actual capacity varies with
   non-ASCII text, emoji, and active card fields.
-- **Recent channel context**: an integer from `0` to `25`, defaulting to `0` on
-  both fresh installs and upgrades (`10` is a typical value). Setting `0` turns
-  off recent channel context completely and skips history fetches. With a count
-  above `0`, accepted mentions can send up to that many recent messages from the
-  same allowed channel or thread to the configured provider. This can include
-  people who have never mentioned the bot. The bot keeps no transcript, and the
-  configured provider's retention policy applies. The Discord app needs **Message
-  Content** access in the Developer Portal and the bot needs **Read Message
-  History** in that channel.
+- **Recent channel context**: an integer from `0` to `25`, defaulting to `10` on
+  fresh installs. Migration 012 moves untouched installs to `10` once and
+  preserves saved values, including `0`. Setting `0` turns off recent channel
+  context and skips history fetches. With a count above `0`, accepted mentions
+  can send up to that many recent messages from the same allowed channel or
+  thread to the configured provider. This can include people who have never
+  mentioned the bot. The bot keeps no transcript, and the configured provider's
+  retention policy applies. The Discord app needs **Message Content** access in
+  the Developer Portal and the bot needs **Read Message History** in that channel.
 - **Allowed channel assignments**: set each catalogued allowed channel to
   **Inherit** (uses **Default assistant**), **Stock assistant** (explicitly
   overrides a card default with the stock prompt), or a specific character card.

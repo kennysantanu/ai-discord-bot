@@ -68,6 +68,8 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.config = Config("test", Path(self.tmp.name) / "test.db", 7, None, "WARNING")
         self.conn = connect(self.config.db_path)
         migrate(self.conn)
+        # Tests that cover history set a positive count explicitly.
+        self.conn.execute("UPDATE chat_settings SET context_messages = 0 WHERE id = 1")
         self.conn.execute("INSERT INTO channel_allowlist VALUES ('7', '10', 'now', 'test')")
         self.provider = SimpleNamespace(complete=AsyncMock(return_value="model reply"))
         self.now = 100.0
