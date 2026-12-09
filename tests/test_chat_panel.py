@@ -1985,5 +1985,377 @@ class TestChatScopedStyles(unittest.TestCase):
         self.assertIn("@media (max-width: 639px)", block)
 
 
+@unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
+class TestChatToolsPanel(_ChatPanelFixture):
+    def _seed_guild_and_channels(self, channels: tuple[tuple[str, str], ...] = (("10", "general"),)) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO bot_status (id, started_at, last_beat_at, guild_id, command_count, version, gateway_connected) "
+            "VALUES (1, '2026-12-08T00:00:00+00:00', '2026-12-08T00:00:00+00:00', '7', 0, '0.1', 1)"
+        )
+        for cid, name in channels:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO guild_channels (guild_id, channel_id, name, kind, updated_at) "
+                "VALUES ('7', ?, ?, 'text', '2026-12-08T00:00:00+00:00')",
+                (cid, name),
+            )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                "VALUES ('7', ?, '2026-12-08T00:00:00+00:00', 'panel')",
+                (cid,),
+            )
+
+    def _tools_form(self, **overrides: str) -> dict[str, str]:
+        row = load_chat_settings_row(self.conn)
+        data = {
+            "csrf_token": self.csrf,
+            "revision": str(row.revision),
+            "guild_id": "7",
+            "tool_turn_timeout_s": str(row.tool_turn_timeout_s),
+            "web_search_timeout_s": str(row.web_search_timeout_s),
+            "tool_output_bytes": str(row.tool_output_bytes),
+            "web_search_max_results": str(row.web_search_max_results),
+            "web_search_requests_per_minute": str(row.web_search_requests_per_minute),
+        }
+        if row.tools_enabled:
+            data["tools_enabled"] = "on"
+        data.update(overrides)
+        return data
+
+    async def test_tools_auth_csrf_validation_preserve_provider_ciphertext_and_audit(self) -> None:
+        self._seed_guild_and_channels((("10", "general"), ("20", "research")))
+        r_prov = await self.save_provider(api_key="fixture-secret-preserve")
+        self.assertEqual(r_prov.status_code, 303)
+        self.provider.probe.reset_mock()
+
+        before = load_chat_settings_row(self.conn)
+        assert before.api_key_ciphertext is not None
+
+        # Unauthenticated POST /chat/tools redirects; missing CSRF returns 403.
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://test") as anon:
+            r_anon = await anon.post("/chat/tools", data=self._tools_form())
+            self.assertEqual(r_anon.status_code, 303)
+        r_csrf = await self.client.post("/chat/tools", data={"revision": str(before.revision)})
+        self.assertEqual(r_csrf.status_code, 403)
+
+        # Invalid timeout combos, strict ints, unknown tool, invalid toggle value -> 400.
+        for bad in (
+            {"web_search_timeout_s": "2"},
+            {"web_search_timeout_s": "3", "tool_turn_timeout_s": "16"},
+            {"web_search_timeout_s": "4", "tool_turn_timeout_s": "17"},
+            {"tool_turn_timeout_s": "31"},
+            {"tool_output_bytes": "511"},
+            {"channel_tool:10:unknown_tool": "on"},
+            {"channel_tool:10:web_search": "maybe"},
+            {"guild_id": "999"},
+        ):
+            with self.subTest(bad=bad):
+                res = await self.client.post("/chat/tools", data=self._tools_form(**bad))
+                self.assertEqual(res.status_code, 400)
+                self.assertEqual(load_chat_settings_row(self.conn).revision, before.revision)
+
+        # Valid save updates budgets + channel 10 toggle, bumps revision, writes audit, zero probes,
+        # and preserves base_url, model, and raw api_key_ciphertext byte-for-byte.
+        r_ok = await self.client.post(
+            "/chat/tools",
+            data=self._tools_form(
+                tools_enabled="on",
+                tool_turn_timeout_s="24",
+                web_search_timeout_s="4",
+                tool_output_bytes="2048",
+                web_search_max_results="5",
+                web_search_requests_per_minute="15",
+                **{"channel_tool:10:web_search": "on"},
+            ),
+        )
+        self.assertEqual(r_ok.status_code, 303, r_ok.text)
+        self.provider.probe.assert_not_awaited()
+
+        after = load_chat_settings_row(self.conn)
+        self.assertEqual(after.revision, before.revision + 1)
+        self.assertTrue(after.tools_enabled)
+        self.assertEqual(after.tool_turn_timeout_s, 24)
+        self.assertEqual(after.web_search_max_results, 5)
+        self.assertEqual(after.web_search_requests_per_minute, 15)
+        self.assertEqual(after.base_url, before.base_url)
+        self.assertEqual(after.model, before.model)
+        self.assertEqual(
+            after.api_key_ciphertext.encode("ascii"),
+            before.api_key_ciphertext.encode("ascii"),
+        )
+        audit_row = self.conn.execute(
+            "SELECT change_json FROM audit_log WHERE action = 'chat.tools.update' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert audit_row is not None
+        audit_data = json.loads(audit_row["change_json"])
+        self.assertEqual(audit_data["revision"], after.revision)
+        self.assertEqual(
+            audit_data["channel_tool_toggles"],
+            [{"after": True, "before": False, "channel_id": "10", "guild_id": "7", "tool_name": "web_search"}],
+        )
+
+    async def test_channels_remove_explicitly_clears_tools_records_audit_and_reallow_starts_off(self) -> None:
+        self._seed_guild_and_channels((("10", "general"),))
+        r_enable = await self.client.post(
+            "/chat/tools",
+            data=self._tools_form(tools_enabled="on", **{"channel_tool:10:web_search": "on"}),
+        )
+        self.assertEqual(r_enable.status_code, 303)
+        rev_before = load_chat_settings_row(self.conn).revision
+
+        r_rm = await self.client.post(
+            "/channels/remove",
+            data={"csrf_token": self.csrf, "guild_id": "7", "channel_id": "10"},
+        )
+        self.assertEqual(r_rm.status_code, 303)
+        self.assertEqual(load_chat_settings_row(self.conn).revision, rev_before + 1)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM channel_chat_tools WHERE channel_id = '10'").fetchone()[0],
+            0,
+        )
+        audit_row = self.conn.execute(
+            "SELECT change_json FROM audit_log WHERE action = 'channel.remove' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert audit_row is not None
+        audit = json.loads(audit_row["change_json"])
+        self.assertEqual(audit["tools_cleared"], ["web_search"])
+
+        # Re-allowing channel 10 starts with search off.
+        r_reallow = await self.client.post(
+            "/channels/allow",
+            data={"csrf_token": self.csrf, "guild_id": "7", "channel_id": "10"},
+        )
+        self.assertEqual(r_reallow.status_code, 303)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM channel_chat_tools WHERE channel_id = '10'").fetchone()[0],
+            0,
+        )
+
+    async def test_uncatalogued_channel_tool_row_visible_can_be_cleared_and_forged_enable_rejected(self) -> None:
+        self._seed_guild_and_channels((("10", "general"),))
+        r_on = await self.client.post(
+            "/chat/tools",
+            data=self._tools_form(tools_enabled="on", **{"channel_tool:10:web_search": "on"}),
+        )
+        self.assertEqual(r_on.status_code, 303)
+
+        # Drop channel 10 from guild_channels while keeping it allowed with its saved tool row.
+        self.conn.execute("DELETE FROM guild_channels WHERE guild_id = '7' AND channel_id = '10'")
+
+        page = await self.client.get("/chat")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Not in catalog", page.text)
+        self.assertIn("<code>10</code>", page.text)
+        self.assertIn('data-tool-saved="10:web_search">Saved: on', page.text)
+        self.assertIn('data-tool-effective="10:web_search">Effective: off', page.text)
+
+        # Forged enable on uncatalogued channel is rejected with 400.
+        rev_before = load_chat_settings_row(self.conn).revision
+        r_forged = await self.client.post(
+            "/chat/tools",
+            data=self._tools_form(tools_enabled="on", **{"channel_tool:10:web_search": "on"}),
+        )
+        self.assertEqual(r_forged.status_code, 400)
+        self.assertEqual(load_chat_settings_row(self.conn).revision, rev_before)
+
+        # Turning off the existing saved row on an uncatalogued allowed channel succeeds.
+        r_clear = await self.client.post(
+            "/chat/tools",
+            data=self._tools_form(tools_enabled="on", **{"channel_tool:10:web_search": "off"}),
+        )
+        self.assertEqual(r_clear.status_code, 303)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM channel_chat_tools WHERE channel_id = '10'").fetchone()[0],
+            0,
+        )
+
+    async def test_concurrent_chat_and_chat_tools_same_revision_one_wins_one_409(self) -> None:
+        self._seed_guild_and_channels((("10", "general"),))
+        other_conn = connect_panel(self.config.db_path)
+        try:
+            other_app = create_app(self.config, other_conn)
+            other_app.state.chat_provider = SimpleNamespace(probe=AsyncMock(), close=AsyncMock())
+            token2 = create_session(other_conn, "fixture-session-secret")
+            csrf2 = csrf_token("fixture-session-secret", token2)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=other_app),
+                base_url="http://test",
+            ) as client2:
+                client2.cookies.set(session_cookie_name("test"), token2)
+                rev = str(load_chat_settings_row(self.conn).revision)
+                chat_form = self.form(revision=rev, fallback_reply="concurrent-fallback")
+                tools_form = {
+                    "csrf_token": csrf2,
+                    "revision": rev,
+                    "guild_id": "7",
+                    "tools_enabled": "on",
+                    "tool_turn_timeout_s": "25",
+                    "web_search_timeout_s": "4",
+                    "tool_output_bytes": "2048",
+                    "web_search_max_results": "4",
+                    "web_search_requests_per_minute": "12",
+                    "channel_tool:10:web_search": "on",
+                }
+                r1, r2 = await asyncio.gather(
+                    self.client.post("/chat", data=chat_form),
+                    client2.post("/chat/tools", data=tools_form),
+                )
+                statuses = sorted((r1.status_code, r2.status_code))
+                self.assertEqual(statuses, [303, 409])
+                row = load_chat_settings_row(self.conn)
+                self.assertEqual(row.revision, int(rev) + 1)
+                if r1.status_code == 303:
+                    self.assertEqual(row.fallback_reply, "concurrent-fallback")
+                    self.assertFalse(row.tools_enabled)
+                    self.assertEqual(
+                        self.conn.execute("SELECT COUNT(*) FROM channel_chat_tools").fetchone()[0],
+                        0,
+                    )
+                else:
+                    self.assertEqual(row.fallback_reply, "zzz")
+                    self.assertTrue(row.tools_enabled)
+                    self.assertEqual(
+                        self.conn.execute("SELECT COUNT(*) FROM channel_chat_tools").fetchone()[0],
+                        1,
+                    )
+        finally:
+            other_conn.close()
+
+    async def test_context_budget_guard_at_2048_tokens_on_both_save_paths(self) -> None:
+        self._seed_guild_and_channels((("10", "general"),))
+
+        # 1. With tools off, saving context_tokens=2048 via /chat/profiles succeeds.
+        rev0 = load_chat_settings_row(self.conn).revision
+        r_prof_ok = await self.client.post(
+            "/chat/profiles",
+            data={
+                "csrf_token": self.csrf,
+                "revision": str(rev0),
+                "default_character_id": "",
+                "context_tokens": "2048",
+                "context_messages": "0",
+            },
+        )
+        self.assertEqual(r_prof_ok.status_code, 303, r_prof_ok.text)
+        self.assertEqual(load_chat_settings_row(self.conn).context_tokens, 2048)
+
+        # 2. Against 2,048 tokens, /chat/tools rejects enabling tools even at the 512-byte minimum.
+        rev1 = load_chat_settings_row(self.conn).revision
+        r_tools_reject = await self.client.post(
+            "/chat/tools",
+            data=self._tools_form(
+                revision=str(rev1),
+                tools_enabled="on",
+                tool_output_bytes="512",
+                **{"channel_tool:10:web_search": "on"},
+            ),
+        )
+        self.assertEqual(r_tools_reject.status_code, 400)
+        self.assertEqual(load_chat_settings_row(self.conn).revision, rev1)
+        self.assertFalse(load_chat_settings_row(self.conn).tools_enabled)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM channel_chat_tools").fetchone()[0], 0)
+
+        # 3. Raise context to 4,096, enable tools with default 2,048-byte cap, then verify lowering
+        # context_tokens back to 2,048 is rejected with 400 and no revision bump.
+        r_raise = await self.client.post(
+            "/chat/profiles",
+            data={
+                "csrf_token": self.csrf,
+                "revision": str(rev1),
+                "default_character_id": "",
+                "context_tokens": "4096",
+                "context_messages": "0",
+            },
+        )
+        self.assertEqual(r_raise.status_code, 303)
+        r_enable = await self.client.post(
+            "/chat/tools",
+            data=self._tools_form(tools_enabled="on", tool_output_bytes="2048"),
+        )
+        self.assertEqual(r_enable.status_code, 303)
+
+        rev_on = load_chat_settings_row(self.conn).revision
+        r_lower_reject = await self.client.post(
+            "/chat/profiles",
+            data={
+                "csrf_token": self.csrf,
+                "revision": str(rev_on),
+                "default_character_id": "",
+                "context_tokens": "2048",
+                "context_messages": "0",
+            },
+        )
+        self.assertEqual(r_lower_reject.status_code, 400)
+        self.assertEqual(load_chat_settings_row(self.conn).revision, rev_on)
+        self.assertEqual(load_chat_settings_row(self.conn).context_tokens, 4096)
+
+        # 4. Turning tools off from a seeded 2,048-token + tools_enabled=1 state is ALWAYS allowed.
+        self.conn.execute("UPDATE chat_settings SET context_tokens = 2048 WHERE id = 1")
+        r_disable_ok = await self.client.post(
+            "/chat/tools",
+            data=self._tools_form(tools_enabled="off"),
+        )
+        self.assertEqual(r_disable_ok.status_code, 303)
+        self.assertFalse(load_chat_settings_row(self.conn).tools_enabled)
+
+    async def test_audit_failure_rolls_back_tools_transaction(self) -> None:
+        self._seed_guild_and_channels((("10", "general"),))
+        before = load_chat_settings_row(self.conn)
+        self.conn.execute(
+            "CREATE TRIGGER fail_tools_audit BEFORE INSERT ON audit_log "
+            "WHEN NEW.action = 'chat.tools.update' "
+            "BEGIN SELECT RAISE(ABORT, 'audit failure'); END;"
+        )
+        try:
+            r = await self.client.post(
+                "/chat/tools",
+                data=self._tools_form(tools_enabled="on", **{"channel_tool:10:web_search": "on"}),
+            )
+            self.assertEqual(r.status_code, 503)
+            self.assertEqual(load_chat_settings_row(self.conn), before)
+            self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM channel_chat_tools").fetchone()[0], 0)
+        finally:
+            self.conn.execute("DROP TRIGGER IF EXISTS fail_tools_audit")
+
+
+class TestSearxngComposeFilesStatic(unittest.TestCase):
+    def test_compose_dockerfile_settings_and_env_example_invariants(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        compose_text = (root / "docker-compose.yml").read_text(encoding="utf-8")
+        dockerfile_text = (root / "docker/searxng/Dockerfile").read_text(encoding="utf-8")
+        settings_text = (root / "docker/searxng/settings.yml").read_text(encoding="utf-8")
+        entrypoint_text = (root / "docker/searxng/entrypoint.sh").read_text(encoding="utf-8")
+        env_example = (root / "stack.env.example").read_text(encoding="utf-8")
+
+        self.assertIn("AIBOT_SEARXNG_ORIGIN: ${AIBOT_SEARXNG_ORIGIN:-http://searxng:8080}", compose_text)
+        self.assertIn('"127.0.0.1:${AIBOT_SEARXNG_PUBLISH_PORT:-8888}:8080"', compose_text)
+        self.assertIn("driver: bridge", compose_text)
+        self.assertNotIn("internal: true", compose_text)
+        self.assertIn("start_period: 20s", compose_text)
+        self.assertIn("driver: local", compose_text)
+        self.assertIn('max-size: "5m"', compose_text)
+        self.assertIn('max-file: "2"', compose_text)
+
+        self.assertIn("@sha256:", dockerfile_text)
+        self.assertIn('SEARXNG_SETTINGS_PATH="/opt/aibot-searxng/settings.yml"', dockerfile_text)
+        self.assertIn('GRANIAN_HOST="0.0.0.0"', dockerfile_text)
+        self.assertIn('GRANIAN_LOG_ACCESS_ENABLED="false"', dockerfile_text)
+        self.assertIn("secrets.token_hex", entrypoint_text)
+        self.assertIn("exec /usr/local/searxng/entrypoint.sh", entrypoint_text)
+
+        self.assertIn("use_default_settings: true", settings_text)
+        self.assertIn("default_lang: auto", settings_text)
+        self.assertIn("safe_search: 1", settings_text)
+        self.assertIn("- json", settings_text)
+        self.assertIn("limiter: false", settings_text)
+        self.assertIn("public_instance: false", settings_text)
+        self.assertIn("image_proxy: false", settings_text)
+        self.assertIn("debug: false", settings_text)
+        self.assertIn("request_timeout: 2.0", settings_text)
+        self.assertIn("max_request_timeout: 2.5", settings_text)
+
+        self.assertIn("AIBOT_SEARXNG_ORIGIN=http://searxng:8080", env_example)
+        self.assertIn("AIBOT_SEARXNG_PUBLISH_PORT=8888", env_example)
+
+
 if __name__ == "__main__":
     unittest.main()

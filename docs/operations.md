@@ -54,7 +54,7 @@ commands reply ephemerally to the invoker with no channel-visible output.
 The bot publishes visible channels from its gateway cache on ready and on each
 heartbeat tick so the panel stays token-free. During an upgrade, the panel
 returns `503` on `/healthz` until the bot has started and applied pending
-migrations, including `005_channels.sql` through `009_chat_context.sql`.
+migrations, including `005_channels.sql` through `011_chat_tools.sql`.
 
 ## Chat
 
@@ -101,6 +101,34 @@ context. If **Read Message History** is denied in a channel while context is
 positive, the bot logs `history_permission_denied`, answers from the current
 message with context unavailable, and posts one ordinary no-ping channel message
 instead of a referenced reply.
+
+## Local SearXNG search service
+
+`docker-compose.yml` defines a dedicated `searxng` service built from a pinned
+official SearXNG image (`docker/searxng/Dockerfile` and `docker/searxng/settings.yml`)
+on a separate non-internal `search` bridge network:
+
+- `bot` joins `default` and `search` and receives `AIBOT_SEARXNG_ORIGIN` (default
+  `http://searxng:8080`). Bot and panel startup remain independent of `searxng`
+  health; a missing or invalid `AIBOT_SEARXNG_ORIGIN` disables web search while
+  leaving chat available.
+- `panel` stays on `default` only. `searxng` joins `search` only and receives no
+  application volume, Discord token, or provider API key.
+- `searxng` publishes `"127.0.0.1:${AIBOT_SEARXNG_PUBLISH_PORT:-8888}:8080"` on
+  loopback only for host health checks (`127.0.0.1:8888/healthz`). Confirm from a
+  LAN peer that the published port is unreachable before opting in any channel.
+- Container logs use Docker's `local` driver (`max-size: "5m"`, `max-file: "2"`)
+  with Granian HTTP access logs disabled (`GRANIAN_LOG_ACCESS_ENABLED=false`) so
+  search queries are not retained in request logs.
+- Settings are baked into `/opt/aibot-searxng/settings.yml` via
+  `SEARXNG_SETTINGS_PATH` (outside `/etc/searxng`) and a fresh `SEARXNG_SECRET` is
+  generated in memory on every container start without printing or persisting it.
+
+To disable search immediately without restarting containers, turn **Chat → Tools →
+Enable chat tools globally** off in the panel. For a full application rollback
+after migration `011_chat_tools.sql`, retain byte-identical
+`aibot/migrations/011_chat_tools.sql` in both rebuilt images; see
+[chat rollback](chat.md#upgrade-and-roll-back-migration-011).
 
 ## Panel password
 

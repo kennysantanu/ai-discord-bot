@@ -60,27 +60,46 @@ from aibot.core.chat_provider import ChatProvider, ChatProviderError
 from aibot.core.chat_settings import (
     DEFAULT_CONTEXT_MESSAGES,
     DEFAULT_CONTEXT_TOKENS,
+    DEFAULT_TOOL_OUTPUT_BYTES,
+    DEFAULT_TOOL_TURN_TIMEOUT_S,
+    DEFAULT_WEB_SEARCH_MAX_RESULTS,
+    DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE,
+    DEFAULT_WEB_SEARCH_TIMEOUT_S,
     MAX_CONTEXT_MESSAGES,
     MAX_CONTEXT_TOKENS,
+    MAX_TOOL_OUTPUT_BYTES,
+    MAX_TOOL_TURN_TIMEOUT_S,
+    MAX_WEB_SEARCH_MAX_RESULTS,
+    MAX_WEB_SEARCH_REQUESTS_PER_MINUTE,
     MIN_CONTEXT_MESSAGES,
     MIN_CONTEXT_TOKENS,
+    MIN_TOOL_OUTPUT_BYTES,
+    MIN_TOOL_TURN_TIMEOUT_S,
+    MIN_WEB_SEARCH_MAX_RESULTS,
+    MIN_WEB_SEARCH_REQUESTS_PER_MINUTE,
+    VALID_WEB_SEARCH_TIMEOUTS,
     ChannelOverrideChange,
+    ChannelToolChange,
     ChatProfilesUpdate,
     ChatSettingsConflictError,
     ChatSettingsError,
     ChatSettingsUpdate,
     ChatSettingsValidationError,
     ChatSettingsView,
+    ChatToolsUpdate,
     KeyAction,
     PreparedChatSettingsUpdate,
     commit_chat_settings_update,
+    derive_tool_first_round_timeout_s,
     disable_chat_settings,
     ensure_default_chat_key,
     load_chat_settings_row,
     load_chat_settings_view,
     prepare_chat_settings_update,
     update_chat_profiles,
+    update_chat_tools,
 )
+from aibot.core.chat_tools import registered_tool_names, registered_tool_specs
 from aibot.core.db import connect, read_transaction, transaction
 from aibot.core.logging import get_logger
 from aibot.core.migrate import MigrationError, current_version, latest_migration_version
@@ -1119,6 +1138,127 @@ def _load_chat_profiles_view(
         "default_context_messages": DEFAULT_CONTEXT_MESSAGES,
         "guild_id": guild_id,
         "channel_assignments": channel_assignments,
+    }
+
+
+def _load_chat_tools_view(
+    conn: sqlite3.Connection,
+    settings: ChatSettingsView,
+) -> dict[str, Any]:
+    specs = registered_tool_specs()
+    tool_items = [
+        {"name": spec.name, "label": spec.label, "description": spec.description}
+        for spec in specs
+    ]
+    guild_id = _current_guild_id(conn)
+    channels: list[dict[str, Any]] = []
+    if guild_id is not None:
+        saved_rows = conn.execute(
+            "SELECT channel_id, tool_name FROM channel_chat_tools "
+            "WHERE guild_id = ? ORDER BY channel_id, tool_name",
+            (guild_id,),
+        ).fetchall()
+        saved_by_channel: dict[str, set[str]] = {}
+        for row in saved_rows:
+            saved_by_channel.setdefault(str(row["channel_id"]), set()).add(
+                str(row["tool_name"])
+            )
+
+        catalog_rows = conn.execute(
+            "SELECT gc.channel_id, gc.name, gc.kind, gc.category_name "
+            "FROM channel_allowlist ca "
+            "INNER JOIN guild_channels gc "
+            "  ON gc.guild_id = ca.guild_id AND gc.channel_id = ca.channel_id "
+            "WHERE ca.guild_id = ? "
+            "ORDER BY "
+            "  CASE WHEN gc.category_name IS NULL THEN 1 ELSE 0 END, "
+            "  LOWER(COALESCE(gc.category_name, '')), "
+            "  COALESCE(gc.category_id, ''), "
+            "  LOWER(gc.name), "
+            "  gc.channel_id",
+            (guild_id,),
+        ).fetchall()
+        catalog_ids: set[str] = set()
+        for row in catalog_rows:
+            cid = str(row["channel_id"])
+            catalog_ids.add(cid)
+            cat_name = (
+                str(row["category_name"])
+                if row["category_name"] is not None and str(row["category_name"]).strip()
+                else "Uncategorized"
+            )
+            saved_set = saved_by_channel.get(cid, set())
+            toggles = []
+            for spec in specs:
+                saved = spec.name in saved_set
+                toggles.append(
+                    {
+                        "name": spec.name,
+                        "label": spec.label,
+                        "saved": saved,
+                        "effective": saved and settings.enabled and settings.tools_enabled,
+                    }
+                )
+            channels.append(
+                {
+                    "channel_id": cid,
+                    "name": str(row["name"]),
+                    "kind": str(row["kind"]),
+                    "category_name": cat_name,
+                    "in_catalog": True,
+                    "toggles": toggles,
+                }
+            )
+
+        for cid in sorted(saved_by_channel):
+            if cid in catalog_ids:
+                continue
+            saved_set = saved_by_channel[cid]
+            toggles = []
+            for spec in specs:
+                saved = spec.name in saved_set
+                toggles.append(
+                    {
+                        "name": spec.name,
+                        "label": spec.label,
+                        "saved": saved,
+                        "effective": saved and settings.enabled and settings.tools_enabled,
+                    }
+                )
+            channels.append(
+                {
+                    "channel_id": cid,
+                    "name": None,
+                    "kind": None,
+                    "category_name": "Not in catalog",
+                    "in_catalog": False,
+                    "toggles": toggles,
+                }
+            )
+
+    return {
+        "guild_id": guild_id,
+        "tools": tool_items,
+        "channels": channels,
+        "effective_master": settings.enabled and settings.tools_enabled,
+        "first_round_timeout_s": derive_tool_first_round_timeout_s(
+            settings.tool_turn_timeout_s,
+            settings.web_search_timeout_s,
+        ),
+        "min_turn_timeout_s": MIN_TOOL_TURN_TIMEOUT_S,
+        "max_turn_timeout_s": MAX_TOOL_TURN_TIMEOUT_S,
+        "default_turn_timeout_s": DEFAULT_TOOL_TURN_TIMEOUT_S,
+        "valid_search_timeouts": sorted(VALID_WEB_SEARCH_TIMEOUTS),
+        "default_search_timeout_s": DEFAULT_WEB_SEARCH_TIMEOUT_S,
+        "min_output_bytes": MIN_TOOL_OUTPUT_BYTES,
+        "max_output_bytes": MAX_TOOL_OUTPUT_BYTES,
+        "default_output_bytes": DEFAULT_TOOL_OUTPUT_BYTES,
+        "min_max_results": MIN_WEB_SEARCH_MAX_RESULTS,
+        "max_max_results": MAX_WEB_SEARCH_MAX_RESULTS,
+        "default_max_results": DEFAULT_WEB_SEARCH_MAX_RESULTS,
+        "min_rpm": MIN_WEB_SEARCH_REQUESTS_PER_MINUTE,
+        "max_rpm": MAX_WEB_SEARCH_REQUESTS_PER_MINUTE,
+        "default_rpm": DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE,
     }
 
 
@@ -2211,6 +2351,18 @@ def create_app(
                         ):
                             error_msg = "Channel is not in the current server catalog."
                         elif existing is not None:
+                            tool_rows = active_conn.execute(
+                                "SELECT tool_name FROM channel_chat_tools "
+                                "WHERE guild_id = ? AND channel_id = ? "
+                                "ORDER BY tool_name",
+                                (target_guild, channel_id),
+                            ).fetchall()
+                            tools_cleared = [str(r["tool_name"]) for r in tool_rows]
+                            active_conn.execute(
+                                "DELETE FROM channel_chat_tools "
+                                "WHERE guild_id = ? AND channel_id = ?",
+                                (target_guild, channel_id),
+                            )
                             active_conn.execute(
                                 "DELETE FROM channel_chat_overrides "
                                 "WHERE guild_id = ? AND channel_id = ?",
@@ -2237,6 +2389,7 @@ def create_app(
                                     "channel_id": channel_id,
                                     "channel_name": channel_name,
                                     "guild_id": target_guild,
+                                    "tools_cleared": tools_cleared,
                                 },
                                 sort_keys=True,
                             )
@@ -3110,12 +3263,19 @@ def create_app(
             with db_lock:
                 settings = load_chat_settings_view(active_conn, key_file=config.chat_key_file)
                 profiles = _load_chat_profiles_view(active_conn, settings)
+                tools_view = _load_chat_tools_view(active_conn, settings)
         except (ChatSettingsError, sqlite3.Error):
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
         return templates.TemplateResponse(
             request,
             "chat.html",
-            _template_ctx(request, chat=settings, profiles=profiles, error=error),
+            _template_ctx(
+                request,
+                chat=settings,
+                profiles=profiles,
+                tools=tools_view,
+                error=error,
+            ),
             status_code=status_code,
         )
 
@@ -3255,11 +3415,198 @@ def create_app(
                 error="Settings changed. Reload and try again.",
                 status_code=409,
             )
+        except ChatSettingsValidationError as exc:
+            msg = (
+                _truncate_panel_error(str(exc))
+                if exc.category == "insufficient_context_for_tools"
+                else "Invalid assistant or context settings. Check the selections and try again."
+            )
+            return await run_in_threadpool(
+                _chat_page,
+                request,
+                error=msg,
+                status_code=400,
+            )
         except (ChatSettingsError, ValueError, TypeError):
             return await run_in_threadpool(
                 _chat_page,
                 request,
                 error="Invalid assistant or context settings. Check the selections and try again.",
+                status_code=400,
+            )
+        except sqlite3.Error:
+            return PlainTextResponse("Chat settings unavailable.", status_code=503)
+        return RedirectResponse("/chat", status_code=303)
+
+    def _save_chat_tools(
+        *,
+        revision: int,
+        tools_enabled: bool,
+        tool_turn_timeout_s: int,
+        web_search_timeout_s: int,
+        tool_output_bytes: int,
+        web_search_max_results: int,
+        web_search_requests_per_minute: int,
+        submitted_guild_id: str,
+        raw_toggles: list[tuple[str, str, bool]],
+    ) -> None:
+        now = clock().astimezone(timezone.utc)
+        with db_lock:
+            current_guild = _current_guild_id(active_conn)
+            if submitted_guild_id and submitted_guild_id != current_guild:
+                raise ChatSettingsValidationError(
+                    "guild_mismatch",
+                    "Server changed; reload and try again.",
+                )
+            changes: list[ChannelToolChange] = []
+            if raw_toggles:
+                if current_guild is None:
+                    raise ChatSettingsValidationError(
+                        "guild_missing",
+                        "No active server is connected.",
+                    )
+                for channel_id, tool_name, enabled in raw_toggles:
+                    changes.append(
+                        ChannelToolChange(
+                            guild_id=current_guild,
+                            channel_id=channel_id,
+                            tool_name=tool_name,
+                            enabled=enabled,
+                        )
+                    )
+            update_chat_tools(
+                active_conn,
+                ChatToolsUpdate(
+                    expected_revision=revision,
+                    tools_enabled=tools_enabled,
+                    tool_turn_timeout_s=tool_turn_timeout_s,
+                    web_search_timeout_s=web_search_timeout_s,
+                    tool_output_bytes=tool_output_bytes,
+                    web_search_max_results=web_search_max_results,
+                    web_search_requests_per_minute=web_search_requests_per_minute,
+                    channel_tools=tuple(changes),
+                ),
+                registered_tools=registered_tool_names(),
+                actor=PANEL_ACTOR,
+                now=now,
+                require_catalog_for_enable=True,
+            )
+
+    @app.post("/chat/tools")
+    async def chat_tools_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            items = list(form.multi_items())
+            single_fields: dict[str, str] = {}
+            raw_toggles: list[tuple[str, str, bool]] = []
+            seen_toggle_pairs: set[tuple[str, str]] = set()
+            valid_single_keys = frozenset(
+                {
+                    "csrf_token",
+                    "revision",
+                    "guild_id",
+                    "tools_enabled",
+                    "tool_turn_timeout_s",
+                    "web_search_timeout_s",
+                    "tool_output_bytes",
+                    "web_search_max_results",
+                    "web_search_requests_per_minute",
+                }
+            )
+            for key, val in items:
+                if not isinstance(val, str):
+                    raise ValueError("Invalid form value")
+                if key.startswith("channel_tool:"):
+                    parts = key.split(":")
+                    if len(parts) != 3:
+                        raise ValueError("Invalid channel tool key")
+                    cid = parts[1].strip()
+                    tname = parts[2].strip()
+                    if not cid or not tname:
+                        raise ValueError("Empty channel or tool name")
+                    pair = (cid, tname)
+                    if pair in seen_toggle_pairs:
+                        raise ValueError("Duplicate channel tool toggle")
+                    seen_toggle_pairs.add(pair)
+                    cleaned_val = val.strip().lower()
+                    if cleaned_val == "on":
+                        raw_toggles.append((cid, tname, True))
+                    elif cleaned_val == "off":
+                        raw_toggles.append((cid, tname, False))
+                    elif cleaned_val == "keep":
+                        pass
+                    else:
+                        raise ValueError("Invalid channel tool toggle value")
+                elif key in valid_single_keys:
+                    if key in single_fields:
+                        raise ValueError("Duplicate form field")
+                    single_fields[key] = val
+                else:
+                    raise ValueError("Unknown form field")
+
+            revision = _parse_strict_int(single_fields.get("revision"))
+            if "tools_enabled" not in single_fields:
+                tools_enabled = False
+            else:
+                parsed_master = _parse_bool_form(single_fields["tools_enabled"])
+                if parsed_master is None:
+                    raise ValueError("Invalid tools_enabled value")
+                tools_enabled = parsed_master
+            tool_turn_timeout_s = _parse_strict_int(single_fields.get("tool_turn_timeout_s"))
+            web_search_timeout_s = _parse_strict_int(single_fields.get("web_search_timeout_s"))
+            tool_output_bytes = _parse_strict_int(single_fields.get("tool_output_bytes"))
+            web_search_max_results = _parse_strict_int(single_fields.get("web_search_max_results"))
+            web_search_rpm = _parse_strict_int(single_fields.get("web_search_requests_per_minute"))
+            submitted_guild_id = single_fields.get("guild_id", "").strip()
+
+            await run_in_threadpool(
+                _save_chat_tools,
+                revision=revision,
+                tools_enabled=tools_enabled,
+                tool_turn_timeout_s=tool_turn_timeout_s,
+                web_search_timeout_s=web_search_timeout_s,
+                tool_output_bytes=tool_output_bytes,
+                web_search_max_results=web_search_max_results,
+                web_search_requests_per_minute=web_search_rpm,
+                submitted_guild_id=submitted_guild_id,
+                raw_toggles=raw_toggles,
+            )
+        except ChatSettingsConflictError:
+            return await run_in_threadpool(
+                _chat_page,
+                request,
+                error="Settings changed. Reload and try again.",
+                status_code=409,
+            )
+        except ChatSettingsValidationError as exc:
+            msg = (
+                _truncate_panel_error(str(exc))
+                if exc.category
+                in (
+                    "insufficient_context_for_tools",
+                    "invalid_tool_timeout_combination",
+                    "invalid_web_search_timeout",
+                    "invalid_tool_turn_timeout",
+                    "invalid_tool_output_bytes",
+                    "invalid_web_search_max_results",
+                    "invalid_web_search_rpm",
+                )
+                else "Invalid tool settings. Check the budgets and channel toggles and try again."
+            )
+            return await run_in_threadpool(
+                _chat_page,
+                request,
+                error=msg,
+                status_code=400,
+            )
+        except (ChatSettingsError, ValueError, TypeError):
+            return await run_in_threadpool(
+                _chat_page,
+                request,
+                error="Invalid tool settings. Check the budgets and channel toggles and try again.",
                 status_code=400,
             )
         except sqlite3.Error:
