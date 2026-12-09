@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 import socket
 from types import SimpleNamespace
@@ -15,7 +16,10 @@ from aiohttp.abc import AbstractResolver
 from aibot.core.chat_privacy import (
     BOT_LOCATION_REPLY,
     PRIVATE_SEARCH_REPLY,
+    PROMPT_LEAKAGE_REPLY,
     PrivacyContext,
+    PromptLeakageGuard,
+    filter_reply,
     prepare_search_query,
 )
 from aibot.core.chat_prompt import (
@@ -27,6 +31,8 @@ from aibot.core.chat_provider import (
     ChatMessage,
     ChatProvider,
     ChatProviderError,
+    FullReply,
+    FullTextTurn,
     MAX_OUTPUT_CHARS,
     TextTurn,
     ToolCall,
@@ -46,6 +52,7 @@ from aibot.core.chat_tools import (
 )
 from aibot.core.config import Config, Secret
 from aibot.core.searxng import SearchHit, SearxngClient, SearxngError
+from tests.test_chat_privacy import OFF
 
 
 class _LoopbackResolver(AbstractResolver):
@@ -112,6 +119,64 @@ class TestToolArgumentValidation(unittest.TestCase):
 
 
 class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
+    async def test_prompt_leakage_blocks_the_dispatch_query_without_replaying_it(self):
+        marker = "0123456789abcdef" * 2
+        query = f"{marker[:16]} !wp {marker[16:]}"
+        call = ToolCall("lookup", "web_search", json.dumps({"query": query}))
+        for settings in (replace(OFF, privacy_prompt_leakage=True), OFF):
+            with self.subTest(guard=settings.privacy_prompt_leakage):
+                privacy = PrivacyContext(settings, prompt_leakage=PromptLeakageGuard.from_sections(marker, ()))
+                provider = SimpleNamespace(complete_turn=AsyncMock(side_effect=[
+                    ToolCallTurn((call,)), TextTurn("A safe reply.", "stop"),
+                ]))
+                handler = AsyncMock(return_value=ToolResult(True, (SearchHit("Title", "Excerpt"),)))
+                outcome = await run_tool_turn(
+                    provider=provider, base_url="https://reply.example/v1", model="fixture",
+                    api_key=None, session_id=None, messages=_base_messages(),
+                    advertised_specs=(_web_search_spec(handler),), context_tokens=4096,
+                    tool_turn_timeout_s=30, web_search_timeout_s=4, tool_output_bytes=2048,
+                    web_search_max_results=4, web_search_requests_per_minute=12,
+                    is_fresh=lambda: True, privacy=privacy,
+                )
+                replay, result = provider.complete_turn.call_args.args[3][2:]
+                if settings.privacy_prompt_leakage:
+                    handler.assert_not_awaited()
+                    self.assertEqual(replay.tool_calls[0].arguments, '{"query":"[redacted]"}')
+                    self.assertEqual(json.loads(result.content), {
+                        "results": [], "note": "search not run: private information",
+                    })
+                else:
+                    handler.assert_awaited_once()
+                    self.assertEqual(handler.call_args.args[0], {"query": query})
+                    self.assertEqual(replay.tool_calls[0].arguments, call.arguments)
+                self.assertEqual(outcome.reply, "A safe reply.")
+
+    async def test_prompt_leakage_projection_survives_direct_tool_and_legacy_returns(self):
+        marker = "0123456789abcdef" * 2
+        full = "x" * 1990 + " " + marker
+        privacy = PrivacyContext(prompt_leakage=PromptLeakageGuard.from_sections(marker, ()))
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                provider = SimpleNamespace(
+                    complete=AsyncMock(return_value=FullReply(full)),
+                    complete_turn=AsyncMock(return_value=FullTextTurn(full, "stop")),
+                )
+                handler = AsyncMock()
+                outcome = await run_tool_turn(
+                    provider=provider, base_url="https://reply.example/v1", model="fixture",
+                    api_key=None, session_id=None, messages=_base_messages(),
+                    advertised_specs=(_web_search_spec(handler),), context_tokens=4096,
+                    tool_turn_timeout_s=10 if legacy else 30, web_search_timeout_s=4,
+                    tool_output_bytes=2048, web_search_max_results=4,
+                    web_search_requests_per_minute=12, is_fresh=lambda: True, privacy=privacy,
+                )
+                used = provider.complete if legacy else provider.complete_turn
+                used.assert_awaited_once()
+                self.assertIs(used.call_args.kwargs["full_text"], True)
+                handler.assert_not_awaited()
+                self.assertEqual(outcome.reply, full)
+                self.assertEqual(filter_reply(outcome.reply, ctx=privacy), PROMPT_LEAKAGE_REPLY)
+
     async def test_round_one_direct_length_answer_preserves_text_and_single_request(self) -> None:
         long_text = "A" * 1800
         calls: list[dict] = []

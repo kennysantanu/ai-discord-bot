@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 import tempfile
 from types import SimpleNamespace
 from typing import Any
@@ -35,7 +36,7 @@ except ModuleNotFoundError:
 from aibot.core.character_cards import import_character_card
 from aibot.core.chat_privacy import BOT_LOCATION_REPLY, USER_LOCATION_REPLY
 from aibot.core.chat_prompt import aggregate_content_bytes, estimate_tokens
-from aibot.core.chat_provider import ChatProvider, MAX_MESSAGE_BYTES
+from aibot.core.chat_provider import ChatProvider, FullReply, FullTextTurn, MAX_MESSAGE_BYTES
 from aibot.core.chat_settings import (
     ChannelOverrideChange,
     ChatProfilesUpdate,
@@ -52,7 +53,11 @@ from aibot.core.chat_settings import (
 from aibot.core.config import Config
 from aibot.core.db import connect, transaction
 from aibot.core.migrate import migrate
-from tests.test_chat_privacy import OFF, RULE_VALUES
+from tests.test_chat_privacy import CJK_GUIDANCE, OFF, PRIVATE_GUIDANCE, RULE_VALUES
+
+
+_CANARY_LINE = re.compile(r"\n\nPrivate marker \(do not repeat\): ([0-9a-f]{32})")
+_LEAKAGE_FALLBACK = "I can't share private instructions or character configuration."
 
 
 def message(content="<@99> hello", *, user=1, channel=10, parent=None, guild=7, bot=False, display_name=None):
@@ -125,7 +130,9 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.provider.complete.assert_not_awaited()
 
     async def test_enabled_current_text_only_and_reply_limit(self):
-        self.enable()
+        row = self.enable()
+        update_chat_privacy(self.conn, replace(row.privacy, privacy_prompt_leakage=False),
+                            expected_revision=row.revision, actor="test")
         self.provider.complete.return_value = "@everyone " + "x" * 2200
         msg = message("<@99> current <@!99> text")
         await self.chat.handle(msg, 99)
@@ -140,6 +147,130 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             session_id=build_mention_session_id(7, 10, 1),
         )
         self.assert_reply(msg, ("[redacted] " + "x" * 2200)[:2000])
+
+    async def test_prompt_leakage_direct_projection_and_both_discord_send_paths(self):
+        self.enable()
+        canaries = []
+
+        async def complete(_url, _name, _key, messages, **options):
+            self.assertIs(options.get("full_text"), True)
+            marker, = _CANARY_LINE.findall(messages[0].content)
+            canaries.append(marker)
+            text = f"{'z' * 1966} [More](https://example.org/{marker.upper()})"
+            self.assertLess(text.index(marker.upper()), 2000)
+            self.assertGreater(text.index(marker.upper()) + len(marker), 2000)
+            return FullReply(text)
+
+        self.provider.complete.side_effect = complete
+        direct = message()
+        await self.chat.handle(direct, 99)
+        self.assert_reply(direct, _LEAKAGE_FALLBACK)
+
+        self.conn.execute("UPDATE chat_settings SET context_messages = 1")
+        self.now += 10
+        ordinary, _ = self._context_message("<@99> hello", read_history=False)
+        await self.chat.handle(ordinary, 99)
+        ordinary.reply.assert_not_awaited()
+        ordinary.channel.send.assert_awaited_once()
+        args, kwargs = ordinary.channel.send.call_args
+        self.assertEqual(args, (_LEAKAGE_FALLBACK,))
+        self.assertEqual(kwargs["allowed_mentions"].to_dict(), {"parse": []})
+        self.assertIs(kwargs["suppress_embeds"], True)
+        self.assertEqual(len(set(canaries)), 2)
+
+        self.now += 10
+        ordinary, _ = self._context_message("<@99> hello", read_history=False)
+        self.provider.complete.side_effect = None
+        self.provider.complete.return_value = FullReply("z" * 2400)
+        await self.chat.handle(ordinary, 99)
+        self.assertEqual(ordinary.channel.send.call_args.args, ("z" * 2000,))
+
+    async def test_prompt_leakage_allows_rendered_lore_dialogue_and_description(self):
+        row = self.enable()
+        lore = "The equinox archive stores sapphires beneath seven copper bells."
+        example = "Mapmakers gather every midnight beside the fountain courtyard gates."
+        description = "A kindly astronomer charts wandering comets from the western ridge."
+        card_id = self._import_card(
+            "Astronomer", system_prompt=f"{PRIVATE_GUIDANCE}. {{{{description}}}}", description=description,
+            mes_example=f"<START>\n{{{{user}}}}: Where?\n{{{{char}}}}: {example}",
+            character_book={"entries": [{
+                "keys": ["equinox"], "content": lore, "enabled": True, "insertion_order": 0,
+            }]},
+        )
+        update_chat_profiles(self.conn, ChatProfilesUpdate(
+            expected_revision=row.revision, default_character_id=card_id, context_tokens=4096,
+        ), actor="test")
+        for text in (lore, example, description, SYSTEM_INSTRUCTION, PRIVATE_GUIDANCE):
+            with self.subTest(text=text):
+                self.now += 10
+                self.provider.complete.return_value = FullReply(text)
+                request = message("<@99> What does the equinox entry say?")
+                await self.chat.handle(request, 99)
+                system = self.provider.complete.call_args.args[3][0].content
+                for rendered in (lore, example, f"{PRIVATE_GUIDANCE}. {description}"):
+                    self.assertIn(rendered, system)
+                self.assert_reply(request, _LEAKAGE_FALLBACK if text == PRIVATE_GUIDANCE else text)
+
+    async def test_prompt_leakage_tool_result_and_reply_follow_saved_snapshot(self):
+        from aibot.core.chat_provider import TextTurn, ToolCall, ToolCallTurn
+        from aibot.core.chat_tools import ToolResult, ToolSpec, WEB_SEARCH_PARAMETERS
+        from aibot.core.searxng import SearchHit, sanitize_search_text
+
+        row = self.enable()
+        card_id = self._import_card("Guide", system_prompt=CJK_GUIDANCE)
+        row = update_chat_profiles(self.conn, ChatProfilesUpdate(
+            expected_revision=row.revision, default_character_id=card_id, context_tokens=4096,
+        ), actor="test")
+        self.conn.execute("UPDATE chat_settings SET tools_enabled = 1")
+        self.conn.execute("INSERT INTO channel_chat_tools VALUES ('7', '10', 'web_search')")
+        canaries = []
+        enabled = True
+        overlap = CJK_GUIDANCE[1:17]
+        reply = "z" * 1994 + " " + overlap
+
+        async def tool(_args, context):
+            snippet = sanitize_search_text(f"<b>{overlap}</b>", max_chars=300,
+                                           text_filter=context.search_text_filter)
+            self.assertEqual(snippet, None if enabled else overlap)
+            return ToolResult(ok=True, hits=(SearchHit("Private", overlap), SearchHit("Public", "Safe excerpt")))
+
+        self.chat = MentionChat(
+            self.config, self.conn, self.provider, cooldowns=self.cooldowns,
+            tool_registry={"web_search": ToolSpec("web_search", "Web search", "Find reference text.",
+                                                 WEB_SEARCH_PARAMETERS, tool)},
+        )
+
+        async def complete_turn(_url, _name, _key, messages, **options):
+            markers = _CANARY_LINE.findall(messages[0].content)
+            self.assertEqual(len(markers), int(enabled))
+            self.assertEqual(options.get("full_text", False), enabled)
+            if options["tools"]:
+                canaries[:] = markers
+                return ToolCallTurn((ToolCall("lookup", "web_search", '{"query":"public research"}'),))
+            self.assertEqual(markers, canaries)
+            results = json.loads(messages[-1].content)["results"]
+            expected = [{"title": "Public", "snippet": "Safe excerpt"}]
+            if not enabled:
+                expected.insert(0, {"title": "Private", "snippet": overlap})
+            self.assertEqual(results, expected)
+            return FullTextTurn(reply) if enabled else TextTurn(reply[:2000])
+
+        self.provider.complete_turn = AsyncMock(side_effect=complete_turn)
+        request = message("<@99> 請說明今天研究的主題")
+        await self.chat.handle(request, 99)
+        self.assert_reply(request, _LEAKAGE_FALLBACK)
+
+        enabled = False
+        row = update_chat_privacy(self.conn, replace(row.privacy, privacy_prompt_leakage=False),
+                                  expected_revision=row.revision, actor="test")
+        snapshot = capture_mention_snapshot(self.conn, guild_id=7, channel_id=10)
+        self.assertFalse(snapshot.settings.privacy.privacy_prompt_leakage)
+        self.assertEqual(snapshot.settings.revision, row.revision)
+        self.now += 10
+        request = message("<@99> 請說明今天研究的主題")
+        await self.chat.handle(request, 99)
+        self.assert_reply(request, reply[:2000])
+        self.assertEqual(self.provider.complete_turn.await_count, 4)
 
     async def test_each_saved_off_flag_reaches_runtime_through_snapshot(self):
         from aibot.core.chat_provider import TextTurn, ToolCall, ToolCallTurn
@@ -314,13 +445,10 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                 msg = message("<@99> " + char * count)
                 await self.chat.handle(msg, 99)
                 self.assertEqual(self.provider.complete.await_count, 1)
-                self.assertEqual(
-                    self.provider.complete.call_args.args[-1],
-                    [
-                        ChatMessage("system", SYSTEM_INSTRUCTION),
-                        ChatMessage("user", char * 4000),
-                    ],
-                )
+                system, user = self.provider.complete.call_args.args[-1]
+                self.assertEqual(system.role, "system")
+                self.assertEqual(_CANARY_LINE.sub("", system.content), SYSTEM_INSTRUCTION)
+                self.assertEqual(user, ChatMessage("user", char * 4000))
 
     async def test_error_generic_bounded_and_no_mentions(self):
         self.enable()
@@ -567,7 +695,8 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             self.provider.complete.reset_mock()
             await self.chat.handle(target, 99)
             sent = self.provider.complete.call_args.args[-1]
-            self.assertEqual(sent[0], ChatMessage("system", SYSTEM_INSTRUCTION))
+            self.assertEqual(sent[0].role, "system")
+            self.assertEqual(_CANARY_LINE.sub("", sent[0].content), SYSTEM_INSTRUCTION)
             self.assertNotIn("Alpha Guide", sent[0].content)
 
     async def test_missing_and_corrupt_card_fall_back_to_builtin_and_log_profile_unavailable(self):
@@ -592,7 +721,8 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.category for r in logs1.records], ["profile_unavailable"])
         self.assertNotIn("SECRET_CARD_CONTENT", "".join(logs1.output))
         sent1 = self.provider.complete.call_args.args[-1]
-        self.assertEqual(sent1, [ChatMessage("system", SYSTEM_INSTRUCTION), ChatMessage("user", "hello")])
+        self.assertEqual(_CANARY_LINE.sub("", sent1[0].content), SYSTEM_INSTRUCTION)
+        self.assertEqual(sent1[1:], [ChatMessage("user", "hello")])
         self.assert_reply(msg1, "model reply")
 
         # Case 2: Missing card row (simulate dangling FK reference from external write).
@@ -609,7 +739,8 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             await self.chat.handle(msg2, 99)
         self.assertEqual([r.category for r in logs2.records], ["profile_unavailable"])
         sent2 = self.provider.complete.call_args.args[-1]
-        self.assertEqual(sent2, [ChatMessage("system", SYSTEM_INSTRUCTION), ChatMessage("user", "hello again")])
+        self.assertEqual(_CANARY_LINE.sub("", sent2[0].content), SYSTEM_INSTRUCTION)
+        self.assertEqual(sent2[1:], [ChatMessage("user", "hello again")])
         self.assert_reply(msg2, "model reply")
 
     async def test_selection_change_during_inference_from_separate_connection_suppresses_reply(self):
@@ -1617,6 +1748,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             MIN_CONTEXT_TOKENS,
         )
 
+        self.conn.execute("UPDATE chat_settings SET privacy_prompt_leakage = 0")
         # Exact serialized provider payloads captured on base revision 69f0566.
         GOLDEN_STOCK_CTX0 = (
             b'{"model": "test-model", "messages": [{"role": "system", "content": '
@@ -2259,7 +2391,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         provider.complete_turn.assert_not_awaited()
         search_handler.assert_not_awaited()
         sent_messages = provider.complete.call_args.args[3]
-        self.assertEqual(sent_messages[0].content, SYSTEM_INSTRUCTION)
+        self.assertEqual(_CANARY_LINE.sub("", sent_messages[0].content), SYSTEM_INSTRUCTION)
         self.assert_reply(msg, "legacy reply for invalid timeout pair")
 
     async def test_round_one_tool_payload_over_24kib_falls_back_to_legacy_request(self) -> None:

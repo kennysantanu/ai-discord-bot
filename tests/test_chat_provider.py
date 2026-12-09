@@ -21,7 +21,8 @@ try:
     from aiohttp.abc import AbstractResolver
     from aibot.core.chat_provider import (
         ChatMessage, ChatProvider, ChatProviderError, MAX_MESSAGE_BYTES, MAX_RESPONSE_BYTES,
-        PROBE_PROMPT, SYSTEM_INSTRUCTION, _ValidatedResolver, build_mention_messages,
+        FullReply, FullTextTurn, PROBE_PROMPT, SYSTEM_INSTRUCTION, TextTurn,
+        _ValidatedResolver, build_mention_messages,
     )
     HAS_AIOHTTP = True
 except ModuleNotFoundError:
@@ -582,6 +583,40 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         await self.provider.close()
         self.patch.stop()
+
+    async def test_both_response_parsers_preserve_default_and_project_within_body_bound(self):
+        from aibot.core.chat_provider import ToolCall, ToolCallTurn
+
+        text = "x" * 1995 + " " + "amber compass veiled lantern directs silent ferries home" + "雪" * 6000
+        for complete, expected_default, expected_projected in (
+            (self.provider.complete, text[:2000], FullReply(text)),
+            (self.provider.complete_turn, TextTurn(text[:2000], "stop"), FullTextTurn(text, "stop")),
+        ):
+            with self.subTest(parser=complete.__name__):
+                self.response = _completion(text)
+                self.response.body = self.response.body.ljust(MAX_RESPONSE_BYTES)
+                args = ("https://reply.example/v1", "fixture", None, _msg())
+                self.assertEqual(await complete(*args), expected_default)
+                projected = await complete(*args, full_text=True)
+                self.assertEqual(projected, expected_projected)
+                self.assertNotIn("amber compass", repr(projected))
+                self.response.body += b" "
+                with self.assertRaises(ChatProviderError) as cm:
+                    await complete(*args, full_text=True)
+                self.assertEqual(cm.exception.category, "response_too_large")
+
+        call = ToolCall("call", "lookup", "{}")
+        self.response = _FakeResponse(json.dumps({"choices": [{
+            "finish_reason": "tool_calls",
+            "message": {"content": text[:120], "tool_calls": [{
+                "id": call.id, "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments},
+            }]},
+        }]}).encode())
+        turn = await self.provider.complete_turn(
+            "https://reply.example/v1", "fixture", None, _msg(), full_text=True,
+        )
+        self.assertEqual(turn, ToolCallTurn((call,)))
 
     async def test_empty_reasoning_answer_retries_with_reasoning_disabled(self) -> None:
         cases = (("", "analysis", "length"), (None, "analysis", "stop"), (" \t", "", "length"))

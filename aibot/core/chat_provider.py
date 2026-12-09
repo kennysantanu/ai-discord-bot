@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ipaddress
 import json
 import math
@@ -80,6 +80,13 @@ ProviderMessage = ChatMessage | AssistantToolCallsMessage | ToolResultMessage
 
 
 @dataclass(frozen=True, slots=True)
+class FullReply:
+    """Text retained within the transport response bound for inspection."""
+
+    text: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class TextTurn:
     """Provider turn that yielded text (or non-dispatchable finish state)."""
 
@@ -87,6 +94,11 @@ class TextTurn:
     finish_reason: str | None = None
     had_tool_calls: bool = False
     malformed_tool_calls: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FullTextTurn(TextTurn):
+    text: str = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,7 +407,9 @@ async def _read_response_json(response: aiohttp.ClientResponse) -> Any:
         raise ChatProviderError("invalid_response") from None
 
 
-def _parse_provider_turn(decoded: Any, *, max_tool_calls: int) -> ProviderTurn:
+def _parse_provider_turn(
+    decoded: Any, *, max_tool_calls: int, full_text: bool = False,
+) -> ProviderTurn:
     if not isinstance(decoded, dict):
         raise ChatProviderError("invalid_response")
     choices = decoded.get("choices")
@@ -411,11 +425,14 @@ def _parse_provider_turn(decoded: Any, *, max_tool_calls: int) -> ProviderTurn:
     raw_finish = choice.get("finish_reason")
     finish_reason = raw_finish if isinstance(raw_finish, str) else None
 
+    text_turn = FullTextTurn if full_text else TextTurn
     raw_content = message.get("content")
     if raw_content is None:
         text = ""
     elif isinstance(raw_content, str):
-        text = raw_content[:MAX_OUTPUT_CHARS] if raw_content.strip() else ""
+        text = raw_content if raw_content.strip() else ""
+        if not full_text:
+            text = text[:MAX_OUTPUT_CHARS]
     else:
         raise ChatProviderError("invalid_response")
 
@@ -424,7 +441,7 @@ def _parse_provider_turn(decoded: Any, *, max_tool_calls: int) -> ProviderTurn:
 
     if finish_reason == "tool_calls":
         if not isinstance(raw_calls, list) or not (1 <= len(raw_calls) <= max_tool_calls):
-            return TextTurn(
+            return text_turn(
                 text=text,
                 finish_reason=finish_reason,
                 had_tool_calls=has_raw_calls,
@@ -434,7 +451,7 @@ def _parse_provider_turn(decoded: Any, *, max_tool_calls: int) -> ProviderTurn:
         seen_ids: set[str] = set()
         for entry in raw_calls:
             if not isinstance(entry, dict):
-                return TextTurn(
+                return text_turn(
                     text=text,
                     finish_reason=finish_reason,
                     had_tool_calls=True,
@@ -449,7 +466,7 @@ def _parse_provider_turn(decoded: Any, *, max_tool_calls: int) -> ProviderTurn:
                 or call_type != "function"
                 or not isinstance(func, dict)
             ):
-                return TextTurn(
+                return text_turn(
                     text=text,
                     finish_reason=finish_reason,
                     had_tool_calls=True,
@@ -462,7 +479,7 @@ def _parse_provider_turn(decoded: Any, *, max_tool_calls: int) -> ProviderTurn:
                 or not func_name.strip()
                 or not isinstance(func_args, str)
             ):
-                return TextTurn(
+                return text_turn(
                     text=text,
                     finish_reason=finish_reason,
                     had_tool_calls=True,
@@ -474,21 +491,21 @@ def _parse_provider_turn(decoded: Any, *, max_tool_calls: int) -> ProviderTurn:
                     or utf8_byte_length(func_name) > MAX_TOOL_NAME_BYTES
                     or utf8_byte_length(func_args) > MAX_TOOL_ARGUMENTS_BYTES
                 ):
-                    return TextTurn(
+                    return text_turn(
                         text=text,
                         finish_reason=finish_reason,
                         had_tool_calls=True,
                         malformed_tool_calls=True,
                     )
             except UnicodeEncodeError:
-                return TextTurn(
+                return text_turn(
                     text=text,
                     finish_reason=finish_reason,
                     had_tool_calls=True,
                     malformed_tool_calls=True,
                 )
             if call_id in seen_ids:
-                return TextTurn(
+                return text_turn(
                     text=text,
                     finish_reason=finish_reason,
                     had_tool_calls=True,
@@ -498,7 +515,7 @@ def _parse_provider_turn(decoded: Any, *, max_tool_calls: int) -> ProviderTurn:
             parsed_calls.append(ToolCall(id=call_id, name=func_name, arguments=func_args))
         return ToolCallTurn(tool_calls=tuple(parsed_calls), finish_reason="tool_calls")
 
-    return TextTurn(
+    return text_turn(
         text=text,
         finish_reason=finish_reason,
         had_tool_calls=has_raw_calls,
@@ -619,7 +636,8 @@ class ChatProvider:
         messages: Sequence[ChatMessage],
         *,
         session_id: str | None = None,
-    ) -> str:
+        full_text: bool = False,
+    ) -> str | FullReply:
         if self._closed:
             raise ChatProviderError("transport_closed")
         if self._inflight >= self._max_inflight:
@@ -635,6 +653,7 @@ class ChatProvider:
                     messages,
                     deadline_at=deadline_at,
                     session_id=session_id,
+                    full_text=full_text,
                 )
         except ChatProviderError:
             raise
@@ -668,6 +687,7 @@ class ChatProvider:
         session_id: str | None = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         max_tool_calls: int = 1,
+        full_text: bool = False,
     ) -> ProviderTurn:
         """Execute one bounded tool-capable Chat Completions request with per-call timeout."""
         if self._closed:
@@ -691,6 +711,7 @@ class ChatProvider:
                     session_id=session_id,
                     max_tokens=max_tokens,
                     max_tool_calls=max_tool_calls,
+                    full_text=full_text,
                 )
         except ChatProviderError:
             raise
@@ -813,6 +834,7 @@ class ChatProvider:
         session_id: str | None,
         max_tokens: int,
         max_tool_calls: int,
+        full_text: bool = False,
     ) -> ProviderTurn:
         base, host, port, local_ip, headers = self._prepare_endpoint(
             base_url, api_key, session_id=session_id
@@ -842,7 +864,7 @@ class ChatProvider:
                 timeout=remaining,
                 raw_body=wire_bytes,
             )
-            turn = _parse_provider_turn(decoded, max_tool_calls=max_tool_calls)
+            turn = _parse_provider_turn(decoded, max_tool_calls=max_tool_calls, full_text=full_text)
             if isinstance(turn, ToolCallTurn) or turn.had_tool_calls or turn.text:
                 return turn
             if attempt:
@@ -865,7 +887,8 @@ class ChatProvider:
         *,
         deadline_at: float,
         session_id: str | None = None,
-    ) -> str:
+        full_text: bool = False,
+    ) -> str | FullReply:
         base, host, port, local_ip, headers = self._prepare_endpoint(
             base_url, api_key, session_id=session_id
         )
@@ -896,7 +919,7 @@ class ChatProvider:
                     except (ValueError, KeyError, IndexError, TypeError, RecursionError):
                         raise ChatProviderError("invalid_response") from None
                 if isinstance(content, str) and content.strip():
-                    return content[:MAX_OUTPUT_CHARS]
+                    return FullReply(content) if full_text else content[:MAX_OUTPUT_CHARS]
                 if attempt or (content is not None and not isinstance(content, str)):
                     break
                 if not _wants_reasoning_retry(reasoning_content, finish_reason):

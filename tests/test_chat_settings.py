@@ -28,6 +28,7 @@ from aibot.core.chat_settings import (
     HAS_CRYPTOGRAPHY,
     MAX_CONTEXT_TOKENS,
     MIN_CONTEXT_TOKENS,
+    PRIVACY_FIELDS,
     ChannelOverrideChange,
     ChatKeyOriginMismatchError,
     ChatKeyUnreadableError,
@@ -37,6 +38,7 @@ from aibot.core.chat_settings import (
     ChatSettingsUpdate,
     ChatSettingsValidationError,
     KeyAction,
+    PrivacySettings,
     StoredKeyStatus,
     canonical_origin,
     canonicalize_base_url,
@@ -52,6 +54,7 @@ from aibot.core.chat_settings import (
     load_chat_settings_view,
     load_runtime_chat_settings,
     prepare_chat_settings_update,
+    update_chat_privacy,
     update_chat_profiles,
     update_chat_settings,
 )
@@ -144,6 +147,36 @@ class TestChatSettingsStorage(unittest.TestCase):
             self.assertEqual(seeded.context_messages, 10)
         finally:
             uconn.close()
+
+    def test_prompt_leakage_privacy_round_trips_to_runtime_and_snapshot(self) -> None:
+        self.conn.execute(
+            "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+            "VALUES ('7', '10', '2026-01-01T00:00:00+00:00', 'test')"
+        )
+        before = capture_mention_snapshot(self.conn, guild_id=7, channel_id=10)
+        assert before is not None
+        self.assertTrue(before.settings.privacy.privacy_prompt_leakage)
+
+        updated = update_chat_privacy(
+            self.conn,
+            replace(before.settings.privacy, privacy_prompt_leakage=False),
+            expected_revision=before.settings.revision,
+            actor="admin",
+        )
+        after = capture_mention_snapshot(self.conn, guild_id=7, channel_id=10)
+        assert after is not None
+        self.assertEqual(after.settings.revision, before.settings.revision + 1)
+        self.assertEqual(after.settings, updated)
+        self.assertTrue(before.settings.privacy.privacy_prompt_leakage)
+        self.assertFalse(after.settings.privacy.privacy_prompt_leakage)
+        self.assertTrue(after.settings.privacy.core_filters_enabled)
+        self.assertEqual(load_runtime_chat_settings(self.conn, key_file=None).privacy, updated.privacy)
+        self.assertEqual(load_chat_settings_view(self.conn, key_file=None).privacy, updated.privacy)
+
+        off = PrivacySettings(**dict.fromkeys(PRIVACY_FIELDS, False))
+        prompt_only = replace(off, privacy_prompt_leakage=True)
+        self.assertTrue(prompt_only.enabled)
+        self.assertFalse(prompt_only.core_filters_enabled)
 
     def test_missing_singleton_row_raises_missing_error(self) -> None:
         with transaction(self.conn):
