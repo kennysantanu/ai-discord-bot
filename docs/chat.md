@@ -318,9 +318,9 @@ and context** form (`POST /chat/profiles`) with four controls:
   fresh installs. Migration 012 moves untouched installs to `10` once and
   preserves saved values, including `0`. Setting `0` turns off recent channel
   context and skips history fetches. With a count above `0`, accepted mentions
-  can send up to that many recent messages from the same allowed channel or
-  thread to the configured provider. This can include people who have never
-  mentioned the bot. The bot keeps no transcript, and the configured provider's
+  and replies can send up to that many recent messages from the same allowed
+  channel or thread to the configured provider. This can include people who
+  have never interacted with the bot. The bot keeps no transcript, and the provider's
   retention policy applies. The Discord app needs **Message Content** access in
   the Developer Portal and the bot needs **Read Message History** in that channel.
 - **Allowed channel assignments**: set each catalogued allowed channel to
@@ -347,12 +347,12 @@ is `0`, the bot sends the
 unchanged two-message legacy payload (the static instruction plus up to 4,000
 characters of current user text), retaining the 4,000-code-point limit and
 bypassing the configured token estimate at every context setting. If a selected
-character card is missing, corrupt, or invalid when a mention is handled, the
-bot falls back to **Stock assistant** for that mention, skips history reads,
+character card is missing, corrupt, or invalid when the bot handles a message, it
+falls back to **Stock assistant** for that turn, skips history reads,
 and logs `profile_unavailable` without card or prompt content (using the legacy
 path at `0`, or the bounded stock path with context unavailable when positive).
 
-Every mention request sends exactly two messages (`system` and `user`) bounded
+Every request without tools sends exactly two messages (`system` and `user`) bounded
 by both a `24,576`-byte (`24 KiB`) aggregate UTF-8 content cap and an estimated
 input-token limit of `context_tokens - 1024` (reserving `512` output tokens and
 `512` variance tokens). Input tokens are estimated as
@@ -402,11 +402,39 @@ channel context is unavailable and omits the transcript section.
 
 The permanent listener runs independently of the slash-command feature registry.
 It accepts human messages in the configured guild and existing channel allowlist,
-including threads whose parent is allowed. It requires a literal `<@BOT_ID>` or
-`<@!BOT_ID>` in the message text. A reply ping or role mention alone does not count.
+including threads whose parent is allowed. A literal `<@BOT_ID>` or
+`<@!BOT_ID>` triggers the listener regardless of whom the message replies to.
+When **Reply to replies** is on, a native reply to the bot's message in the same
+channel or thread also qualifies. The gateway message cache is disabled, so
+the listener treats a reply reference that Discord leaves unresolved as a
+non-match. An unresolved reply triggers only if it contains a literal bot
+mention. A mention and a qualifying reply in the same message start one turn.
+The listener ignores reply pings without a qualifying target, forwarded
+messages, system messages such as pin notices, and role mentions alone.
 
-When off, a bare mention replies with the configured fallback. When on, a bare
-mention is silent. The bot removes its own direct mention tokens and sends the
+Without **Message Content** access, Discord withholds the text of a reply-only
+guild message, so the bot stays silent. A literal bot mention can make the text
+available. With **Message Content** access, a qualifying reply that contains an
+attachment and no text gets a request for text. A qualifying reply containing
+only a literal bot mention also gets a request for text. When generated replies
+are off, both cases use **Reply when off**. An ordinary bare mention stays silent
+when generated replies are on and uses **Reply when off** otherwise. [Discord Message Content intent](https://docs.discord.com/developers/events/gateway#message-content-intent)
+
+Migration 016 turns on **Reply to replies**, **Acknowledgement reaction**, and
+**Typing indicator** for fresh and existing installations. Change these
+independently under **Discord reply behavior** on the **Chat** page. The bot
+tries one acknowledgement reaction on each accepted message, including messages
+that get a local reply. The default is 👀. Use one Unicode emoji or a custom
+emoji such as `wave:123`. The panel also accepts pasted `<:wave:123>` and
+`<a:wave:123>`. The bot leaves successful reactions on the message.
+
+The first typing event and the reaction share a one-second deadline. After
+typing starts, the bot refreshes it every five seconds with a one-second limit
+per call and stops on failure or when the turn ends. Discord access determines
+whether these actions succeed. The bot continues with the reply if either
+action fails.
+
+The bot removes its own direct mention tokens and sends the
 remaining current text, bounded to 4,000 characters (and further bounded to the
 configured context budget when a character card or recent channel context is
 active), together with either the built-in static instruction or the assembled
@@ -421,18 +449,18 @@ mentions using local metadata where available, keeps no transcript after
 inference, and treats quoted lines as untrusted background (`source: "bot"` for
 this bot's prior messages and `source: "member"` for people). The bot does not
 anonymize text or redact secrets typed into messages. Inform guild users that
-enabled mentions (and recent messages from the same channel or thread when
+accepted mentions and replies (and recent messages from the same channel or thread when
 recent channel context is above `0`) forward text to the configured provider and
 are subject to that provider's data handling. Attachments, embeds, reply
 reference bodies, and saved persona are not sent. Tools are off by default unless
 enabled globally and opted in per channel below.
 
-Both modes accept at most one mention per user per 10 seconds and per channel or
+Both modes accept at most one turn per user per 10 seconds and per channel or
 thread per 3 seconds. Cooldowns use monotonic time and at most 4,096 expiring
 entries per bot process. Cooldown and capacity drops are silent. When chat is on
 with a positive **Recent channel context** setting, the bot also tracks an
 in-flight `(channel_id, author_id)` guard checked before cooldown admission so
-an overlapping mention from the same author in the same channel drops without
+an overlapping turn from the same author in the same channel drops without
 consuming cooldown or starting a second history fetch or provider call.
 Restarting the bot clears this in-memory state.
 
@@ -449,9 +477,10 @@ category, such as `destination_rejected`, `deadline`, `upstream_status`, or
 `local_credentials_rejected`. Unknown categories become `transport_error`.
 Public errors remain generic. Unexpected bot failures use `request_failed`.
 
-Settings are read for every event. Before history fetch, provider dispatch, and
-posting any reply, the bot checks the settings revision and channel eligibility
-again. Requests already sent cannot be recalled. Any revision change, including
+The bot reads settings only after a literal mention or a same-channel reply to
+the bot qualifies. It checks the settings revision and channel eligibility
+before and after starting the reaction and typing, and before history fetch,
+provider dispatch, and reply delivery. Requests already sent cannot be recalled. Any revision change, including
 a fallback-only edit or context count change, suppresses stale work at the next
 gate. That deliberate tradeoff uses one revision for all settings. Eligibility
 changes after the final check or replies already posted cannot be recalled.
@@ -470,11 +499,17 @@ Message Content in the Developer Portal. Runtime history access failures log
 `channel_context_unavailable` with fixed reasons (`message_content_denied`,
 `history_permission_denied`, `history_timeout`, `history_fetch_failed`; debug
 `empty_window` or `history_budget`) without message content and continue with
-current-message inference. When **Read Message History** is known to be denied
-at send time with positive context, the bot posts one ordinary no-ping message
-to the channel instead of a referenced reply. Real gateway delivery and content
+current-message inference. When the bot knows it lacks **Read Message History**,
+it posts one ordinary no-ping message to the channel. If Discord rejects a
+referenced reply for missing permissions, the bot rechecks eligibility and
+freshness and tries one ordinary no-ping message. Real gateway delivery and content
 visibility still require verification in a separate test application and test
 guild. See [verification](chat-verification.md).
+
+Turn off the three **Discord reply behavior** switches to disable the new
+behaviors. Keep `016_chat_behavior.sql` byte-for-byte when rolling back code
+against a migrated database. The exact pre-upgrade build requires a matching
+pre-upgrade database.
 
 ## Chat tools and local web search
 
@@ -507,10 +542,10 @@ search** off in every channel (including existing allowed channels).
   while tools are enabled if `context_tokens - 1048 - ceil(tool_output_bytes / 2) - 256 < 1024`.
   Saving with tools off keeps the `2,048`-token minimum, and turning tools off is
   always allowed. If a tool-enabled prompt plus its reserve cannot fit within
-  `context_tokens` (or the 24 KiB wire cap) at runtime, the mention falls back to
+  `context_tokens` (or the 24 KiB wire cap) at runtime, the turn falls back to
   the legacy single request with no tools offered.
 - **Turn behavior and privacy**: at most one tool call and two provider requests
-  run per mention (`max_tokens: 512` on both requests; no third request). Discord
+  run per turn (`max_tokens: 512` on both requests; no third request). Discord
   receives one final plain-text reply with no progress message, edits, citations,
   or sources footer. Search queries can contain Discord text and are forwarded by
   SearXNG to external search engines; results are returned as untrusted reference

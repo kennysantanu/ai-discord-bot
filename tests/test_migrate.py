@@ -490,7 +490,8 @@ class TestMigrate(unittest.TestCase):
             before = dict(self.conn.execute("SELECT * FROM chat_settings").fetchone())
             self.assertEqual(migrate(self.conn), list(range(13, latest + 1)))
             updated = dict(self.conn.execute("SELECT * FROM chat_settings").fetchone())
-            self.assertEqual(updated, {**before, **dict.fromkeys(PRIVACY_FIELDS, 1)})
+            expected = {**before, **dict.fromkeys(PRIVACY_FIELDS, 1)}
+            self.assertEqual({name: updated[name] for name in expected}, expected)
             self.assertEqual(load_chat_settings_row(self.conn).privacy, PrivacySettings())
             for name in PRIVACY_FIELDS:
                 for invalid in (None, -1, 2, "on"):
@@ -542,7 +543,8 @@ class TestMigrate(unittest.TestCase):
         before = dict(self.conn.execute("SELECT * FROM chat_settings").fetchone())
         self.assertEqual(migrate(self.conn), list(range(version, latest + 1)))
         after = dict(self.conn.execute("SELECT * FROM chat_settings").fetchone())
-        self.assertEqual(after, dict(before, privacy_phone=1, privacy_street_address=1))
+        expected = dict(before, privacy_phone=1, privacy_street_address=1)
+        self.assertEqual({name: after[name] for name in expected}, expected)
 
         self.conn.execute("UPDATE chat_settings SET privacy_phone = 0, privacy_street_address = 0 WHERE id = 1")
         saved = load_chat_settings_row(self.conn)
@@ -551,6 +553,39 @@ class TestMigrate(unittest.TestCase):
         self.assertEqual(migrate(self.conn), [])
         self.assertEqual(load_chat_settings_row(self.conn), saved)
         self.assertEqual(current_version(self.conn), latest)
+
+    def test_migration_016_fresh_install_and_upgrade_preserve_settings(self) -> None:
+        prior = self._copy_migrations_up_to(self.tmp / "before_chat_behavior", 15)
+        self.assertEqual(migrate(self.conn, prior), list(range(1, 16)))
+        self.conn.execute(
+            "UPDATE chat_settings SET revision = 7, enabled = 1, fallback_reply = 'saved', "
+            "base_url = 'https://example.com/v1', model = 'fixture', "
+            "context_messages = 3, privacy_phone = 0 WHERE id = 1"
+        )
+        before = dict(self.conn.execute("SELECT * FROM chat_settings WHERE id = 1").fetchone())
+        self.assertEqual(migrate(self.conn), [16])
+        self.assertEqual(current_version(self.conn), 16)
+
+        fresh = connect(self.tmp / "fresh_chat_behavior.db")
+        self.addCleanup(fresh.close)
+        self.assertEqual(migrate(fresh), list(range(1, 17)))
+        defaults = {
+            "reply_trigger_enabled": 1,
+            "ack_reaction_enabled": 1,
+            "typing_indicator_enabled": 1,
+            "ack_emoji": "👀",
+        }
+        for conn in (self.conn, fresh):
+            self.assertEqual(migrate(conn), [])
+            row = dict(conn.execute("SELECT * FROM chat_settings WHERE id = 1").fetchone())
+            self.assertEqual({name: row[name] for name in defaults}, defaults)
+            if conn is self.conn:
+                self.assertEqual(row, {**before, **defaults})
+            for name in defaults:
+                invalid = (None, "", "👀" * 65, b"blob") if name == "ack_emoji" else (None, -1, 2, 0.5)
+                for value in invalid:
+                    with self.subTest(field=name, value=value), self.assertRaises(sqlite3.IntegrityError):
+                        conn.execute(f"UPDATE chat_settings SET {name} = ? WHERE id = 1", (value,))
 
     def test_migration_010_fresh_and_upgrade_009_null_and_numeric_defaults(self) -> None:
         from datetime import datetime

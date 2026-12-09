@@ -1,4 +1,4 @@
-"""Permanent direct-mention reply path, independent of feature reconciliation."""
+"""Permanent chat reply path, independent of feature reconciliation."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ import sqlite3
 import time
 from typing import Any
 
+import aiohttp
 import discord
 
 from aibot.core.channels import channel_allowed
+from aibot.core.chat_emoji import normalize_ack_emoji
 from aibot.core.chat_prompt import (
     ResolvedProfile,
     ToolPromptBudgetError,
@@ -41,6 +43,7 @@ from aibot.core.chat_provider import (
     serialize_tool_request_bytes,
 )
 from aibot.core.chat_settings import (
+    ChatSettingsRow,
     capture_mention_snapshot,
     check_tool_turn_freshness,
     get_chat_settings_revision,
@@ -61,7 +64,13 @@ from aibot.core.searxng import SearxngClient
 
 logger = get_logger(__name__)
 HISTORY_FETCH_TIMEOUT_SECONDS = 5.0
+DISCORD_STARTUP_TIMEOUT_SECONDS = 1.0
+TYPING_REFRESH_INTERVAL_SECONDS = 5.0
+TYPING_CALL_TIMEOUT_SECONDS = 1.0
+REQUEST_TEXT_REPLY = "Please include some text in your reply."
 
+_HAS_SNAPSHOT = 1 << 14  # Forwarded-message flag on Discord's wire format.
+_CANNOT_REPLY_WITHOUT_READ_HISTORY = 160002
 _MENTION_TOKEN_RE = re.compile(r"<(@[!&]?|#)([0-9]+)>")
 _ALLOWED_MESSAGE_TYPE_VALUES = frozenset({0, 19, 20, 23})
 _ALLOWED_MESSAGE_TYPE_NAMES = frozenset(
@@ -75,6 +84,97 @@ _ALLOWED_MESSAGE_TYPES = frozenset(
         discord.MessageType.context_menu_command,
     }
 )
+
+
+def _replies_to_bot(
+    reference: discord.MessageReference | None,
+    channel_id: int | None,
+    bot_id: int,
+) -> bool:
+    if reference is None or channel_id is None or reference.channel_id != channel_id:
+        return False
+    target = reference.resolved
+    if isinstance(target, discord.DeletedReferencedMessage):
+        return False
+    if target is None:
+        target = reference.cached_message
+    if target is None:
+        logger.debug("reply_reference_unavailable", extra={"category": "reply_reference_unavailable"})
+        return False
+    return getattr(getattr(target, "author", None), "id", None) == bot_id
+
+
+async def _add_acknowledgement(message: discord.Message, stored_emoji: str) -> None:
+    try:
+        emoji = normalize_ack_emoji(stored_emoji)
+        await message.add_reaction(emoji)
+        return
+    except (TypeError, ValueError):
+        category = "invalid_emoji"
+    except discord.Forbidden:
+        category = "ack_reaction_forbidden"
+    except discord.HTTPException as exc:
+        category = "invalid_emoji" if exc.code == 10014 else "ack_reaction_http"
+    except TimeoutError:
+        category = "ack_reaction_timeout"
+    except (aiohttp.ClientError, OSError):
+        category = "ack_reaction_network"
+    except Exception:
+        category = "ack_reaction_failed"
+    logger.debug("chat acknowledgement failed", extra={"category": category})
+
+
+async def _send_typing(channel: discord.abc.Messageable) -> float | None:
+    try:
+        await channel.typing()
+        return asyncio.get_running_loop().time()
+    except discord.Forbidden:
+        category = "typing_forbidden"
+    except TimeoutError:
+        category = "typing_timeout"
+    except Exception:
+        category = "typing_failed"
+    logger.debug("chat typing failed", extra={"category": category})
+    return None
+
+
+async def _start_discord_feedback(message: discord.Message, row: ChatSettingsRow) -> float | None:
+    operations: dict[asyncio.Task[Any], str] = {}
+    if row.ack_reaction_enabled:
+        reaction = asyncio.create_task(_add_acknowledgement(message, row.ack_emoji))
+        operations[reaction] = "ack_reaction_timeout"
+    typing = None
+    if row.typing_indicator_enabled:
+        typing = asyncio.create_task(_send_typing(message.channel))
+        operations[typing] = "typing_timeout"
+
+    try:
+        done, pending = await asyncio.wait(operations, timeout=DISCORD_STARTUP_TIMEOUT_SECONDS)
+        for task in pending:
+            logger.debug("chat feedback timed out", extra={"category": operations[task]})
+    finally:
+        for task in operations:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*operations, return_exceptions=True)
+    if typing in done and not typing.cancelled():
+        return typing.result()
+    return None
+
+
+async def _refresh_typing(channel: discord.abc.Messageable, started_at: float) -> None:
+    loop = asyncio.get_running_loop()
+    refresh_at = started_at + TYPING_REFRESH_INTERVAL_SECONDS
+    while True:
+        await asyncio.sleep(refresh_at - loop.time())
+        refresh_at = loop.time() + TYPING_REFRESH_INTERVAL_SECONDS
+        try:
+            async with asyncio.timeout(TYPING_CALL_TIMEOUT_SECONDS):
+                if await _send_typing(channel) is None:
+                    return
+        except TimeoutError:
+            logger.debug("chat typing failed", extra={"category": "typing_timeout"})
+            return
 
 
 def build_mention_session_id(
@@ -442,17 +542,35 @@ class MentionChat:
 
     async def handle(self, message: Any, bot_id: int) -> None:
         author = getattr(message, "author", None)
-        if author is None or getattr(author, "bot", True) or getattr(message, "webhook_id", None):
-            return
-        content = getattr(message, "content", "")
-        mention = re.compile(rf"<@!?{bot_id}>")
-        if not isinstance(content, str) or not mention.search(content):
+        if (
+            author is None
+            or getattr(author, "bot", True)
+            or getattr(message, "webhook_id", None) is not None
+        ):
             return
         guild_id = getattr(getattr(message, "guild", None), "id", None)
-        if guild_id != self.config.guild_id:
+        if guild_id is None or guild_id != self.config.guild_id:
+            return
+        is_system = getattr(message, "is_system", None)
+        if (is_system is not None and is_system()) or (
+            getattr(getattr(message, "flags", None), "value", 0) & _HAS_SNAPSHOT
+        ):
             return
         channel = getattr(message, "channel", None)
         channel_id = getattr(channel, "id", None)
+        reference = None
+        if getattr(message, "type", None) is discord.MessageType.reply and is_system is not None:
+            reference = message.reference
+
+        content = getattr(message, "content", "")
+        if not isinstance(content, str):
+            content = ""
+        mention = re.compile(rf"<@!?{bot_id}>")
+        has_mention = mention.search(content) is not None
+        replies_to_bot = _replies_to_bot(reference, channel_id, bot_id)
+        if not has_mention and not replies_to_bot:
+            return
+
         parent_id = getattr(channel, "parent_id", None)
         try:
             snapshot = capture_mention_snapshot(
@@ -467,9 +585,15 @@ class MentionChat:
         if snapshot is None:
             return
         row = snapshot.settings
-        text = mention.sub("", content).strip()
-        if row.enabled and not text:
+        reply_triggered = row.reply_trigger_enabled and replies_to_bot
+        if not has_mention and not reply_triggered:
             return
+        text = mention.sub("", content).strip()
+        if not text:
+            if row.enabled and not reply_triggered:
+                return
+            if not has_mention and not (self.message_content_enabled and getattr(message, "attachments", ())):
+                return
 
         use_inflight_guard = row.enabled and row.context_messages > 0
         inflight_key = (message.channel.id, author.id)
@@ -480,7 +604,19 @@ class MentionChat:
         if use_inflight_guard:
             self._inflight_keys.add(inflight_key)
 
+        typing_task = None
         try:
+            if not self._current_and_eligible(message, row.revision):
+                return
+            if row.ack_reaction_enabled or row.typing_indicator_enabled:
+                typing_started_at = await _start_discord_feedback(message, row)
+                if not self._current_and_eligible(message, row.revision):
+                    return
+                if typing_started_at is not None:
+                    typing_task = asyncio.create_task(
+                        _refresh_typing(message.channel, typing_started_at), name="chat-typing",
+                    )
+
             reply = row.fallback_reply
             trusted_reply = True
             read_history_denied = False
@@ -490,7 +626,6 @@ class MentionChat:
             ) if row.privacy.privacy_discord_identity else frozenset()
             known_ids = mentioned_users
             if row.privacy.privacy_discord_identity:
-                reference = getattr(message, "reference", None)
                 known_ids = known_ids.union(
                     item for item in (
                         bot_id, guild_id, channel_id, parent_id, author.id,
@@ -502,7 +637,9 @@ class MentionChat:
                     ) if type(item) is int
                 )
             privacy = PrivacyContext(row.privacy, self.config.privacy_host_ips, known_ids, mentioned_users)
-            local_reply = literal_ip_reply(text, privacy) if row.enabled else None
+            local_reply = None
+            if row.enabled:
+                local_reply = literal_ip_reply(text, privacy) if text else REQUEST_TEXT_REPLY
             if local_reply is not None:
                 reply = local_reply
             elif row.enabled:
@@ -758,30 +895,43 @@ class MentionChat:
 
             try:
                 reply = filter_reply(reply, ctx=privacy, trusted=trusted_reply)
+                if typing_task is not None:
+                    typing_task.cancel()
+                    await asyncio.gather(typing_task, return_exceptions=True)
+                    typing_task = None
                 if not self._current_and_eligible(message, row.revision):
                     return
                 if tool_turn_freshness is not None and not tool_turn_freshness():
                     return
-                use_ordinary_send = (
-                    row.enabled
-                    and row.context_messages > 0
-                    and (read_history_denied or _check_read_message_history(message) is False)
+                if not read_history_denied and _check_read_message_history(message) is not False:
+                    try:
+                        await message.reply(
+                            reply,
+                            allowed_mentions=discord.AllowedMentions.none(),
+                            mention_author=False,
+                            suppress_embeds=True,
+                        )
+                    except discord.HTTPException as exc:
+                        if not isinstance(exc, discord.Forbidden) and exc.code != _CANNOT_REPLY_WITHOUT_READ_HISTORY:
+                            raise
+                        if not self._current_and_eligible(message, row.revision):
+                            return
+                        if tool_turn_freshness is not None and not tool_turn_freshness():
+                            return
+                    else:
+                        return
+                await message.channel.send(
+                    reply,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    suppress_embeds=True,
                 )
-                if use_ordinary_send:
-                    await message.channel.send(
-                        reply,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                        suppress_embeds=True,
-                    )
-                else:
-                    await message.reply(
-                        reply,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                        mention_author=False,
-                        suppress_embeds=True,
-                    )
             except Exception:
                 logger.warning("chat reply failed", extra={"category": "reply_failed"})
         finally:
-            if use_inflight_guard:
-                self._inflight_keys.discard(inflight_key)
+            try:
+                if typing_task is not None:
+                    typing_task.cancel()
+                    await asyncio.gather(typing_task, return_exceptions=True)
+            finally:
+                if use_inflight_guard:
+                    self._inflight_keys.discard(inflight_key)

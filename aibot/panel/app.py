@@ -54,11 +54,13 @@ from aibot.core.character_cards import (
     serialize_examples_for_editor,
     update_character_card,
 )
+from aibot.core.chat_emoji import normalize_ack_emoji
 from aibot.core.chat_privacy import phone_detection_available
 from aibot.core.config import Config
 from aibot.core.chat_prompt import estimate_usable_content_bytes
 from aibot.core.chat_provider import ChatProvider, ChatProviderError
 from aibot.core.chat_settings import (
+    CHAT_BEHAVIOR_TOGGLES,
     DEFAULT_CONTEXT_MESSAGES,
     DEFAULT_CONTEXT_TOKENS,
     DEFAULT_TOOL_OUTPUT_BYTES,
@@ -99,6 +101,7 @@ from aibot.core.chat_settings import (
     load_chat_settings_row,
     load_chat_settings_view,
     prepare_chat_settings_update,
+    update_chat_behavior,
     update_chat_privacy,
     update_chat_profiles,
     update_chat_tools,
@@ -3265,8 +3268,22 @@ def create_app(
             _template_ctx(request, load_error=False, retry_url="/audit", **audit_ctx),
         )
 
-    def _chat_page(request: Request, *, error: str | None = None,
-                   status_code: int = 200) -> Response:
+    def _ack_reaction_effective(settings: object) -> bool:
+        if not getattr(settings, "ack_reaction_enabled", False):
+            return False
+        try:
+            normalize_ack_emoji(getattr(settings, "ack_emoji", ""))
+        except ValueError:
+            return False
+        return True
+
+    def _chat_page(
+        request: Request,
+        *,
+        error: str | None = None,
+        behavior_errors: dict[str, str] | None = None,
+        status_code: int = 200,
+    ) -> Response:
         try:
             with db_lock:
                 settings = load_chat_settings_view(active_conn, key_file=config.chat_key_file)
@@ -3280,6 +3297,10 @@ def create_app(
             _template_ctx(
                 request,
                 chat=settings,
+                behavior_errors=behavior_errors or {},
+                behavior_effective={
+                    "ack_reaction_enabled": _ack_reaction_effective(settings),
+                },
                 profiles=profiles,
                 tools=tools_view,
                 privacy_phone_unavailable=(
@@ -3303,6 +3324,74 @@ def create_app(
     @app.get("/chat")
     async def chat_get(request: Request) -> Response:
         return await run_in_threadpool(_chat_page, request)
+
+    def _save_chat_behavior(revision: int, ack_emoji: str, toggles: dict[str, bool]) -> None:
+        with db_lock:
+            update_chat_behavior(
+                active_conn,
+                expected_revision=revision,
+                actor=PANEL_ACTOR,
+                ack_emoji=ack_emoji,
+                **toggles,
+            )
+
+    @app.post("/chat/behavior")
+    async def chat_behavior_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+
+        errors = {}
+        toggles = {}
+        for name in CHAT_BEHAVIOR_TOGGLES:
+            values = form.getlist(name)
+            if values not in (["on"], ["off"]):
+                errors[name] = "Choose On or Off."
+            else:
+                toggles[name] = values == ["on"]
+        emoji = form.get("ack_emoji")
+        if len(form.getlist("ack_emoji")) != 1 or not isinstance(emoji, str):
+            errors["ack_emoji"] = "Enter one acknowledgement emoji."
+        if errors:
+            return await run_in_threadpool(_chat_page, request, behavior_errors=errors, status_code=400)
+
+        revision = form.get("revision")
+        if (
+            len(form.getlist("revision")) != 1
+            or not isinstance(revision, str)
+            or not 1 <= len(revision) <= 19
+            or not revision.isascii()
+            or not revision.isdecimal()
+        ):
+            return await run_in_threadpool(
+                _chat_page, request, error="Invalid settings revision. Reload and try again.", status_code=400,
+            )
+        if (
+            set(form) != {"csrf_token", "revision", "ack_emoji", *CHAT_BEHAVIOR_TOGGLES}
+            or len(form.getlist("csrf_token")) != 1
+        ):
+            return await run_in_threadpool(
+                _chat_page, request, error="Invalid Discord reply behavior form.", status_code=400,
+            )
+
+        try:
+            await run_in_threadpool(_save_chat_behavior, int(revision), emoji, toggles)
+        except ChatSettingsConflictError:
+            return await run_in_threadpool(
+                _chat_page, request, error="Settings changed. Reload and try again.", status_code=409,
+            )
+        except ChatSettingsValidationError as exc:
+            if exc.category == "invalid_revision":
+                return await run_in_threadpool(
+                    _chat_page, request, error="Invalid settings revision. Reload and try again.", status_code=400,
+                )
+            return await run_in_threadpool(
+                _chat_page, request, behavior_errors={exc.category: str(exc)}, status_code=400,
+            )
+        except (ChatSettingsError, sqlite3.Error):
+            return PlainTextResponse("Chat settings unavailable.", status_code=503)
+        return RedirectResponse("/chat", status_code=303)
 
     def _save_chat_privacy(revision: int, privacy: PrivacySettings) -> None:
         with db_lock:

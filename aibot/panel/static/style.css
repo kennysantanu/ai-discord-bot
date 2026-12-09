@@ -1499,11 +1499,13 @@ button[aria-disabled="true"],
   color: var(--danger);
 }
 
-.chat-settings .chat-privacy-form fieldset {
+.chat-settings .chat-privacy-form fieldset,
+.chat-settings .chat-behavior-form fieldset {
   min-inline-size: 0;
 }
 
-.chat-settings .chat-privacy-form input[type="radio"] {
+.chat-settings .chat-privacy-form input[type="radio"],
+.chat-settings .chat-behavior-form input[type="radio"] {
   accent-color: var(--accent);
 }
 
