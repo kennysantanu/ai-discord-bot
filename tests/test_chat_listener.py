@@ -2181,7 +2181,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         # Confirm assemble_tool_prompt succeeded and its serialized round-one payload exceeded 24 KiB.
         self.assertEqual(len(assembled_results), 1)
         wire = serialize_tool_request_bytes(
-            "gpt-test",
+            "test-model",
             assembled_results[0].messages,
             tools=[tool_spec.to_provider_tool()],
         )
