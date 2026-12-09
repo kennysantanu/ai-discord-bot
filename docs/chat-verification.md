@@ -77,11 +77,13 @@ Check these behaviors in the test guild:
    restart the bot. Verify the `channel_context_unavailable` diagnostic with
    reason `message_content_denied`, a direct-mention response with context
    unavailable, and absence of ambient text. Send a no-ping reply to the bot.
-   Discord withholds its text, so expect silence. Send a reply containing only a
-   literal bot mention. With **Reply to replies** on, expect the local request
-   for text and zero upstream calls. With generated replies off, expect the
-   configured **Reply when off** text. Restore **Message Content** and restart
-   the test app to confirm history resumes.
+   With **Reply to replies** on and a resolved reference, expect silence.
+   Discord withholds the text, and the listener treats the reply as having no
+   text. Send a reply containing only a literal bot mention. For a resolved
+   reference, expect the local request for text and zero upstream calls. With
+   generated replies off, expect the configured **Reply when off** text for the
+   literal mention. Restore **Message Content** and restart the test app to
+   confirm history resumes.
 8. Repeat within each cooldown, overlap a mention from the same user in the same
    channel while a delayed request is in flight, and fill the configured test
    capacity. Expect silent drops and no additional history fetches or inference

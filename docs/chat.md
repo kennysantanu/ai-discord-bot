@@ -403,19 +403,22 @@ channel context is unavailable and omits the transcript section.
 The permanent listener runs independently of the slash-command feature registry.
 It accepts human messages in the configured guild and existing channel allowlist,
 including threads whose parent is allowed. A literal `<@BOT_ID>` or
-`<@!BOT_ID>` triggers the listener. When **Reply to replies** is on, a native
-reply to the bot's message in the same channel or thread also qualifies. The bot
-uses the immediate reply target from Discord's event or its cache without a
-history lookup. A mention and a reply in the same message start one turn.
+`<@!BOT_ID>` triggers the listener regardless of whom the message replies to.
+When **Reply to replies** is on, a native reply to the bot's message in the same
+channel or thread also qualifies. The gateway message cache is disabled, so
+the listener treats a reply reference that Discord leaves unresolved as a
+non-match. An unresolved reply triggers only if it contains a literal bot
+mention. A mention and a qualifying reply in the same message start one turn.
 The listener ignores reply pings without a qualifying target, forwarded
 messages, system messages such as pin notices, and role mentions alone.
 
 Without **Message Content** access, Discord withholds the text of a reply-only
 guild message, so the bot stays silent. A literal bot mention can make the text
-available. If an eligible reply contains only that mention, the bot asks for
-text when generated replies are on and sends **Reply when off** when they are
-off. An ordinary bare mention stays silent when generated replies are on and
-uses **Reply when off** otherwise. [Discord Message Content intent](https://docs.discord.com/developers/events/gateway#message-content-intent)
+available. With **Message Content** access, a qualifying reply that contains an
+attachment and no text gets a request for text. A qualifying reply containing
+only a literal bot mention also gets a request for text. When generated replies
+are off, both cases use **Reply when off**. An ordinary bare mention stays silent
+when generated replies are on and uses **Reply when off** otherwise. [Discord Message Content intent](https://docs.discord.com/developers/events/gateway#message-content-intent)
 
 Migration 016 turns on **Reply to replies**, **Acknowledgement reaction**, and
 **Typing indicator** for fresh and existing installations. Change these
@@ -496,9 +499,10 @@ Message Content in the Developer Portal. Runtime history access failures log
 `channel_context_unavailable` with fixed reasons (`message_content_denied`,
 `history_permission_denied`, `history_timeout`, `history_fetch_failed`; debug
 `empty_window` or `history_budget`) without message content and continue with
-current-message inference. When **Read Message History** is known to be denied
-at send time with positive context, the bot posts one ordinary no-ping message
-to the channel instead of a referenced reply. Real gateway delivery and content
+current-message inference. When the bot knows it lacks **Read Message History**,
+it posts one ordinary no-ping message to the channel. If Discord rejects a
+referenced reply for missing permissions, the bot rechecks eligibility and
+freshness and tries one ordinary no-ping message. Real gateway delivery and content
 visibility still require verification in a separate test application and test
 guild. See [verification](chat-verification.md).
 

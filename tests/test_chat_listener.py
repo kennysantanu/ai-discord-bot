@@ -131,6 +131,73 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.assert_reply(msg, "@everyone <#10> help@support.invalid")
         self.provider.complete.assert_not_awaited()
 
+    async def test_missing_read_history_uses_plain_send_for_ack_only_and_zero_context(self):
+        for enabled, expected in ((False, "zzz"), (True, "model reply")):
+            with self.subTest(enabled=enabled):
+                if enabled:
+                    self.enable()
+                    self._set_context_messages(0)
+                self.now += 10
+                msg, history_calls = self._context_message("hello", read_history=False)
+                native_reply(msg, resolved=target(99))
+                await self.chat.handle(msg, 99)
+                self.assertEqual(history_calls, [])
+                msg.reply.assert_not_called()
+                self.assert_plain_send(msg, expected)
+        self.provider.complete.assert_awaited_once()
+
+    async def test_forbidden_referenced_reply_retries_once_as_plain_send(self):
+        self.enable()
+        msg, _ = self._context_message("hello")
+        native_reply(msg, resolved=target(99))
+        msg.reply.side_effect = discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"), {"code": 50013, "message": "Missing Permissions"},
+        )
+        await self.chat.handle(msg, 99)
+        self.assert_reply(msg, "model reply")
+        self.assert_plain_send(msg, "model reply")
+        self.provider.complete.assert_awaited_once()
+
+    async def test_forbidden_referenced_reply_skips_retry_after_settings_save(self):
+        original = self.enable()
+        msg, _ = self._context_message("hello")
+        native_reply(msg, resolved=target(99))
+
+        async def save_settings_and_reject_reply(*_args, **_kwargs):
+            self.enable(fallback="updated")
+            raise discord.Forbidden(
+                SimpleNamespace(status=403, reason="Forbidden"), {"code": 50013, "message": "Missing Permissions"},
+            )
+
+        msg.reply.side_effect = save_settings_and_reject_reply
+        await self.chat.handle(msg, 99)
+
+        saved = self.conn.execute("SELECT revision, fallback_reply FROM chat_settings").fetchone()
+        self.assertEqual(tuple(saved), (original.revision + 1, "updated"))
+        self.assert_reply(msg, "model reply")
+        msg.channel.send.assert_not_awaited()
+
+    async def test_referenced_reply_http_error_is_logged_without_retry(self):
+        self.enable()
+        msg, _ = self._context_message("hello")
+        native_reply(msg, resolved=target(99))
+        msg.reply.side_effect = discord.HTTPException(
+            SimpleNamespace(status=504, reason="Gateway Timeout"), "Gateway Timeout",
+        )
+
+        with self.assertLogs("aibot.bot.chat", level="WARNING") as logs:
+            await self.chat.handle(msg, 99)
+            self.assert_reply(msg, "model reply")
+            msg.channel.send.assert_not_awaited()
+        self.assertIn("reply_failed", [getattr(record, "category", None) for record in logs.records])
+
+    def assert_plain_send(self, msg, content):
+        msg.channel.send.assert_awaited_once()
+        args, kwargs = msg.channel.send.call_args
+        self.assertEqual(args, (content,))
+        self.assertEqual(kwargs["allowed_mentions"].to_dict(), {"parse": []})
+        self.assertIs(kwargs["suppress_embeds"], True)
+
     async def test_gate_guild_human_literal_mentions_channel_and_thread(self):
         for msg in [message(guild=None), message(guild=8), message(bot=True),
                     message(channel=11), message("hello"), message("<@&99> hello"),
@@ -296,19 +363,37 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                 msg.channel.fetch_message.assert_not_called()
         self.assertEqual(self.provider.complete.await_count, 2)
 
-    async def test_blank_reply_uses_local_privacy_finalizer_only_with_literal_mention(self):
+    async def test_reply_to_another_user_with_literal_mention_starts_one_turn(self):
+        self.enable()
+        msg = native_reply(message("<@99> hello"), resolved=target(2))
+        await self.chat.handle(msg, 99)
+        self.provider.complete.assert_awaited_once()
+        self.assert_reply(msg, "model reply")
+        msg.channel.send.assert_not_called()
+
+    async def test_reply_to_another_user_without_literal_mention_is_ignored(self):
+        self.enable()
+        msg = native_reply(message("hello"), resolved=target(2))
+        msg.mentions = [SimpleNamespace(id=99)]
+        await self.chat.handle(msg, 99)
+        self.provider.complete.assert_not_called()
+        self.assert_no_discord_calls(msg)
+
+    async def test_blank_native_reply_requires_message_content_and_attachment(self):
         self.enable(fallback="configured fallback")
-        self.chat.message_content_enabled = False
-        for enabled in (True, False):
-            self.conn.execute("UPDATE chat_settings SET enabled = ?", (enabled,))
-            for content in ("", " \t\n ", " <@99>  "):
-                with self.subTest(enabled=enabled, content=content):
+        for message_content, has_attachment in ((False, True), (True, False), (True, True)):
+            self.chat.message_content_enabled = message_content
+            for enabled in (True, False):
+                with self.subTest(message_content=message_content, attachment=has_attachment, enabled=enabled):
+                    self.conn.execute("UPDATE chat_settings SET enabled = ?", (enabled,))
                     self.now += 10
+                    content = " \t\n " if message_content else ""
                     msg = native_reply(message(content), resolved=target(99))
-                    msg.mentions = [SimpleNamespace(id=99)]
+                    if not has_attachment:
+                        msg.attachments = []
                     with patch("aibot.bot.chat.filter_reply", wraps=filter_reply) as finalize:
                         await self.chat.handle(msg, 99)
-                    if "<@99>" in content:
+                    if message_content and has_attachment:
                         reply = "Please include some text in your reply." if enabled else "configured fallback"
                         self.assert_reply(msg, reply)
                         finalize.assert_called_once()
@@ -316,8 +401,24 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                         msg.add_reaction.assert_awaited_once_with("👀")
                         msg.channel.typing.assert_awaited_once_with()
                     else:
-                        finalize.assert_not_called()
                         self.assert_no_discord_calls(msg)
+        self.provider.complete.assert_not_called()
+
+    async def test_literal_mention_in_native_reply_keeps_empty_text_response(self):
+        self.enable(fallback="configured fallback")
+        for enabled in (True, False):
+            self.conn.execute("UPDATE chat_settings SET enabled = ?", (enabled,))
+            for message_content in (True, False):
+                with self.subTest(enabled=enabled, message_content=message_content):
+                    self.chat.message_content_enabled = message_content
+                    self.now += 10
+                    msg = native_reply(message(" <@99>  "), resolved=target(99))
+                    msg.attachments = []
+                    await self.chat.handle(msg, 99)
+                    reply = "Please include some text in your reply." if enabled else "configured fallback"
+                    self.assert_reply(msg, reply)
+                    msg.add_reaction.assert_awaited_once_with("👀")
+                    msg.channel.typing.assert_awaited_once_with()
         self.now += 10
         off_reply = native_reply(message("reply with text"), resolved=target(99))
         await self.chat.handle(off_reply, 99)
@@ -325,6 +426,13 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         off_reply.add_reaction.assert_awaited_once_with("👀")
         off_reply.channel.typing.assert_awaited_once_with()
         self.provider.complete.assert_not_called()
+
+    async def test_attachment_without_text_or_reply_reference_is_ignored(self):
+        self.enable()
+        msg = message("")
+        await self.chat.handle(msg, 99)
+        self.provider.complete.assert_not_called()
+        self.assert_no_discord_calls(msg)
 
     async def test_behavior_toggles_disable_only_the_selected_behavior(self):
         self.enable()
@@ -538,6 +646,39 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(typing_tasks_at_send, [[]])
         self.assertEqual(self.typing_tasks(), [])
 
+    async def test_settings_save_during_typing_cancellation_suppresses_delivery(self):
+        self.enable()
+        msg = message()
+        refresh_started = asyncio.Event()
+        original_revision = self.conn.execute("SELECT revision FROM chat_settings").fetchone()[0]
+
+        async def refresh(_channel, _started_at):
+            refresh_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                panel_conn = connect(self.config.db_path)
+                try:
+                    update_chat_settings(panel_conn, ChatSettingsUpdate(
+                        expected_revision=original_revision,
+                        enabled=True, fallback_reply="updated", base_url="https://provider.example/v1", model="test",
+                    ), key_file=None, actor="test")
+                finally:
+                    panel_conn.close()
+
+        async def complete(*_args, **_kwargs):
+            await refresh_started.wait()
+            return "stale reply"
+
+        self.provider.complete.side_effect = complete
+        with patch("aibot.bot.chat._refresh_typing", side_effect=refresh):
+            await asyncio.wait_for(self.chat.handle(msg, 99), timeout=2)
+        saved = self.conn.execute("SELECT revision, fallback_reply FROM chat_settings").fetchone()
+        self.assertEqual(tuple(saved), (original_revision + 1, "updated"))
+        self.assertEqual(self.typing_tasks(), [])
+        msg.reply.assert_not_called()
+        msg.channel.send.assert_not_called()
+
     async def test_mention_plus_reply_with_reply_trigger_off_is_one_turn(self):
         self.enable()
         self.conn.execute("UPDATE chat_settings SET reply_trigger_enabled = 0")
@@ -547,12 +688,13 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.assert_reply(msg, "model reply")
         msg.add_reaction.assert_awaited_once_with("👀")
 
-    def _real_message(self, payload):
-        state = Mock()
-        state.http = AsyncMock()
-        state._messages = {}
-        state._get_message = lambda mid: state._messages.get(mid)
-        state.store_user = lambda data, **kwargs: SimpleNamespace(id=int(data["id"]), bot=bool(data.get("bot")))
+    def _real_message(self, payload, *, state=None):
+        if state is None:
+            state = Mock()
+            state.http = AsyncMock()
+            state._messages = {}
+            state._get_message = lambda mid: state._messages.get(mid)
+            state.store_user = lambda data, **kwargs: SimpleNamespace(id=int(data["id"]), bot=bool(data.get("bot")))
         channel = Mock()
         channel.id = 10
         channel.parent_id = None
@@ -597,6 +739,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             )
             self.now += 10
             cached = self._real_message(cached_payload)
+            # Inject a cache entry to exercise the tolerant fallback. The running bot disables the cache.
             cached._state._messages[2] = Mock(author=SimpleNamespace(id=99))
             reply_mock.reset_mock(); react_mock.reset_mock()
             await self.chat.handle(cached, 99)
@@ -617,6 +760,33 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(statements, [])
             reply_mock.assert_awaited_once()
             react_mock.assert_awaited_once()
+
+    async def test_unresolved_reply_without_mention_is_ignored_with_gateway_cache_disabled(self):
+        self.enable()
+        bot = AIBot(self.config, self.conn, manifests=())
+        try:
+            state = bot._connection
+            state.user = SimpleNamespace(id=99)
+            bot.mention_chat.provider = self.provider
+            bot_author = {"id": "99", "username": "bot", "discriminator": "0", "avatar": None, "bot": True}
+            earlier = self._real_message(self._payload(id="2", author=bot_author), state=state)
+            if state._messages is not None:
+                state._messages.append(earlier)
+            msg = self._real_message(self._payload(
+                type=19, content="hello",
+                message_reference={"message_id": "2", "channel_id": "10", "guild_id": "7"},
+            ), state=state)
+            with (
+                patch.object(discord.Message, "reply", new_callable=AsyncMock) as reply,
+                patch.object(discord.Message, "add_reaction", new_callable=AsyncMock) as reaction,
+            ):
+                await bot.on_message(msg)
+            reply.assert_not_called()
+            reaction.assert_not_called()
+            msg.channel.send.assert_not_called()
+            self.provider.complete.assert_not_called()
+        finally:
+            await bot.close()
 
     def typing_tasks(self):
         return [task for task in asyncio.all_tasks() if task.get_name() == "chat-typing"]

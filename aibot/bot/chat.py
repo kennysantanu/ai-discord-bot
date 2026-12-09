@@ -588,8 +588,11 @@ class MentionChat:
         if not has_mention and not reply_triggered:
             return
         text = mention.sub("", content).strip()
-        if not text and (not has_mention or (row.enabled and not reply_triggered)):
-            return
+        if not text:
+            if row.enabled and not reply_triggered:
+                return
+            if not has_mention and not (self.message_content_enabled and getattr(message, "attachments", ())):
+                return
 
         use_inflight_guard = row.enabled and row.context_messages > 0
         inflight_key = (message.channel.id, author.id)
@@ -891,32 +894,34 @@ class MentionChat:
 
             try:
                 reply = filter_reply(reply, ctx=privacy, trusted=trusted_reply)
-                if not self._current_and_eligible(message, row.revision):
-                    return
-                if tool_turn_freshness is not None and not tool_turn_freshness():
-                    return
                 if typing_task is not None:
                     typing_task.cancel()
                     await asyncio.gather(typing_task, return_exceptions=True)
                     typing_task = None
-                use_ordinary_send = (
-                    row.enabled
-                    and row.context_messages > 0
-                    and (read_history_denied or _check_read_message_history(message) is False)
+                if not self._current_and_eligible(message, row.revision):
+                    return
+                if tool_turn_freshness is not None and not tool_turn_freshness():
+                    return
+                if not read_history_denied and _check_read_message_history(message) is not False:
+                    try:
+                        await message.reply(
+                            reply,
+                            allowed_mentions=discord.AllowedMentions.none(),
+                            mention_author=False,
+                            suppress_embeds=True,
+                        )
+                    except discord.Forbidden:
+                        if not self._current_and_eligible(message, row.revision):
+                            return
+                        if tool_turn_freshness is not None and not tool_turn_freshness():
+                            return
+                    else:
+                        return
+                await message.channel.send(
+                    reply,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    suppress_embeds=True,
                 )
-                if use_ordinary_send:
-                    await message.channel.send(
-                        reply,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                        suppress_embeds=True,
-                    )
-                else:
-                    await message.reply(
-                        reply,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                        mention_author=False,
-                        suppress_embeds=True,
-                    )
             except Exception:
                 logger.warning("chat reply failed", extra={"category": "reply_failed"})
         finally:
