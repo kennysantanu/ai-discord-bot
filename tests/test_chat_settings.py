@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 import aibot.core.chat_settings as chat_settings_mod
+from aibot.core.chat_emoji import normalize_ack_emoji
 from aibot.core.character_cards import (
     CharacterCardConflictError,
     count_card_assignments,
@@ -23,6 +24,7 @@ from aibot.core.character_cards import (
     import_character_card,
 )
 from aibot.core.chat_settings import (
+    CHAT_BEHAVIOR_TOGGLES,
     DEFAULT_CONTEXT_TOKENS,
     DEFAULT_FALLBACK_REPLY,
     HAS_CRYPTOGRAPHY,
@@ -54,6 +56,7 @@ from aibot.core.chat_settings import (
     load_chat_settings_view,
     load_runtime_chat_settings,
     prepare_chat_settings_update,
+    update_chat_behavior,
     update_chat_privacy,
     update_chat_profiles,
     update_chat_settings,
@@ -177,6 +180,80 @@ class TestChatSettingsStorage(unittest.TestCase):
         prompt_only = replace(off, privacy_prompt_leakage=True)
         self.assertTrue(prompt_only.enabled)
         self.assertFalse(prompt_only.core_filters_enabled)
+
+    def test_chat_behavior_round_trips_through_all_settings_reads(self) -> None:
+        self.conn.execute(
+            "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+            "VALUES ('7', '10', '2026-01-01T00:00:00+00:00', 'test')"
+        )
+        row = load_chat_settings_row(self.conn)
+        self.assertTrue(all(getattr(row, name) is True for name in CHAT_BEHAVIOR_TOGGLES))
+        self.assertEqual(row.ack_emoji, "👀")
+        updated = update_chat_behavior(
+            self.conn,
+            expected_revision=row.revision,
+            actor="admin",
+            reply_trigger_enabled=False,
+            ack_reaction_enabled=False,
+            typing_indicator_enabled=False,
+            ack_emoji=" <:wave_2:123> ",
+        )
+        self.assertEqual(updated.revision, row.revision + 1)
+        self.assertEqual(updated.ack_emoji, "wave_2:123")
+        self.assertEqual(load_chat_settings_row(self.conn), updated)
+        snapshot = capture_mention_snapshot(self.conn, guild_id=7, channel_id=10)
+        self.assertEqual(snapshot.settings, updated)
+        for enabled in (False, True):
+            with self.subTest(generated_replies=enabled):
+                if enabled:
+                    self.conn.execute(
+                        "UPDATE chat_settings SET enabled = 1, base_url = ?, model = ? "
+                        "WHERE id = 1", ("https://example.com/v1", "fixture")
+                    )
+                for settings in (
+                    load_chat_settings_view(self.conn, key_file=None),
+                    load_runtime_chat_settings(self.conn, key_file=None),
+                ):
+                    self.assertEqual(settings.ack_emoji, updated.ack_emoji)
+                    for name in CHAT_BEHAVIOR_TOGGLES:
+                        self.assertIs(getattr(settings, name), False)
+
+    def test_malformed_stored_emoji_is_read_verbatim(self) -> None:
+        self.conn.execute(
+            "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+            "VALUES ('7', '10', '2026-01-01T00:00:00+00:00', 'test')"
+        )
+        malformed = " 👀👀 "
+        self.conn.execute("UPDATE chat_settings SET ack_emoji = ? WHERE id = 1", (malformed,))
+        snapshot = capture_mention_snapshot(self.conn, guild_id=7, channel_id=10)
+        self.assertEqual(snapshot.settings.ack_emoji, malformed)
+        self.assertEqual(load_chat_settings_view(self.conn, key_file=None).ack_emoji, malformed)
+        self.assertEqual(load_runtime_chat_settings(self.conn, key_file=None).ack_emoji, malformed)
+
+    def test_ack_emoji_accepts_qualified_unicode_and_normalizes_discord_emoji(self) -> None:
+        for emoji in (
+            "👀", "☀️", "👍🏽", "👨‍👩‍👧‍👦", "1️⃣", "🇺🇸",
+            "🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",
+            "🧑‍🩰", "😶‍🌫",
+        ):
+            with self.subTest(emoji=emoji):
+                self.assertEqual(normalize_ack_emoji(f" {emoji} "), emoji)
+        for raw in ("ok:1", "<:ok:1>", "<a:ok:1>", " " * 60 + "ok:1"):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_ack_emoji(raw), "ok:1")
+        limit = "a" * 32 + ":18446744073709551615"
+        self.assertEqual(normalize_ack_emoji(limit), limit)
+
+    def test_ack_emoji_rejects_invalid_inputs(self) -> None:
+        for raw in (
+            "", "   ", "text", "👀👀", "👀\n", "👀\x7f", "👀\x85", "\ud800",
+            "\u200d", "\ufe0f", "\U000e0067", "\u00a0👀", "☀", "🏽",
+            "a:1", "a" * 33 + ":1", "bad-name:1", "ññ:1", "ok:١",
+            "ok:0", "ok:01", "ok:+1", "ok:18446744073709551616", "ok:" + "1" * 21,
+            "<a:ok:1", "<b:ok:1>", " " * 64 + "👀",
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                normalize_ack_emoji(raw)
 
     def test_missing_singleton_row_raises_missing_error(self) -> None:
         with transaction(self.conn):

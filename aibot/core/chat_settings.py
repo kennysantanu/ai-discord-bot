@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 
 from aibot.core.channels import channel_allowed
 from aibot.core.character_cards import CharacterCardRecord, load_character_card_record
+from aibot.core.chat_emoji import DEFAULT_ACK_EMOJI, normalize_ack_emoji
 from aibot.core.config import Secret
 from aibot.core.db import read_transaction, transaction
 from aibot.core.logging import get_logger
@@ -175,6 +176,12 @@ class PrivacySettings:
 
 PRIVACY_FIELDS = tuple(PrivacySettings.__dataclass_fields__)
 
+CHAT_BEHAVIOR_TOGGLES = (
+    "reply_trigger_enabled",
+    "ack_reaction_enabled",
+    "typing_indicator_enabled",
+)
+
 
 @dataclass(frozen=True)
 class ChatSettingsRow:
@@ -197,6 +204,10 @@ class ChatSettingsRow:
     web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
     web_search_requests_per_minute: int = DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE
     privacy: PrivacySettings = PrivacySettings()
+    reply_trigger_enabled: bool = True
+    ack_reaction_enabled: bool = True
+    typing_indicator_enabled: bool = True
+    ack_emoji: str = DEFAULT_ACK_EMOJI
 
     @property
     def has_api_key(self) -> bool:
@@ -243,6 +254,10 @@ class ChatSettingsView:
     web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
     web_search_requests_per_minute: int = DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE
     privacy: PrivacySettings = PrivacySettings()
+    reply_trigger_enabled: bool = True
+    ack_reaction_enabled: bool = True
+    typing_indicator_enabled: bool = True
+    ack_emoji: str = DEFAULT_ACK_EMOJI
 
     @property
     def has_api_key(self) -> bool:
@@ -278,6 +293,10 @@ class ChatRuntimeConfig:
     web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
     web_search_requests_per_minute: int = DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE
     privacy: PrivacySettings = PrivacySettings()
+    reply_trigger_enabled: bool = True
+    ack_reaction_enabled: bool = True
+    typing_indicator_enabled: bool = True
+    ack_emoji: str = DEFAULT_ACK_EMOJI
 
 
 @dataclass(frozen=True)
@@ -1096,6 +1115,10 @@ def _row_from_sqlite(row: sqlite3.Row) -> ChatSettingsRow:
     )
     return ChatSettingsRow(
         privacy=PrivacySettings(**{name: bool(row[name]) for name in PRIVACY_FIELDS}),
+        reply_trigger_enabled=bool(row["reply_trigger_enabled"]),
+        ack_reaction_enabled=bool(row["ack_reaction_enabled"]),
+        typing_indicator_enabled=bool(row["typing_indicator_enabled"]),
+        ack_emoji=row["ack_emoji"],
         revision=int(row["revision"]),
         enabled=bool(row["enabled"]),
         fallback_reply=str(row["fallback_reply"]),
@@ -1157,7 +1180,8 @@ def load_chat_settings_row(conn: sqlite3.Connection) -> ChatSettingsRow:
         "web_search_max_results, web_search_requests_per_minute, "
         "privacy_host_location, privacy_email, privacy_government_id, privacy_secrets, "
         "privacy_crypto_wallet, privacy_discord_identity, privacy_prompt_leakage, "
-        "privacy_phone, privacy_street_address "
+        "privacy_phone, privacy_street_address, "
+        "reply_trigger_enabled, ack_reaction_enabled, typing_indicator_enabled, ack_emoji "
         "FROM chat_settings WHERE id = ?",
         (CHAT_SETTINGS_ROW_ID,),
     ).fetchone()
@@ -1224,6 +1248,10 @@ def load_chat_settings_view(
         web_search_max_results=row.web_search_max_results,
         web_search_requests_per_minute=row.web_search_requests_per_minute,
         privacy=row.privacy,
+        reply_trigger_enabled=row.reply_trigger_enabled,
+        ack_reaction_enabled=row.ack_reaction_enabled,
+        typing_indicator_enabled=row.typing_indicator_enabled,
+        ack_emoji=row.ack_emoji,
     )
 
 
@@ -1254,6 +1282,10 @@ def load_runtime_chat_settings(
             web_search_max_results=row.web_search_max_results,
             web_search_requests_per_minute=row.web_search_requests_per_minute,
             privacy=row.privacy,
+            reply_trigger_enabled=row.reply_trigger_enabled,
+            ack_reaction_enabled=row.ack_reaction_enabled,
+            typing_indicator_enabled=row.typing_indicator_enabled,
+            ack_emoji=row.ack_emoji,
         )
 
     if row.base_url is None or row.model is None:
@@ -1294,6 +1326,10 @@ def load_runtime_chat_settings(
         web_search_max_results=row.web_search_max_results,
         web_search_requests_per_minute=row.web_search_requests_per_minute,
         privacy=row.privacy,
+        reply_trigger_enabled=row.reply_trigger_enabled,
+        ack_reaction_enabled=row.ack_reaction_enabled,
+        typing_indicator_enabled=row.typing_indicator_enabled,
+        ack_emoji=row.ack_emoji,
     )
 
 
@@ -2286,6 +2322,75 @@ def update_chat_privacy(
                 updated_at,
                 _normalize_actor(actor),
                 "chat.privacy.update",
+                "chat_settings",
+                json.dumps({"changed_fields": changed, "revision": updated.revision}, sort_keys=True),
+            ),
+        )
+        return updated
+
+
+def update_chat_behavior(
+    conn: sqlite3.Connection,
+    *,
+    expected_revision: int,
+    actor: str,
+    reply_trigger_enabled: bool,
+    ack_reaction_enabled: bool,
+    typing_indicator_enabled: bool,
+    ack_emoji: str,
+) -> ChatSettingsRow:
+    if type(expected_revision) is not int or not 0 <= expected_revision <= 2**63 - 1:
+        raise ChatSettingsValidationError("invalid_revision", "Invalid settings revision.")
+    toggles = {
+        "reply_trigger_enabled": reply_trigger_enabled,
+        "ack_reaction_enabled": ack_reaction_enabled,
+        "typing_indicator_enabled": typing_indicator_enabled,
+    }
+    for name, value in toggles.items():
+        if type(value) is not bool:
+            raise ChatSettingsValidationError(name, "Choose On or Off.")
+    try:
+        emoji = normalize_ack_emoji(ack_emoji)
+    except ValueError as exc:
+        raise ChatSettingsValidationError("ack_emoji", str(exc)) from None
+
+    with transaction(conn):
+        current = load_chat_settings_row(conn)
+        if current.revision != expected_revision:
+            raise ChatSettingsConflictError(
+                expected_revision=expected_revision,
+                actual_revision=current.revision,
+            )
+        values = {**toggles, "ack_emoji": emoji}
+        changed = {
+            name: {"before": getattr(current, name), "after": value}
+            for name, value in values.items()
+            if getattr(current, name) != value
+        }
+        if not changed:
+            return current
+
+        updated_at = _utc_iso()
+        cursor = conn.execute(
+            "UPDATE chat_settings SET reply_trigger_enabled = ?, ack_reaction_enabled = ?, "
+            "typing_indicator_enabled = ?, ack_emoji = ?, revision = revision + 1, updated_at = ? "
+            "WHERE id = ? AND revision = ?",
+            (reply_trigger_enabled, ack_reaction_enabled, typing_indicator_enabled, emoji,
+             updated_at, CHAT_SETTINGS_ROW_ID, expected_revision),
+        )
+        if cursor.rowcount != 1:
+            raise ChatSettingsConflictError(
+                expected_revision=expected_revision,
+                actual_revision=get_chat_settings_revision(conn),
+            )
+        updated = load_chat_settings_row(conn)
+        conn.execute(
+            "INSERT INTO audit_log (at, actor, action, target, change_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                updated_at,
+                _normalize_actor(actor),
+                "chat.behavior.update",
                 "chat_settings",
                 json.dumps({"changed_fields": changed, "revision": updated.revision}, sort_keys=True),
             ),

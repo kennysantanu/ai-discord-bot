@@ -13,8 +13,8 @@ python -m unittest tests.test_chat_provider tests.test_chat_prompt tests.test_ch
 python -m unittest discover -s tests -v
 ```
 
-The settings tests cover migration 005 to 006, singleton constraints, encrypted
-persistence, origin binding, and revision conflicts. Panel tests use authenticated
+The settings tests cover migrations 005 to 006 and 015 to 016, singleton
+constraints, encrypted persistence, origin binding, and revision conflicts. Panel tests use authenticated
 ASGI requests and a fake provider with no network access. Listener tests use fake
 Discord messages and disposable databases. Provider tests include controlled DNS
 answers, the real aiohttp connector, and local fake HTTP and TLS servers.
@@ -50,8 +50,9 @@ and allow cooldowns to expire between steps.
 Check these behaviors in the test guild:
 
 1. With chat off, send a bare direct mention. Expect `zzz` and zero upstream calls.
-2. Send a reply ping, role mention, bot-authored message, or message in a denied
-   channel. Expect no chat reply and no upstream calls.
+2. Reply to another person's message with the reply ping on. Send a role
+   mention, a bot-authored message, and a message in a denied channel. Expect
+   silence and zero upstream calls.
 3. Enable chat through the panel with **Recent channel context** at `0`. Expect
    one fixed verification request. Send a direct mention with text in an allowed
    channel or thread and verify the legacy two-message request with no ambient
@@ -75,8 +76,12 @@ Check these behaviors in the test guild:
 7. Disable **Message Content** in the isolated test app's Developer Portal and
    restart the bot. Verify the `channel_context_unavailable` diagnostic with
    reason `message_content_denied`, a direct-mention response with context
-   unavailable, and absence of ambient text. Restore **Message Content** and
-   restart the test app to confirm history resumes.
+   unavailable, and absence of ambient text. Send a no-ping reply to the bot.
+   Discord withholds its text, so expect silence. Send a reply containing only a
+   literal bot mention. With **Reply to replies** on, expect the local request
+   for text and zero upstream calls. With generated replies off, expect the
+   configured **Reply when off** text. Restore **Message Content** and restart
+   the test app to confirm history resumes.
 8. Repeat within each cooldown, overlap a mention from the same user in the same
    channel while a delayed request is in flight, and fill the configured test
    capacity. Expect silent drops and no additional history fetches or inference
@@ -85,15 +90,28 @@ Check these behaviors in the test guild:
    eligibility. Release the response. Expect no Discord reply from that turn.
 10. Remove the encryption file while off and mention the bot. Expect the local
     fallback. Verify key replacement and clearing in the panel with fixture keys.
+11. Turn on all three **Discord reply behavior** switches. In an allowed thread,
+    reply to the bot with the reply ping off and text such as `What happens next?`.
+    Hold the fake upstream response for more than five seconds. Expect typing in
+    the thread through the request, one upstream call, one reply, and one
+    acknowledgement reaction that stays after the reply.
+12. Deny **Add Reactions** for an unused emoji in the test thread's parent.
+    Repeat the reply and verify that it still sends. Threads use the parent
+    channel's permissions. For a typing failure, use the controlled Discord
+    response fixture to return a forbidden response to the typing call and
+    verify that the bot still replies.
+13. Repeat with each switch off individually. With **Reply to replies** off,
+    a no-ping reply stays silent and a literal mention still qualifies. With
+    **Acknowledgement reaction** off, expect typing and a reply. With **Typing
+    indicator** off, expect the reaction and a reply.
 
-Use ordinary short prompts to smoke-test keyless LM Studio, OpenAI, and a Chat
-Completions-capable OpenCode Go model only when dedicated test endpoints and
-credentials are available. Confirm base path, authentication, response parsing,
-and the output limit separately for each provider and model. Record the tested
-versions, model identifier, and outcome without credentials or message contents.
+Use short prompts to smoke-test a Chat Completions provider when a dedicated
+test endpoint and credentials are available. Confirm the base path,
+authentication, response parsing, and output limit. Record the tested
+configuration and outcome without credentials or message contents.
 
-No real Discord, LM Studio, OpenAI, or OpenCode Go compatibility is claimed by
-the local fixture suite. Do not deploy as part of verification.
+Use the test guild and dedicated endpoints for live delivery checks. The local
+fixture suite exercises simulated responses. Do not deploy as part of verification.
 
 ## Tool calling and SearXNG checks
 

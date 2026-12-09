@@ -3,11 +3,31 @@
 {% block page_title %}Chat settings{% endblock %}
 {% block content %}
 {% set key_status = chat.key_status.value %}
+{% macro behavior_toggle(name, label, effective) %}
+  {% set saved = chat|attr(name) %}
+  {% set field_error = behavior_errors.get(name) %}
+  <fieldset class="field">
+    <legend>{{ label }}</legend>
+    {% for value, text in [("on", "On"), ("off", "Off")] %}
+    <label>
+      <input type="radio" name="{{ name }}" value="{{ value }}" required
+        {% if (value == "on") == saved %} checked{% endif %}
+        {% if field_error %} aria-invalid="true" aria-describedby="{{ name }}-error"{% endif %}>
+      {{ text }}
+    </label>
+    {% endfor %}
+    {% if field_error %}<p id="{{ name }}-error" class="help" role="alert">{{ field_error }}</p>{% endif %}
+    <div class="chat-status-line">
+      <span class="badge {{ 'badge-ok' if saved else 'badge-disabled' }}" data-behavior-saved="{{ name }}">Saved: {{ "On" if saved else "Off" }}</span>
+      <span class="badge {{ 'badge-ok' if effective else 'badge-disabled' }}" data-behavior-effective="{{ name }}">Effective: {{ "On" if effective else "Off" }}</span>
+    </div>
+  </fieldset>
+{% endmacro %}
 <div class="chat-settings">
   <div class="page-header">
     <div class="page-header-text">
       <h1>Chat settings</h1>
-      <p class="page-subtitle muted">Replies to direct mentions in allowed channels and threads.</p>
+      <p class="page-subtitle muted">Replies to direct mentions and, when enabled, replies to the bot in allowed channels and threads.</p>
     </div>
   </div>
 
@@ -17,14 +37,14 @@
     <div class="chat-status-body">
       <h2 id="chat-status-heading" class="card-heading">Reply status</h2>
       <p class="chat-status-line">
-        Model replies are
+        Generated replies are
         <span class="badge {{ 'badge-ok' if chat.enabled else 'badge-disabled' }}" data-chat-state>{{ "on" if chat.enabled else "off" }}</span>
       </p>
       <p class="muted chat-status-detail">
         {% if chat.enabled %}
-        Direct mentions with text get a model reply. A bare mention gets no reply.
+        Eligible messages with text get a generated reply. A reply to the bot that contains only its mention gets a request for text when Reply to replies is on.
         {% else %}
-        Direct mentions get the reply-when-off text below. The provider is not contacted.
+        Eligible messages get the reply-when-off text below without contacting the provider.
         {% endif %}
       </p>
     </div>
@@ -33,9 +53,33 @@
       <input type="hidden" name="revision" value="{{ chat.revision }}">
       <input type="hidden" name="action" value="disable">
       <button type="submit" class="btn chat-off-btn" aria-describedby="chat-off-help">Turn chat off</button>
-      <p id="chat-off-help" class="help chat-off-help">Stops new model replies. A reply that the bot is already sending to Discord may still post. Does not contact the provider or need the encryption file.</p>
+      <p id="chat-off-help" class="help chat-off-help">Stops new generated replies. A reply that the bot is already sending to Discord may still post. Does not contact the provider or need the encryption file.</p>
     </form>
   </section>
+
+  <form method="post" action="/chat/behavior" class="chat-behavior-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="revision" value="{{ chat.revision }}">
+    <section class="card chat-section" aria-labelledby="discord-behavior-heading" data-chat-section="discord-behavior">
+      <h2 id="discord-behavior-heading" class="card-heading">Discord reply behavior</h2>
+      <p class="card-intro muted">Existing installations start with all three toggles on. Effective shows which behaviors apply to eligible messages, including local replies when generated replies are off. Reactions and typing depend on Discord access.</p>
+      {{ behavior_toggle("reply_trigger_enabled", "Reply to replies", chat.reply_trigger_enabled) }}
+      {{ behavior_toggle("ack_reaction_enabled", "Acknowledgement reaction", behavior_effective["ack_reaction_enabled"]) }}
+      <div class="field">
+        {% set emoji_error = behavior_errors.get("ack_emoji") %}
+        <label for="ack_emoji">Acknowledgement emoji</label>
+        <input id="ack_emoji" name="ack_emoji" type="text" value="{{ chat.ack_emoji }}" required
+          aria-describedby="ack-emoji-help{% if emoji_error %} ack_emoji-error{% endif %}"
+          {% if emoji_error %} aria-invalid="true"{% endif %}>
+        <p id="ack-emoji-help" class="help">Use one Unicode emoji or a custom Discord emoji such as <code>wave:123</code>. You can also paste a Discord emoji token.</p>
+        {% if emoji_error %}<p id="ack_emoji-error" class="help" role="alert">{{ emoji_error }}</p>{% endif %}
+      </div>
+      {{ behavior_toggle("typing_indicator_enabled", "Typing indicator", chat.typing_indicator_enabled) }}
+      <div class="form-actions">
+        <button type="submit" class="btn btn-secondary">Save Discord reply behavior</button>
+      </div>
+    </section>
+  </form>
 
   <form method="post" action="/chat" autocomplete="off" class="chat-form" data-chat-form>
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -53,7 +97,7 @@
       <div class="field">
         <label for="fallback_reply">Reply when off</label>
         <textarea id="fallback_reply" name="fallback_reply" maxlength="2000" required aria-describedby="fallback-help">{{ chat.fallback_reply }}</textarea>
-        <p id="fallback-help" class="help">Sent to direct mentions while model replies are off. Up to 2,000 characters.</p>
+        <p id="fallback-help" class="help">Sent to eligible messages while generated replies are off. Up to 2,000 characters.</p>
       </div>
     </section>
 
@@ -179,7 +223,7 @@
           required
           aria-describedby="context-messages-help"
         >
-        <p id="context-messages-help" class="help">Integer from {{ profiles.min_context_messages }} to {{ profiles.max_context_messages }} (default {{ profiles.default_context_messages }}). With a count above 0, accepted mentions can send recent messages from the same allowed channel or thread to the configured provider. This can include people who have never mentioned the bot. The bot keeps no transcript. The provider's retention policy applies. The Discord app needs Message Content access and the bot needs Read Message History in that channel. Set the count to 0 to turn off recent channel context.</p>
+        <p id="context-messages-help" class="help">Integer from {{ profiles.min_context_messages }} to {{ profiles.max_context_messages }} (default {{ profiles.default_context_messages }}). With a count above 0, accepted mentions and replies can send recent messages from the same allowed channel or thread to the configured provider. This can include people who have never interacted with the bot. The bot keeps no transcript. The provider's retention policy applies. The Discord app needs Message Content access and the bot needs Read Message History in that channel. Set the count to 0 to turn off recent channel context.</p>
       </div>
 
       <div class="chat-channel-assignments" data-chat-channel-assignments>
@@ -342,7 +386,7 @@
 
       <div class="chat-channel-tools" data-chat-channel-tools>
         <h3 class="chat-subheading">Per-channel tool opt-ins</h3>
-        <p class="help">Tools start off in every channel. Opting a channel into Web search allows mentions in that channel and its threads (when the parent is allowed) to send public search queries to external engines via SearXNG. Removing a channel from the allowlist clears its tool rows.</p>
+        <p class="help">Tools start off in every channel. Opting a channel into Web search allows accepted mentions and replies in that channel and its threads (when the parent is allowed) to send public search queries to external engines. Removing a channel from the allowlist clears its tool rows.</p>
         {% if tools.channels %}
         <div class="table-wrap" tabindex="0" role="region" aria-label="Per-channel tool toggles">
           <table>

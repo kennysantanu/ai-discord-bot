@@ -903,7 +903,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertEqual((context["min"], context["max"], context["value"]), ("0", "25", "10"))
         self.assertIn("default 10", text)
         self.assertIn("recent messages from the same allowed channel or thread to the configured provider", text)
-        self.assertIn("people who have never mentioned the bot", text)
+        self.assertIn("people who have never interacted with the bot", text)
         self.assertIn("bot keeps no transcript", text)
         self.assertIn("provider's retention policy applies", text)
         self.assertIn("Message Content", text)
@@ -1868,7 +1868,7 @@ class TestChatPagePresentation(_ChatPanelFixture):
 
     async def test_section_order_groups_status_provider_and_key(self):
         response, dom = await self.page()
-        self.assertEqual(dom.sections, ["status", "behavior", "provider", "key", "save"])
+        self.assertEqual(dom.sections, ["status", "discord-behavior", "behavior", "provider", "key", "save"])
         html = response.text
         key_start = html.index('data-chat-section="key"')
         key_end = html.index('data-chat-section="save"')
@@ -1938,7 +1938,7 @@ class TestChatPagePresentation(_ChatPanelFixture):
         self.assertNotIn("stops replies that are still in progress", text)
         self.assertNotIn("posts no reply that it started", text)
         self.assertNotIn("right away", text)
-        self.assertIn("Stops new model replies.", text)
+        self.assertIn("Stops new generated replies.", text)
         self.assertEqual(text.count("already sending to Discord may still post."), 2)
         self.assertIn("data-chat-state>off<", text)
         self.assertIn(">none<", text)
@@ -1968,6 +1968,194 @@ class TestChatPagePresentation(_ChatPanelFixture):
         self.assertEqual(attrs.get("role"), "alert")
         self.assertIn("alert-error", attrs["class"].split())
         self.assertEqual(dom.h1, ["Chat settings"])
+
+
+@unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
+class TestChatBehaviorPanel(_ChatPanelFixture):
+    TOGGLES = {
+        "reply_trigger_enabled": "Reply to replies",
+        "ack_reaction_enabled": "Acknowledgement reaction",
+        "typing_indicator_enabled": "Typing indicator",
+    }
+
+    async def rendered_behavior(self):
+        page = await self.client.get("/chat")
+        self.assertEqual(page.status_code, 200)
+        dom = _parse_chat_page(page.text)
+        behavior_forms = [item for item in dom.forms if item["attrs"].get("action") == "/chat/behavior"]
+        self.assertEqual(len(behavior_forms), 1, "Expected one Discord reply behavior form.")
+        form = behavior_forms[0]
+        self.assertEqual(form["attrs"].get("method"), "post")
+        self.assertFalse(form["nested"])
+        self.assertEqual(len(form["buttons"]), 1)
+        self.assertEqual(form["buttons"][0][1].get("type"), "submit")
+        values = {}
+        for name in self.TOGGLES:
+            radios = [field for field in form["fields"] if field["name"] == name]
+            self.assertEqual([(radio["type"], radio["value"]) for radio in radios],
+                             [("radio", "on"), ("radio", "off")])
+            selected, = [radio for radio in radios if "checked" in radio]
+            values[name] = selected["value"]
+        for name in ("csrf_token", "revision", "ack_emoji"):
+            field, = [field for field in form["fields"] if field["name"] == name]
+            self.assertNotIn("disabled", field)
+            self.assertNotIn("readonly", field)
+            values[name] = field["value"]
+        return page.text, values
+
+    def assert_badges(self, html, toggle, state):
+        for badge in ("saved", "effective"):
+            self.assertRegex(
+                html, rf'(?i)data-behavior-{badge}="{toggle}"[^>]*>\s*{badge}:\s*{state}\b',
+            )
+
+    async def post_behavior(self, form):
+        response = await self.client.post(
+            "/chat/behavior", content=urlencode(form),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        if response.status_code == 303:
+            self.assertEqual(response.headers["location"], "/chat")
+        return response
+
+    def behavior_audit(self):
+        return self.conn.execute(
+            "SELECT actor, target, change_json FROM audit_log WHERE action = 'chat.behavior.update'",
+        ).fetchall()
+
+    async def test_effective_badges_with_generated_replies_off_and_on(self):
+        html, form = await self.rendered_behavior()
+        self.assertIn("Discord reply behavior", html)
+        self.assertIn("Acknowledgement emoji", html)
+        self.assertEqual(form["csrf_token"], self.csrf)
+        self.assertEqual(form["ack_emoji"], "👀")
+        for toggle, label in self.TOGGLES.items():
+            with self.subTest(toggle=toggle, generated_replies=False):
+                self.assertIn(label, html)
+                self.assertEqual(form[toggle], "on")
+                self.assert_badges(html, toggle, "on")
+
+        self.assertEqual((await self.save_provider()).status_code, 303)
+        html, form = await self.rendered_behavior()
+        for toggle in self.TOGGLES:
+            with self.subTest(toggle=toggle, generated_replies=True):
+                self.assertEqual(form[toggle], "on")
+                self.assert_badges(html, toggle, "on")
+
+    async def test_acknowledgement_badges_when_toggle_is_off(self):
+        toggle = "ack_reaction_enabled"
+        _, form = await self.rendered_behavior()
+        self.assertEqual((await self.post_behavior(dict(form, ack_reaction_enabled="off"))).status_code, 303)
+        html, form = await self.rendered_behavior()
+        self.assertEqual(form[toggle], "off")
+        self.assert_badges(html, toggle, "off")
+
+    async def test_acknowledgement_effective_off_when_stored_emoji_is_malformed(self):
+        self.conn.execute("UPDATE chat_settings SET ack_emoji = 'bad emoji' WHERE id = 1")
+        html, form = await self.rendered_behavior()
+        self.assertEqual(form["ack_reaction_enabled"], "on")
+        self.assertIn('data-behavior-saved="ack_reaction_enabled">Saved: On</span>', html)
+        self.assertIn('data-behavior-effective="ack_reaction_enabled">Effective: Off</span>', html)
+
+    async def test_roundtrip_audits_changes_and_normalized_noop_makes_no_external_calls(self):
+        _, form = await self.rendered_behavior()
+        before = load_chat_settings_row(self.conn)
+        changed = {
+            **form, **dict.fromkeys(self.TOGGLES, "off"), "ack_emoji": " <a:wave:123> ",
+        }
+        with patch("aiohttp.ClientSession._request", new_callable=AsyncMock) as network:
+            self.assertEqual((await self.post_behavior(form)).status_code, 303)
+            self.assertEqual(load_chat_settings_row(self.conn), before)
+            self.assertEqual(self.behavior_audit(), [])
+            self.assertEqual((await self.post_behavior(changed)).status_code, 303)
+            saved = load_chat_settings_row(self.conn)
+            self.assertEqual(saved.revision, before.revision + 1)
+            self.assertEqual(saved.ack_emoji, "wave:123")
+            for toggle in self.TOGGLES:
+                self.assertFalse(getattr(saved, toggle))
+            audit, = self.behavior_audit()
+            self.assertEqual((audit["actor"], audit["target"]), ("admin", "chat_settings"))
+            self.assertEqual(json.loads(audit["change_json"]), {
+                "revision": saved.revision,
+                "changed_fields": {
+                    **{toggle: {"before": True, "after": False} for toggle in self.TOGGLES},
+                    "ack_emoji": {"before": "👀", "after": "wave:123"},
+                },
+            })
+            html, rendered = await self.rendered_behavior()
+            self.assertEqual(rendered["ack_emoji"], "wave:123")
+            self.assertEqual(rendered["revision"], str(saved.revision))
+            for toggle in self.TOGGLES:
+                self.assertEqual(rendered[toggle], "off")
+                self.assert_badges(html, toggle, "off")
+            original = dict(rendered, ack_emoji="<:wave:123>")
+            self.assertEqual((await self.post_behavior(original)).status_code, 303)
+            self.assertEqual(load_chat_settings_row(self.conn), saved)
+            self.assertEqual(len(self.behavior_audit()), 1)
+
+            updated = await self.post_behavior(dict(rendered, ack_emoji="👍🏾"))
+            self.assertEqual(updated.status_code, 303)
+            self.assertEqual((await self.rendered_behavior())[1]["ack_emoji"], "👍🏾")
+            network.assert_not_called()
+        self.provider.probe.assert_not_awaited()
+
+    async def test_field_errors_preserve_state_even_when_reactions_are_off(self):
+        _, form = await self.rendered_behavior()
+        self.assertEqual((await self.post_behavior(dict(form, ack_reaction_enabled="off"))).status_code, 303)
+        _, form = await self.rendered_behavior()
+        before = load_chat_settings_row(self.conn)
+        for field, value in (
+            *((toggle, "yes") for toggle in self.TOGGLES),
+            ("ack_emoji", ""),
+            ("ack_emoji", "one emoji please"),
+            ("ack_emoji", "👀" * 65),
+            ("ack_emoji", "<:wave:000123>"),
+        ):
+            with self.subTest(field=field, value=value):
+                response = await self.post_behavior(dict(form, **{field: value}))
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(f'id="{field}-error"', response.text)
+                invalid = [
+                    control for control in _parse_chat_page(response.text).controls
+                    if control.get("name") == field and control.get("aria-invalid") == "true"
+                ]
+                self.assertTrue(invalid)
+                for control in invalid:
+                    self.assertIn(f"{field}-error", control.get("aria-describedby", "").split())
+        self.assertEqual(load_chat_settings_row(self.conn), before)
+        self.assertEqual(len(self.behavior_audit()), 1)
+        self.provider.probe.assert_not_awaited()
+
+    async def test_behavior_requires_authentication_and_csrf(self):
+        _, form = await self.rendered_behavior()
+        before = load_chat_settings_row(self.conn)
+        changed = dict(form, typing_indicator_enabled="off")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app), base_url="http://test",
+        ) as anon:
+            response = await anon.post("/chat/behavior", data=changed)
+            self.assertEqual(response.status_code, 303)
+            self.assertNotEqual(response.headers["location"], "/chat")
+        response = await self.post_behavior(dict(changed, csrf_token="bad"))
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(load_chat_settings_row(self.conn), before)
+        self.assertEqual(self.behavior_audit(), [])
+
+    async def test_concurrent_saves_conflict_and_stale_noop_requires_reload(self):
+        _, form = await self.rendered_behavior()
+        responses = await asyncio.gather(
+            self.post_behavior(dict(form, typing_indicator_enabled="off")),
+            self.post_behavior(dict(form, reply_trigger_enabled="off")),
+        )
+        self.assertEqual(sorted(response.status_code for response in responses), [303, 409])
+        _, rendered = await self.rendered_behavior()
+        stale = await self.post_behavior(dict(rendered, revision=form["revision"]))
+        self.assertEqual(stale.status_code, 409)
+        for response in (*responses, stale):
+            if response.status_code == 409:
+                self.assertIn("Reload and try again", response.text)
+        self.assertEqual(len(self.behavior_audit()), 1)
+        self.provider.probe.assert_not_awaited()
 
 
 class TestChatScopedStyles(unittest.TestCase):
