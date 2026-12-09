@@ -549,16 +549,23 @@ tokens, crypto wallet addresses, and Discord IDs and mentions. To disable a
 filter, open **Chat → Privacy filters**, select **Off**, and save. The next
 eligible turn uses the saved settings.
 
-These six filters check outgoing Web search queries, search result text, and generated
-replies. With any of the six on, the baseline search guard strips recognized
-SearXNG selectors, including `!g`, before the privacy check. With all six
-filters off, SearXNG query cleanup runs in the search client and the follow-up
-request to the model keeps the original tool call arguments.
-
 Migration 014 turns on **Prompt leakage** for existing and new installations.
 It blocks matching Web search queries, drops matching search results, and
 replaces matching generated replies with a fixed message. To disable it, select
 **Off** for **Prompt leakage** in **Chat → Privacy filters** and save.
+
+Migration 015 turns on **Phone numbers** and **Street addresses** for existing
+and new installations. These filters remove recognized numbers and addresses
+from incidental search queries and block lookups that depend on them. Results
+and generated replies keep bare street addresses. A unit, locality, ZIP code,
+or address label qualifies an address for redaction. The filter misses
+lowercase street names. Capitalize the street name and include a unit, city,
+or ZIP code to help the filter recognize the address.
+
+When any filter other than **Prompt leakage** is on, search cleanup strips
+recognized selectors, including `!g`, before the privacy check. When all of
+those filters are off, query cleanup runs in the search client and the follow-up
+request keeps the original tool call arguments.
 
 Use card field macros such as `{{description}}`, `{{personality}}`, or
 `{{scenario}}` to reference lore in `system_prompt` or

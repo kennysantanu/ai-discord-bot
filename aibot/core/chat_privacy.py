@@ -6,11 +6,13 @@ import base64
 from bisect import bisect_left
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+from functools import cache
 import hashlib
 import ipaddress
 import json
 import re
 from string import punctuation
+from typing import Literal
 import unicodedata
 
 from aibot.core.chat_provider import MAX_OUTPUT_CHARS, MAX_RESPONSE_BYTES
@@ -70,6 +72,7 @@ class _View:
 
 
 _HEX_PAIR = re.compile(r"%[0-9a-fA-F]{2}")
+_PARTIAL_ESCAPE = re.compile(r"%[0-9a-fA-F]?$")
 _DASHES = frozenset("‐‑‒–—―−")
 
 
@@ -616,6 +619,161 @@ def _discord_spans(text: str, ctx: PrivacyContext, *, for_reply: bool) -> Iterat
             yield match.span()
 
 
+_PLACE_TOKEN = r"[^\W\d_](?:[^\W\d_]|[-'’](?=[^\W\d_])){0,31}"
+_PHONE_LABEL = r"(?:phone|tel|mobile|call|text|cell|number|contact|fax|whatsapp)"
+_PHONE_BEFORE = re.compile(
+    rf"\b(?:{_PHONE_LABEL}(?:[ ._-]+(?:number|me|us|at|is)){{0,3}}"
+    rf"|reach(?:[ ]{{1,8}}{_PLACE_TOKEN}){{1,3}}[ ]{{1,8}}at)[ .:=#/-]{{0,8}}$", re.I,
+)
+_PHONE_AFTER = re.compile(
+    rf"^[ ]{{1,8}}(?:(?:is|my|our|the)[ ]{{1,8}}){{0,3}}{_PHONE_LABEL}\b", re.I,
+)
+_NON_PHONE_BEFORE = re.compile(
+    r"[$€£¥][ ]{0,8}$"
+    r"|[0-9][.]$"
+    r"|\b(?:version|release|build|(?:order|invoice)(?:[ _-]+(?:id|number))?"
+    r"|(?:tracking|isbn)[ _-]+number)(?:[ ._-]+is)?[ .:=#/-]{0,8}v?$", re.I,
+)
+_PHONE_FORMAT = re.compile(r"^[+(]|\d[ ]{0,4}[()./-][ ]{0,4}\d")
+_PHONE_DATE = re.compile(
+    r"(?:[0-9]{4}[-./][0-9]{1,2}[-./][0-9]{1,2}|[0-9]{1,2}[-./][0-9]{1,2}[-./][0-9]{2,4})"
+    r"(?:[ T][0-9]{1,2}(?::[0-9]{2}){0,2})?",
+)
+_PHONE_TAIL = re.compile(r"(?<![\w.])(?:\+|\()?[0-9][0-9()./ -]{0,72}$")
+_DIGIT = re.compile(r"[0-9]")
+
+
+@cache
+def _phone_library():
+    try:
+        import phonenumbers
+    except ImportError:
+        logger.warning("Phone detection unavailable", extra={"category": "phone_dependency_missing"})
+        return None
+    return phonenumbers
+
+
+def phone_detection_available() -> bool:
+    return _phone_library() is not None
+
+
+def _qualified_phone(candidate: str, before: str, after: str = "") -> bool:
+    if (_NON_PHONE_BEFORE.search(before) or re.match(r"\.[0-9]", after)
+            or _PHONE_DATE.fullmatch(candidate)):
+        return False
+    return bool(_PHONE_FORMAT.search(candidate) or _PHONE_BEFORE.search(before) or _PHONE_AFTER.match(after))
+
+
+def _phone_spans(text: str) -> Iterator[Span]:
+    if not _DIGIT.search(text) or (library := _phone_library()) is None:
+        return
+    # phonenumbers retries up to two parts at each of six kinds of separator.
+    for match in library.PhoneNumberMatcher(
+        text, "US", leniency=library.Leniency.VALID, max_tries=13 * len(text) + 1,
+    ):
+        before = text[max(0, match.start - 48):match.start]
+        after = text[match.end:match.end + 48]
+        if _qualified_phone(match.raw_string, before, after):
+            yield match.start, match.end
+
+
+_ADDRESS_LABEL = r"(?:(?:street|home|mailing|shipping|billing)[ ]{1,8})?address"
+_ADDRESS_BEFORE = re.compile(
+    rf"\b{_ADDRESS_LABEL}(?:[ ]{{1,8}}(?:is|at))?[ .:=#-]{{0,8}}$", re.I,
+)
+_ADDRESS_AFTER = re.compile(
+    rf"^[ ]{{1,8}}(?:(?:is|my|our|the)[ ]{{1,8}}){{0,3}}{_ADDRESS_LABEL}\b", re.I,
+)
+_STREET_TOKEN = rf"(?:{_PLACE_TOKEN}|[0-9]{{1,3}}(?i:st|nd|rd|th))"
+_HOUSE = r"(?<![\w.-])[0-9]{1,6}[A-Za-z]?[ ]{1,8}"
+_DIRECTION = r"N|S|E|W|NE|NW|SE|SW"
+_STREET = re.compile(
+    rf"{_HOUSE}(?:(?i:{_DIRECTION}|North|South|East|West)\.?[ ]{{1,8}})?"
+    rf"(?P<name>{_STREET_TOKEN}(?:[ ]{{1,8}}{_STREET_TOKEN}){{0,5}}?)[ ]{{1,8}}"
+    r"(?P<suffix>(?i:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|"
+    r"circle|cir|place|pl|terrace|ter|parkway|pkwy|way|trail|trl|highway|hwy|"
+    r"square|sq|loop|alley|aly|plaza|plz|walk))(?![\w'-])"
+    rf"(?:\.?[ ]{{1,8}}(?i:{_DIRECTION})(?![\w'-])\.?)?"
+)
+_COUNT_BEFORE_HOUSE = re.compile(
+    r"\b(?:top|best|first|last|chapter|mile|route|season|episode|page|step|level|volume|part) +$", re.I,
+)
+_NON_STREET_WORDS = frozenset(("a", "an", "and", "at", "best", "days", "do", "for", "from",
+                              "in", "of", "on", "restaurants", "the", "things", "to", "top", "with"))
+_AFTER_SUFFIX = r"(?:\.?,[ ]{0,8}|\.?[ ]{1,8})"
+_UNIT_LABEL = r"(?:apt|apartment|unit|suite|ste|floor|fl|room|rm)"
+_UNIT = re.compile(
+    rf"{_AFTER_SUFFIX}(?:{_UNIT_LABEL}\.?[ ]{{1,8}}"
+    r"(?:#[ ]{0,8})?|#[ ]{0,8})(?:[A-Z]|(?=[A-Z0-9-]{0,7}[0-9])[A-Z0-9][A-Z0-9-]{0,7})(?![\w-])",
+    re.I,
+)
+_STATE = (
+    r"(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|"
+    r"MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|"
+    r"AS|GU|MP|PR|VI|Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|"
+    r"District of Columbia|Florida|Georgia|Hawaii|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|"
+    r"Louisiana|Maine|Maryland|Massachusetts|Michigan|Minnesota|Mississippi|Missouri|Montana|"
+    r"Nebraska|Nevada|New Hampshire|New Jersey|New Mexico|New York|North Carolina|North Dakota|"
+    r"Ohio|Oklahoma|Oregon|Pennsylvania|Rhode Island|South Carolina|South Dakota|Tennessee|"
+    r"Texas|Utah|Vermont|Virginia|Washington|West Virginia|Wisconsin|Wyoming)"
+)
+_LOCALITY_NAME = rf"(?P<city>{_PLACE_TOKEN}(?:[ ]{{1,8}}{_PLACE_TOKEN}){{0,3}}?)"
+_CITY_STATE = re.compile(rf"{_AFTER_SUFFIX}{_LOCALITY_NAME}(?:,[ ]{{0,8}}|[ ]{{1,8}}){_STATE}\b")
+_CITY_ONLY = re.compile(
+    rf"\.?,[ ]{{0,8}}{_LOCALITY_NAME}(?=[ ]{{0,8}}(?:$|[.,;!?])|[ ]{{1,8}}[0-9]{{5}}\b)"
+)
+_ZIP = re.compile(rf"{_AFTER_SUFFIX}[0-9]{{5}}(?:-[0-9]{{4}})?(?![\w-])")
+_CAPITALIZED_NEXT = re.compile(r"\.?[ ]{1,8}([^\W\d_])")
+_STREET_TAIL = re.compile(
+    rf"{_HOUSE}(?P<name>{_STREET_TOKEN}(?:[ ]{{1,8}}{_STREET_TOKEN}){{0,7}})[ ]{{0,8}}$"
+)
+_STREET_WITH_PARTIAL_UNIT_OR_ZIP = re.compile(
+    rf"{_STREET.pattern}{_AFTER_SUFFIX}"
+    rf"(?:{_UNIT_LABEL}\.?(?:[ ]{{1,8}}(?:#[ ]{{0,8}})?[A-Z0-9-]{{0,8}})?"
+    r"|#[ ]{0,8}[A-Z0-9-]{0,8}|[0-9]{1,5}(?:-[0-9]{0,4})?)[ ]{0,8}$", re.I,
+)
+
+
+def _proper_place(name: str) -> bool:
+    return all(
+        (word[0].isupper() or word[0].isdigit()) and word.lower() not in _NON_STREET_WORDS
+        for word in name.split()
+    )
+
+
+def _is_street_candidate(text: str, match: re.Match[str]) -> bool:
+    start = match.start()
+    return _proper_place(match["name"]) and not _COUNT_BEFORE_HOUSE.search(text, max(0, start - 48), start)
+
+
+def _street_spans(text: str, *, require_context: bool) -> Iterator[Span]:
+    consumed = 0
+    for match in _STREET.finditer(text):
+        start, street_end = match.span()
+        if start < consumed or not _is_street_candidate(text, match):
+            continue
+        end = street_end
+        unit = _UNIT.match(text, end)
+        if unit:
+            end = unit.end()
+        locality = _CITY_STATE.match(text, end) or _CITY_ONLY.match(text, end)
+        if locality and _proper_place(locality["city"]):
+            end = locality.end()
+        zipcode = _ZIP.match(text, end)
+        if zipcode:
+            end = zipcode.end()
+        if end == street_end and match["suffix"].lower() == "st":
+            following = _CAPITALIZED_NEXT.match(text, street_end)
+            if following and following[1].isupper():
+                continue
+        if (require_context and end == street_end
+                and not _ADDRESS_BEFORE.search(text[max(0, start - 48):start])
+                and not _ADDRESS_AFTER.match(text[end:end + 48])):
+            continue
+        consumed = end
+        yield start, end
+
+
 @dataclass(frozen=True, slots=True)
 class _Match:
     span: Span
@@ -623,7 +781,9 @@ class _Match:
     blocks: bool = False
 
 
-def _matches(text: str, ctx: PrivacyContext, *, for_reply: bool = False) -> Iterator[_Match]:
+def _matches(
+    text: str, ctx: PrivacyContext, *, boundary: Literal["query", "result", "reply"] = "result",
+) -> Iterator[_Match]:
     settings = ctx.settings
     for view in _views(text):
         if settings.privacy_host_location:
@@ -642,8 +802,14 @@ def _matches(text: str, ctx: PrivacyContext, *, for_reply: bool = False) -> Iter
             for span in _wallet_spans(view.text):
                 yield _Match(view.original(*span), "crypto_wallet")
         if settings.privacy_discord_identity:
-            for span in _discord_spans(view.text, ctx, for_reply=for_reply):
+            for span in _discord_spans(view.text, ctx, for_reply=boundary == "reply"):
                 yield _Match(view.original(*span), "discord_identity")
+        if settings.privacy_phone:
+            for span in _phone_spans(view.text):
+                yield _Match(view.original(*span), "phone")
+        if settings.privacy_street_address:
+            for span in _street_spans(view.text, require_context=boundary != "query"):
+                yield _Match(view.original(*span), "street_address")
 
 
 def _merge(spans: Iterable[Span]) -> list[Span]:
@@ -679,6 +845,23 @@ _DEPENDENT_LOOKUP = re.compile(
     r"\b(?:reverse lookup|who owns|track|locate|directions to|geolocate|whois|"
     r"lookup|look up|find (?:the )?(?:owner|location|account)|(?:wallet )?balance)\b", re.I,
 )
+_PERSONAL_LOOKUP = {
+    "phone": re.compile(
+        r"\b(?:caller (?:id|identity)|who (?:called|texted|is calling|is texting)|"
+        r"whose (?:phone |mobile )?number|verify (?:the )?(?:phone |mobile )?number|"
+        r"belongs? to|(?:spam|scam)(?: (?:call|number))?|number owner|area code)\b", re.I,
+    ),
+    "street_address": re.compile(
+        r"\b(?:map|directions from|(?:navigate|route|drive|walk) (?:from|to)|get to|distance (?:from|to|between)|"
+        r"near(?:by)?|what(?:'s| is) at|where(?:'s| is)|who lives at|property (?:records|owner|value)|"
+        r"find (?:this |the )?address)\b", re.I,
+    ),
+}
+_IDENTIFIER_LABELS = {
+    "phone": (_PHONE_BEFORE, _PHONE_AFTER),
+    "street_address": (_ADDRESS_BEFORE, _ADDRESS_AFTER),
+}
+_IDENTIFIER_LABEL_PREFIX = re.compile(r"^(?:this is +)?(?:(?:my|our|your|his|her|their|the|an?) +)?", re.I)
 
 
 def literal_ip_reply(text: str, ctx: PrivacyContext) -> str | None:
@@ -707,11 +890,15 @@ def _host_location(query: str, request: str) -> BlockedSearch | None:
 
 
 def _lookup_rules(text: str, matches: Iterable[_Match]) -> set[str]:
-    return {
-        match.rule for match in matches
-        if any(_DEPENDENT_LOOKUP.search(view.text)
-               for view in _views(text[max(0, match.span[0] - 56):match.span[1] + 56]))
-    }
+    rules: set[str] = set()
+    for match in matches:
+        start, end = match.span
+        specific = _PERSONAL_LOOKUP.get(match.rule)
+        for view in _views(text[max(0, start - 56):end + 56]):
+            if _DEPENDENT_LOOKUP.search(view.text) or (specific and specific.search(view.text)):
+                rules.add(match.rule)
+                break
+    return rules
 
 
 def _exposes_selector(query: str) -> bool:
@@ -731,7 +918,7 @@ def prepare_search_query(
     if _exposes_selector(query):
         return BlockedSearch("query_guard")
 
-    matches = tuple(_matches(query, ctx))
+    matches = tuple(_matches(query, ctx, boundary="query"))
     for match in matches:
         if match.blocks:
             reply = BOT_LOCATION_REPLY if match.rule == "host_location" else PRIVATE_SEARCH_REPLY
@@ -740,7 +927,7 @@ def prepare_search_query(
         return query
 
     dependent = _lookup_rules(query, matches)
-    dependent.update(_lookup_rules(request, _matches(request, ctx)))
+    dependent.update(_lookup_rules(request, _matches(request, ctx, boundary="query")))
     for match in matches:
         if match.rule in dependent:
             return BlockedSearch(match.rule, USER_LOCATION_REPLY if match.rule == "host_location"
@@ -754,7 +941,14 @@ def prepare_search_query(
         character.isalnum() for character in re.sub(r"https?://|https?:|mailto:|www\.", "", rewritten, flags=re.I)
     ):
         return BlockedSearch(matches[0].rule)
-    if _exposes_selector(rewritten) or any(_matches(rewritten, ctx)):
+    for match in matches:
+        if labels := _IDENTIFIER_LABELS.get(match.rule):
+            before, after = labels
+            for view in _views(rewritten):
+                remainder = _IDENTIFIER_LABEL_PREFIX.sub("", view.text.strip(" ,;:.?!-"))
+                if before.fullmatch(remainder) or after.fullmatch(" " + remainder):
+                    return BlockedSearch(match.rule)
+    if _exposes_selector(rewritten) or any(_matches(rewritten, ctx, boundary="query")):
         return BlockedSearch("query_guard")
     return rewritten
 
@@ -796,6 +990,16 @@ def _unresolved_spans(text: str, ctx: PrivacyContext, *, result: bool = False) -
             if getattr(ctx.settings, field_name):
                 for match in pattern.finditer(view.text):
                     yield view.original(*match.span())
+        tail_text = _PARTIAL_ESCAPE.sub("", view.text)
+        if ctx.settings.privacy_phone and (tail := _PHONE_TAIL.search(tail_text)):
+            before = tail_text[max(0, tail.start() - 48):tail.start()]
+            candidate = tail[0].rstrip()
+            if _qualified_phone(candidate, before) and _phone_library() is not None:
+                yield view.original(tail.start(), tail.start() + len(candidate))
+        if ctx.settings.privacy_street_address:
+            for pattern in (_STREET_TAIL, _STREET_WITH_PARTIAL_UNIT_OR_ZIP):
+                if (tail := pattern.search(tail_text)) and _is_street_candidate(tail_text, tail):
+                    yield view.original(*tail.span())
 
 
 def _clip(text: str, limit: int) -> str:
@@ -884,13 +1088,13 @@ def _markdown_links(text: str) -> Iterator[tuple[Span, Span, Span]]:
 
 
 def _redact_reply(text: str, ctx: PrivacyContext) -> str:
-    spans = [match.span for match in _matches(text, ctx, for_reply=True)]
+    spans = [match.span for match in _matches(text, ctx, boundary="reply")]
     edits: list[tuple[int, int, str]] = []
     for link, destination, label in _markdown_links(text):
         target = _MARKDOWN_ESCAPE.sub(r"\1", text[slice(*destination)])
         if any(_matches(target, ctx)):
             safe_label = text[slice(*label)]
-            if any(_matches(_MARKDOWN_ESCAPE.sub(r"\1", safe_label), ctx, for_reply=True)):
+            if any(_matches(_MARKDOWN_ESCAPE.sub(r"\1", safe_label), ctx, boundary="reply")):
                 safe_label = _MARKER
             edits.append((*link, safe_label))
     for pattern in (_AUTOLINK, _BARE_LINK):

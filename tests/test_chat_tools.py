@@ -966,13 +966,27 @@ class TestPrivateSearchDispatch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args, {"query": "[redacted]"})
         self.assertEqual(result, {"results": [], "note": "search not run: private information"})
 
+    async def test_phone_split_by_selector_is_blocked_without_charging_rate_limit(self):
         with patch("aibot.core.chat_tools.prepare_search_query", wraps=prepare_search_query) as guard:
             outcome = await self.turn("+1 415 !g 555 0100")
         self.assertEqual(guard.call_args.args, ("+1 415 555 0100",))
-        self.endpoint.assert_awaited_once()
-        self.assertEqual(self.endpoint.call_args.args, ("+1 415 555 0100",))
-        self.assertEqual(self.continuation()[0], {"query": "+1 415 555 0100"})
+        self.endpoint.assert_not_awaited()
+        self.assertEqual(list(self.client._start_timestamps), [])
+        args, result = self.continuation()
+        self.assertEqual(args, {"query": "[redacted]"})
+        self.assertEqual(result, {"results": [], "note": "search not run: private information"})
         self.assertEqual(outcome.reply, "reply")
+
+    async def test_rewrite_with_only_a_privacy_label_left_skips_search(self):
+        for query in ("my address is 12 Oak Lane", "this is my address 12 Oak Lane", "my number is 415 555 0100"):
+            with self.subTest(query=query):
+                await self.turn(query)
+                self.endpoint.assert_not_awaited()
+                self.assertEqual(list(self.client._start_timestamps), [])
+                self.assertEqual(
+                    self.continuation(),
+                    ({"query": "[redacted]"}, {"results": [], "note": "search not run: private information"}),
+                )
 
     async def test_guard_exception_and_failed_round_two_return_fixed_copy(self):
         with patch("aibot.core.chat_tools.prepare_search_query", side_effect=RuntimeError("private")):

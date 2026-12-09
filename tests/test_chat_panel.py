@@ -8,6 +8,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ try:
     from cryptography.fernet import Fernet
     import httpx
     from aibot.bot.chat import FAILURE_REPLY, MentionChat
+    from aibot.core.chat_privacy import _phone_library
     from aibot.core.chat_provider import ChatProvider, ChatProviderError, PROBE_PROMPT, SYSTEM_INSTRUCTION
     from aibot.panel.app import connect_panel, create_app
 
@@ -2096,7 +2098,7 @@ class TestChatToolsPanel(_ChatPanelFixture):
             [{"after": True, "before": False, "channel_id": "10", "guild_id": "7", "tool_name": "web_search"}],
         )
 
-    async def test_prompt_leakage_effective_badge_describes_enabled_paths(self) -> None:
+    async def test_privacy_effective_badges_describe_enabled_paths(self) -> None:
         self._seed_guild_and_channels()
         self.assertEqual((await self.save_provider()).status_code, 303)
         app = create_app(replace(self.config, searxng_origin="http://search.example"), self.conn)
@@ -2105,10 +2107,6 @@ class TestChatToolsPanel(_ChatPanelFixture):
         ) as client:
             reply_only = await client.get("/chat")
             self.assertEqual(reply_only.status_code, 200)
-            self.assertIn(
-                'data-privacy-effective="privacy_prompt_leakage">Effective: replies</span>',
-                reply_only.text,
-            )
             response = await client.post(
                 "/chat/tools",
                 data=self._tools_form(tools_enabled="on", **{"channel_tool:10:web_search": "on"}),
@@ -2116,10 +2114,13 @@ class TestChatToolsPanel(_ChatPanelFixture):
             self.assertEqual(response.status_code, 303)
             reply_and_search = await client.get("/chat")
             self.assertEqual(reply_and_search.status_code, 200)
-            self.assertIn(
-                'data-privacy-effective="privacy_prompt_leakage">Effective: replies and search</span>',
-                reply_and_search.text,
-            )
+            for name in ("privacy_prompt_leakage", "privacy_phone", "privacy_street_address"):
+                with self.subTest(name=name):
+                    self.assertIn(f'data-privacy-effective="{name}">Effective: replies</span>', reply_only.text)
+                    self.assertIn(
+                        f'data-privacy-effective="{name}">Effective: replies and search</span>',
+                        reply_and_search.text,
+                    )
 
     async def test_channels_remove_explicitly_clears_tools_records_audit_and_reallow_starts_off(self) -> None:
         self._seed_guild_and_channels((("10", "general"),))
@@ -2363,6 +2364,20 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
             for field in fields if field["type"] == "hidden" or "checked" in field
         }
 
+    async def test_missing_phone_package_disables_the_effective_badge(self):
+        self.assertEqual((await self.save_provider()).status_code, 303)
+        _phone_library.cache_clear()
+        self.addCleanup(_phone_library.cache_clear)
+        with patch.dict(sys.modules, {"phonenumbers": None}):
+            html, form = await self.rendered_form()
+        self.assertEqual(form["privacy_phone"], "on")
+        self.assertIn('data-privacy-saved="privacy_phone">Saved: on</span>', html)
+        self.assertIn(
+            'class="badge badge-disabled" data-privacy-effective="privacy_phone">Effective: unavailable</span>',
+            html,
+        )
+        self.assertIn('data-privacy-effective="privacy_street_address">Effective: replies</span>', html)
+
     async def test_radio_roundtrip_noop_and_audit(self):
         html, form = await self.rendered_form()
         self.assertLess(html.index('action="/chat/tools"'), html.index('action="/chat/privacy"'))
@@ -2396,7 +2411,10 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
         self.assertEqual(await self.save_status(form), 303)
         self.assertEqual(load_chat_settings_row(self.conn), before)
         self.assertEqual(self.privacy_audit(), [])
-        changed = dict(form, privacy_host_location="off", privacy_email="off", privacy_prompt_leakage="off")
+        changed = dict(
+            form, privacy_host_location="off", privacy_email="off", privacy_prompt_leakage="off",
+            privacy_phone="off", privacy_street_address="off",
+        )
         self.assertEqual(await self.save_status(changed), 303)
         saved = load_chat_settings_row(self.conn)
         self.assertEqual(saved.revision, before.revision + 1)
@@ -2404,6 +2422,8 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
         self.assertFalse(saved.privacy.privacy_host_location)
         self.assertFalse(saved.privacy.privacy_email)
         self.assertFalse(saved.privacy.privacy_prompt_leakage)
+        self.assertFalse(saved.privacy.privacy_phone)
+        self.assertFalse(saved.privacy.privacy_street_address)
         audit, = self.privacy_audit()
         self.assertEqual((audit["actor"], audit["target"]), ("admin", "chat_settings"))
         self.assertEqual(json.loads(audit["change_json"]), {
@@ -2412,15 +2432,29 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
                 "privacy_host_location": {"before": True, "after": False},
                 "privacy_email": {"before": True, "after": False},
                 "privacy_prompt_leakage": {"before": True, "after": False},
+                "privacy_phone": {"before": True, "after": False},
+                "privacy_street_address": {"before": True, "after": False},
             },
         })
 
-        html, rendered = await self.rendered_form()
-        self.assertIn("Search engines can still infer", html)
+        saved_html, rendered = await self.rendered_form()
+        self.assertIn("Search engines can still infer", saved_html)
         self.assertEqual(rendered["privacy_host_location"], "off")
         self.assertEqual(rendered["privacy_prompt_leakage"], "off")
-        self.assertIn(warning_text, html)
-        self.assertIn('data-privacy-saved="privacy_prompt_leakage">Saved: off', html)
+        self.assertIn(warning_text, saved_html)
+        self.assertIn('data-privacy-saved="privacy_prompt_leakage">Saved: off', saved_html)
+        for name, label in (("privacy_phone", "Phone numbers"), ("privacy_street_address", "Street addresses")):
+            with self.subTest(name=name):
+                self.assertEqual(form[name], "on")
+                self.assertEqual(rendered[name], "off")
+                for page, state in ((html, "on"), (saved_html, "off")):
+                    self.assertRegex(
+                        page, rf'<fieldset class="field" aria-describedby="{name}-help">\s*<legend>{label}</legend>',
+                    )
+                    self.assertIn(f'id="{name}-help"', page)
+                    self.assertNotIn(f'id="{name}-warning"', page)
+                    self.assertIn(f'data-privacy-saved="{name}">Saved: {state}</span>', page)
+                    self.assertIn(f'data-privacy-effective="{name}">Effective: off</span>', page)
         self.assertEqual(await self.save_status(rendered), 303)
         self.assertEqual(load_chat_settings_row(self.conn), saved)
         self.assertEqual(len(self.privacy_audit()), 1)
@@ -2446,9 +2480,7 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
             response = await anon.post("/chat/privacy", data=form)
             self.assertEqual(response.status_code, 303)
             self.assertNotEqual(response.headers["location"], "/chat")
-        self.assertEqual(
-            await self.save_status(dict(form, csrf_token="invalid", privacy_prompt_leakage="off")), 403,
-        )
+        self.assertEqual(await self.save_status(dict(form, csrf_token="invalid", privacy_phone="off")), 403)
         missing = dict(form)
         missing.pop("privacy_prompt_leakage")
         for candidate in (
@@ -2457,8 +2489,11 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
             dict(form, revision=str(2**63)),
             dict(form, revision=" 0"),
             dict(form, privacy_prompt_leakage="On"),
+            {name: value for name, value in form.items() if name != "privacy_phone"},
+            dict(form, privacy_street_address="On"),
             dict(form, extra="on"),
             [*form.items(), ("privacy_prompt_leakage", "off")],
+            [*form.items(), ("privacy_street_address", "off")],
             [*form.items(), ("revision", form["revision"])],
             [*form.items(), ("csrf_token", self.csrf)],
         ):
@@ -2471,11 +2506,12 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
     async def test_concurrent_changed_saves_and_stale_noop_use_cas(self):
         _, form = await self.rendered_form()
         statuses = await asyncio.gather(
-            self.save_status(dict(form, privacy_prompt_leakage="off")),
-            self.save_status(dict(form, privacy_secrets="off")),
+            self.save_status(dict(form, privacy_phone="off")),
+            self.save_status(dict(form, privacy_street_address="off")),
         )
         self.assertEqual(sorted(statuses), [303, 409])
-        self.assertEqual(await self.save_status(form), 409)
+        _, rendered = await self.rendered_form()
+        self.assertEqual(await self.save_status(dict(rendered, revision=form["revision"])), 409)
         self.assertEqual(len(self.privacy_audit()), 1)
         self.provider.probe.assert_not_awaited()
 

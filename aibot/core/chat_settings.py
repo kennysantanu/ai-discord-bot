@@ -158,6 +158,8 @@ class PrivacySettings:
     privacy_crypto_wallet: bool = True
     privacy_discord_identity: bool = True
     privacy_prompt_leakage: bool = True
+    privacy_phone: bool = True
+    privacy_street_address: bool = True
 
     @property
     def enabled(self) -> bool:
@@ -1154,7 +1156,8 @@ def load_chat_settings_row(conn: sqlite3.Connection) -> ChatSettingsRow:
         "tools_enabled, tool_turn_timeout_s, web_search_timeout_s, tool_output_bytes, "
         "web_search_max_results, web_search_requests_per_minute, "
         "privacy_host_location, privacy_email, privacy_government_id, privacy_secrets, "
-        "privacy_crypto_wallet, privacy_discord_identity, privacy_prompt_leakage "
+        "privacy_crypto_wallet, privacy_discord_identity, privacy_prompt_leakage, "
+        "privacy_phone, privacy_street_address "
         "FROM chat_settings WHERE id = ?",
         (CHAT_SETTINGS_ROW_ID,),
     ).fetchone()
