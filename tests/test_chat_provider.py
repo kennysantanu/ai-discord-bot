@@ -648,7 +648,7 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cm.exception.category, "response_too_large")
         self.assertEqual(len(self.request_calls), 2)
 
-    async def test_retry_preserves_invalid_response_when_request_would_exceed_wire_cap(self) -> None:
+    async def test_legacy_retry_recovers_when_request_exceeds_tool_wire_cap(self) -> None:
         from aibot.core.chat_provider import MAX_TOOL_WIRE_BYTES
 
         payload = {
@@ -657,17 +657,21 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
         }
         first_size = MAX_TOOL_WIRE_BYTES - 25
         messages = _msg("x" * (first_size - len(json.dumps(payload).encode("utf-8"))))
-        self.response = _completion(None, finish_reason="length")
+        self.responses.extend([
+            _completion(None, finish_reason="length"),
+            _completion("recovered"),
+        ])
 
-        with self.assertRaises(ChatProviderError) as cm:
-            await self.provider.complete("https://arky.test/v1", "m", None, messages)
+        result = await self.provider.complete("https://arky.test/v1", "m", None, messages)
 
-        self.assertEqual(cm.exception.category, "invalid_response")
-        self.assertEqual(len(self.request_calls), 1)
-        first = self.request_calls[0][1]["json"]
+        self.assertEqual(result, "recovered")
+        self.assertEqual(len(self.request_calls), 2)
+        (_, first_request), (_, retry_request) = self.request_calls
+        first = first_request["json"]
+        retry = retry_request["json"]
         self.assertNotIn("reasoning_effort", first)
         self.assertEqual(len(json.dumps(first).encode("utf-8")), first_size)
-        retry = {**first, "reasoning_effort": "none"}
+        self.assertEqual(retry, {**first, "reasoning_effort": "none"})
         self.assertGreater(len(json.dumps(retry).encode("utf-8")), MAX_TOOL_WIRE_BYTES)
 
     async def test_retry_keeps_auth_and_session_headers_and_refuses_redirect(self) -> None:

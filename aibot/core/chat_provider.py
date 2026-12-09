@@ -902,8 +902,6 @@ class ChatProvider:
                 if not _wants_reasoning_retry(reasoning_content, finish_reason):
                     break
                 payload = {**payload, "reasoning_effort": "none"}
-                if len(json.dumps(payload).encode("utf-8")) > MAX_TOOL_WIRE_BYTES:
-                    break
                 if asyncio.get_running_loop().time() >= deadline_at:
                     raise ChatProviderError("deadline")
             raise ChatProviderError("invalid_response")
