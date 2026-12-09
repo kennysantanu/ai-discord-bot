@@ -70,6 +70,7 @@ TYPING_CALL_TIMEOUT_SECONDS = 1.0
 REQUEST_TEXT_REPLY = "Please include some text in your reply."
 
 _HAS_SNAPSHOT = 1 << 14  # Forwarded-message flag on Discord's wire format.
+_CANNOT_REPLY_WITHOUT_READ_HISTORY = 160002
 _MENTION_TOKEN_RE = re.compile(r"<(@[!&]?|#)([0-9]+)>")
 _ALLOWED_MESSAGE_TYPE_VALUES = frozenset({0, 19, 20, 23})
 _ALLOWED_MESSAGE_TYPE_NAMES = frozenset(
@@ -910,7 +911,9 @@ class MentionChat:
                             mention_author=False,
                             suppress_embeds=True,
                         )
-                    except discord.Forbidden:
+                    except discord.HTTPException as exc:
+                        if not isinstance(exc, discord.Forbidden) and exc.code != _CANNOT_REPLY_WITHOUT_READ_HISTORY:
+                            raise
                         if not self._current_and_eligible(message, row.revision):
                             return
                         if tool_turn_freshness is not None and not tool_turn_freshness():

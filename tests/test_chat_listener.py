@@ -177,6 +177,52 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.assert_reply(msg, "model reply")
         msg.channel.send.assert_not_awaited()
 
+    async def test_referenced_reply_http_400_retries_only_for_read_history_code(self):
+        self.enable()
+        for code, error_message in (
+            (160002, "Cannot reply without permission to read message history"),
+            (50035, "Invalid Form Body"),
+        ):
+            with self.subTest(code=code):
+                self.now += 10
+                msg, _ = self._context_message("hello", read_history=None)
+                native_reply(msg, resolved=target(99))
+                msg.reply.side_effect = discord.HTTPException(
+                    SimpleNamespace(status=400, reason="Bad Request"),
+                    {"code": code, "message": error_message},
+                )
+
+                if code == 160002:
+                    await self.chat.handle(msg, 99)
+                    self.assert_plain_send(msg, "model reply")
+                else:
+                    with self.assertLogs("aibot.bot.chat", level="WARNING") as logs:
+                        await self.chat.handle(msg, 99)
+                    msg.channel.send.assert_not_awaited()
+                    self.assertIn("reply_failed", [getattr(record, "category", None) for record in logs.records])
+                self.assert_reply(msg, "model reply")
+
+    async def test_read_history_http_error_skips_retry_after_settings_save(self):
+        original = self.enable()
+        msg, _ = self._context_message("hello")
+        native_reply(msg, resolved=target(99))
+
+        async def save_settings_and_reject_reply(*_args, **_kwargs):
+            self.enable(fallback="updated")
+            raise discord.HTTPException(
+                SimpleNamespace(status=400, reason="Bad Request"),
+                {"code": 160002, "message": "Cannot reply without permission to read message history"},
+            )
+
+        msg.reply.side_effect = save_settings_and_reject_reply
+        with self.assertNoLogs("aibot.bot.chat", level="WARNING"):
+            await self.chat.handle(msg, 99)
+
+        saved = self.conn.execute("SELECT revision, fallback_reply FROM chat_settings").fetchone()
+        self.assertEqual(tuple(saved), (original.revision + 1, "updated"))
+        self.assert_reply(msg, "model reply")
+        msg.channel.send.assert_not_awaited()
+
     async def test_referenced_reply_http_error_is_logged_without_retry(self):
         self.enable()
         msg, _ = self._context_message("hello")
