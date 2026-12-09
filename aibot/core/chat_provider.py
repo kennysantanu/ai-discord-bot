@@ -214,16 +214,16 @@ class ChatProvider:
             raise ChatProviderError("capacity")
         self._inflight += 1
         try:
-            return await asyncio.wait_for(
-                self._request(
+            deadline_at = asyncio.get_running_loop().time() + self._deadline
+            async with asyncio.timeout_at(deadline_at):
+                return await self._request(
                     base_url,
                     model,
                     api_key,
                     messages,
+                    deadline_at=deadline_at,
                     session_id=session_id,
-                ),
-                timeout=self._deadline,
-            )
+                )
         except ChatProviderError:
             raise
         except asyncio.CancelledError:
@@ -251,6 +251,7 @@ class ChatProvider:
         api_key: Secret | None,
         messages: Sequence[ChatMessage],
         *,
+        deadline_at: float,
         session_id: str | None = None,
     ) -> str:
         if self._closed:
@@ -300,6 +301,12 @@ class ChatProvider:
             headers["User-Agent"] = OPENCODE_USER_AGENT
             headers[OPENCODE_SESSION_HEADER] = normalized_session_id or DEFAULT_OPENCODE_SESSION_ID
 
+        payload = {
+            "model": model,
+            "messages": payload_messages,
+            "stream": False,
+            "max_tokens": 512,
+        }
         owned_resolver = self._resolver is None
         delegate = self._resolver if self._resolver is not None else aiohttp.resolver.DefaultResolver()
         resolver = _ValidatedResolver(delegate, host=host, port=port, local_ip=local_ip)
@@ -316,34 +323,42 @@ class ChatProvider:
         self._sessions.add(session)
         try:
             async with session:
-                async with session.post(
-                    base + "/chat/completions",
-                    headers=headers,
-                    json={
-                        "model": model,
-                        "messages": payload_messages,
-                        "stream": False,
-                        "max_tokens": 512,
-                    },
-                    allow_redirects=False,
-                ) as response:
-                    if not 200 <= response.status < 300:
-                        raise ChatProviderError("upstream_status")
-                    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                        raise ChatProviderError("invalid_response")
-                    body = bytearray()
-                    async for chunk in response.content.iter_chunked(8192):
-                        body.extend(chunk)
-                        if len(body) > MAX_RESPONSE_BYTES:
-                            raise ChatProviderError("response_too_large")
-                    try:
-                        decoded = json.loads(body)
-                        content = decoded["choices"][0]["message"]["content"]
-                    except (ValueError, KeyError, IndexError, TypeError, RecursionError):
-                        raise ChatProviderError("invalid_response") from None
-                    if not isinstance(content, str) or not content.strip():
-                        raise ChatProviderError("invalid_response")
-                    return content[:MAX_OUTPUT_CHARS]
+                for attempt in range(2):
+                    async with session.post(
+                        base + "/chat/completions",
+                        headers=headers,
+                        json=payload,
+                        allow_redirects=False,
+                    ) as response:
+                        if not 200 <= response.status < 300:
+                            raise ChatProviderError("upstream_status")
+                        if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                            raise ChatProviderError("invalid_response")
+                        body = bytearray()
+                        async for chunk in response.content.iter_chunked(8192):
+                            body.extend(chunk)
+                            if len(body) > MAX_RESPONSE_BYTES:
+                                raise ChatProviderError("response_too_large")
+                        try:
+                            choice = json.loads(body)["choices"][0]
+                            message = choice["message"]
+                            content = message["content"]
+                            finish_reason = choice.get("finish_reason")
+                            reasoning_content = message.get("reasoning_content")
+                        except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+                            raise ChatProviderError("invalid_response") from None
+                    if isinstance(content, str) and content.strip():
+                        return content[:MAX_OUTPUT_CHARS]
+                    if attempt or (content is not None and not isinstance(content, str)):
+                        break
+                    has_reasoning = isinstance(reasoning_content, str) and bool(reasoning_content)
+                    if not has_reasoning and finish_reason != "length":
+                        break
+                    # Reasoning tokens share the completion budget and can leave the answer empty.
+                    if asyncio.get_running_loop().time() >= deadline_at:
+                        raise ChatProviderError("deadline")
+                    payload = {**payload, "reasoning_effort": "none"}
+                raise ChatProviderError("invalid_response")
         finally:
             self._sessions.discard(session)
             await session.close()

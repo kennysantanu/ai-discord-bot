@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -537,6 +538,13 @@ class _FakeResponse:
             yield self.body[offset:offset + size]
 
 
+def _completion(content: str | None, *, reasoning_content: str = "", finish_reason: str = "stop") -> _FakeResponse:
+    return _FakeResponse(json.dumps({"choices": [{
+        "message": {"content": content, "reasoning_content": reasoning_content},
+        "finish_reason": finish_reason,
+    }]}).encode())
+
+
 @unittest.skipUnless(HAS_AIOHTTP, "aiohttp is not installed")
 class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -546,6 +554,7 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
         self.session_options = []
         self.started = asyncio.Event()
         self.response = _FakeResponse(json.dumps({"choices": [{"message": {"content": "hello"}}]}).encode())
+        self.responses: deque[_FakeResponse] = deque()
         owner = self
 
         class FakeSession:
@@ -562,7 +571,7 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
             def post(self, url, **kwargs):
                 owner.request_calls.append((url, kwargs))
                 owner.started.set()
-                return owner.response
+                return owner.responses.popleft() if owner.responses else owner.response
 
             async def close(self):
                 await self.connector.close()
@@ -573,6 +582,126 @@ class TestChatProviderResponses(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         await self.provider.close()
         self.patch.stop()
+
+    async def test_empty_reasoning_answer_retries_with_reasoning_disabled(self) -> None:
+        cases = (("", "analysis", "length"), (None, "analysis", "stop"), (" \t", "", "length"))
+        for content, reasoning, finish in cases:
+            with self.subTest(content=content, reasoning=reasoning, finish=finish):
+                self.request_calls.clear()
+                self.responses = deque([
+                    _completion(content, reasoning_content=reasoning, finish_reason=finish),
+                    _completion("recovered"),
+                ])
+
+                result = await self.provider.complete("https://arky.test/v1", "m", None, _msg())
+
+                self.assertEqual(result, "recovered")
+                self.assertEqual(len(self.request_calls), 2)
+                (_, first), (_, second) = self.request_calls
+                self.assertEqual(first["json"], {
+                    "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                    "stream": False, "max_tokens": 512,
+                })
+                self.assertEqual(second["json"], {**first["json"], "reasoning_effort": "none"})
+
+    async def test_empty_answer_without_reasoning_evidence_does_not_retry(self) -> None:
+        self.response = _completion(" ")
+
+        with self.assertRaises(ChatProviderError) as cm:
+            await self.provider.complete("https://arky.test/v1", "m", None, _msg())
+
+        self.assertEqual(cm.exception.category, "invalid_response")
+        self.assertEqual(len(self.request_calls), 1)
+        self.assertNotIn("reasoning_effort", self.request_calls[0][1]["json"])
+
+    async def test_retry_with_empty_answer_fails_without_another_request(self) -> None:
+        self.responses.extend([
+            _completion("", finish_reason="length"),
+            _completion(" \n", reasoning_content="more analysis", finish_reason="length"),
+            _completion("unexpected third answer"),
+        ])
+
+        with self.assertRaises(ChatProviderError) as cm:
+            await self.provider.complete("https://arky.test/v1", "m", None, _msg())
+
+        self.assertEqual(cm.exception.category, "invalid_response")
+        self.assertEqual(len(self.request_calls), 2)
+
+    async def test_retry_slices_long_output(self) -> None:
+        retry = _completion("😀" * 5000)
+        retry.body = retry.body.ljust(MAX_RESPONSE_BYTES)
+        self.responses.extend([_completion(None, finish_reason="length"), retry])
+
+        result = await self.provider.complete("https://arky.test/v1", "m", None, _msg())
+
+        self.assertEqual(result, "😀" * 2000)
+        self.assertEqual(len(self.request_calls), 2)
+
+    async def test_retry_rejects_a_response_over_the_byte_cap(self) -> None:
+        retry = _completion("valid answer")
+        retry.body = retry.body.ljust(MAX_RESPONSE_BYTES + 1)
+        self.responses.extend([_completion(None, finish_reason="length"), retry])
+
+        with self.assertRaises(ChatProviderError) as cm:
+            await self.provider.complete("https://arky.test/v1", "m", None, _msg())
+
+        self.assertEqual(cm.exception.category, "response_too_large")
+        self.assertEqual(len(self.request_calls), 2)
+
+    async def test_retry_keeps_auth_and_session_headers_and_refuses_redirect(self) -> None:
+        self.responses.extend([
+            _completion(None, finish_reason="length"),
+            _FakeResponse(b"", status=307, headers={"Location": "https://other.test/"}),
+        ])
+
+        with self.assertRaises(ChatProviderError) as cm:
+            await self.provider.complete(
+                "https://opencode.ai/v1", "m", Secret("CANDIDATE_KEY"), _msg(), session_id="aibot-retry",
+            )
+
+        self.assertEqual(cm.exception.category, "upstream_status")
+        self.assertEqual(len(self.request_calls), 2)
+        (first_url, first), (second_url, second) = self.request_calls
+        self.assertEqual(first_url, "https://opencode.ai/v1/chat/completions")
+        self.assertEqual(second_url, first_url)
+        self.assertEqual(first["headers"]["Authorization"], "Bearer CANDIDATE_KEY")
+        self.assertEqual(first["headers"]["x-opencode-session"], "aibot-retry")
+        self.assertEqual(second["headers"], first["headers"])
+        self.assertFalse(second["allow_redirects"])
+
+    async def test_retry_does_not_start_after_the_deadline(self) -> None:
+        self.provider = ChatProvider(self.config, resolver=ControlledResolver(), deadline=0.04)
+        self.response = _completion(None, finish_reason="length")
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        # Advance past the deadline before the first response reaches the retry check.
+        with mock.patch.object(loop, "time", side_effect=lambda: started_at + (0.06 if self.request_calls else 0)):
+            with self.assertRaises(ChatProviderError) as cm:
+                await self.provider.complete("https://arky.test/v1", "m", None, _msg())
+
+        self.assertEqual(cm.exception.category, "deadline")
+        self.assertEqual(len(self.request_calls), 1)
+
+    async def test_retry_shares_deadline_with_first_attempt(self) -> None:
+        self.provider = ChatProvider(self.config, resolver=ControlledResolver(), deadline=0.04)
+        release = asyncio.Event()
+        retry = _completion("late answer")
+        retry.wait = release
+        self.responses.extend([_completion(None, finish_reason="length"), retry])
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        # The first attempt uses half the deadline. The retry finishes 0.03 seconds after it starts.
+        offsets = (0, 0.02, 0.05)
+        with mock.patch.object(loop, "time", side_effect=lambda: started_at + offsets[len(self.request_calls)]):
+            release_handle = loop.call_later(0.05, release.set)
+            try:
+                with self.assertRaises(ChatProviderError) as cm:
+                    await self.provider.complete("https://arky.test/v1", "m", None, _msg())
+            finally:
+                release_handle.cancel()
+
+        self.assertEqual(cm.exception.category, "deadline")
+        self.assertEqual(len(self.request_calls), 2)
 
     async def test_auth_request_probe_and_limits(self) -> None:
         result = await self.provider.complete(
