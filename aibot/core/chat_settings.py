@@ -9,12 +9,14 @@ tradeoff for a single monotonic revision check.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 import hmac
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -48,6 +50,26 @@ MAX_CONTEXT_TOKENS = 32768
 DEFAULT_CONTEXT_MESSAGES = 0
 MIN_CONTEXT_MESSAGES = 0
 MAX_CONTEXT_MESSAGES = 25
+DEFAULT_TOOLS_ENABLED = False
+DEFAULT_TOOL_TURN_TIMEOUT_S = 30
+MIN_TOOL_TURN_TIMEOUT_S = 17
+MAX_TOOL_TURN_TIMEOUT_S = 30
+DEFAULT_WEB_SEARCH_TIMEOUT_S = 4
+VALID_WEB_SEARCH_TIMEOUTS = frozenset({3, 4})
+TOOL_ROUND_TWO_RESERVE_S = 6
+MIN_TOOL_FIRST_ROUND_TIMEOUT_S = 8
+DEFAULT_TOOL_OUTPUT_BYTES = 2048
+MIN_TOOL_OUTPUT_BYTES = 512
+MAX_TOOL_OUTPUT_BYTES = 3072
+DEFAULT_WEB_SEARCH_MAX_RESULTS = 4
+MIN_WEB_SEARCH_MAX_RESULTS = 1
+MAX_WEB_SEARCH_MAX_RESULTS = 6
+DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE = 12
+MIN_WEB_SEARCH_REQUESTS_PER_MINUTE = 1
+MAX_WEB_SEARCH_REQUESTS_PER_MINUTE = 30
+TOOL_SCHEMA_RESERVE_TOKENS = 256
+TOOLS_CONTEXT_FIXED_OVERHEAD = 1048
+MIN_TOOLS_REMAINING_CONTEXT_TOKENS = 1024
 MAX_FALLBACK_REPLY_CHARS = 2000
 MAX_BASE_URL_CHARS = 2048
 MAX_MODEL_CHARS = 256
@@ -141,10 +163,23 @@ class ChatSettingsRow:
     default_character_id: int | None = None
     context_tokens: int = DEFAULT_CONTEXT_TOKENS
     context_messages: int = DEFAULT_CONTEXT_MESSAGES
+    tools_enabled: bool = DEFAULT_TOOLS_ENABLED
+    tool_turn_timeout_s: int = DEFAULT_TOOL_TURN_TIMEOUT_S
+    web_search_timeout_s: int = DEFAULT_WEB_SEARCH_TIMEOUT_S
+    tool_output_bytes: int = DEFAULT_TOOL_OUTPUT_BYTES
+    web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
+    web_search_requests_per_minute: int = DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE
 
     @property
     def has_api_key(self) -> bool:
         return self.api_key_ciphertext is not None
+
+    @property
+    def tool_first_round_timeout_s(self) -> int:
+        return derive_tool_first_round_timeout_s(
+            self.tool_turn_timeout_s,
+            self.web_search_timeout_s,
+        )
 
     @property
     def canonical_origin(self) -> str | None:
@@ -173,10 +208,23 @@ class ChatSettingsView:
     default_character_id: int | None = None
     context_tokens: int = DEFAULT_CONTEXT_TOKENS
     context_messages: int = DEFAULT_CONTEXT_MESSAGES
+    tools_enabled: bool = DEFAULT_TOOLS_ENABLED
+    tool_turn_timeout_s: int = DEFAULT_TOOL_TURN_TIMEOUT_S
+    web_search_timeout_s: int = DEFAULT_WEB_SEARCH_TIMEOUT_S
+    tool_output_bytes: int = DEFAULT_TOOL_OUTPUT_BYTES
+    web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
+    web_search_requests_per_minute: int = DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE
 
     @property
     def has_api_key(self) -> bool:
         return self.key_status != StoredKeyStatus.NONE
+
+    @property
+    def tool_first_round_timeout_s(self) -> int:
+        return derive_tool_first_round_timeout_s(
+            self.tool_turn_timeout_s,
+            self.web_search_timeout_s,
+        )
 
 
 @dataclass(frozen=True)
@@ -194,6 +242,12 @@ class ChatRuntimeConfig:
     default_character_id: int | None = None
     context_tokens: int = DEFAULT_CONTEXT_TOKENS
     context_messages: int = DEFAULT_CONTEXT_MESSAGES
+    tools_enabled: bool = DEFAULT_TOOLS_ENABLED
+    tool_turn_timeout_s: int = DEFAULT_TOOL_TURN_TIMEOUT_S
+    web_search_timeout_s: int = DEFAULT_WEB_SEARCH_TIMEOUT_S
+    tool_output_bytes: int = DEFAULT_TOOL_OUTPUT_BYTES
+    web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
+    web_search_requests_per_minute: int = DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE
 
 
 @dataclass(frozen=True)
@@ -233,6 +287,39 @@ class ChatProfilesUpdate:
 
 
 @dataclass(frozen=True)
+class ChannelToolRow:
+    """Captured opt-in row from ``channel_chat_tools``."""
+
+    guild_id: str
+    channel_id: str
+    tool_name: str
+
+
+@dataclass(frozen=True)
+class ChannelToolChange:
+    """Explicit per-channel tool opt-in toggle submitted for commit."""
+
+    guild_id: str
+    channel_id: str
+    tool_name: str
+    enabled: bool
+
+
+@dataclass(frozen=True)
+class ChatToolsUpdate:
+    """Candidate tools settings and per-channel toggle update."""
+
+    expected_revision: int
+    tools_enabled: bool
+    tool_turn_timeout_s: int
+    web_search_timeout_s: int
+    tool_output_bytes: int
+    web_search_max_results: int
+    web_search_requests_per_minute: int
+    channel_tools: tuple[ChannelToolChange, ...] = ()
+
+
+@dataclass(frozen=True)
 class MentionSnapshot:
     """Coherent read snapshot for one eligible direct mention."""
 
@@ -240,6 +327,8 @@ class MentionSnapshot:
     override: ChannelOverrideSnapshot | None
     card: CharacterCardRecord | None
     is_thread: bool
+    enabled_tools: tuple[str, ...] = ()
+    tool_policy_channel_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -953,6 +1042,28 @@ def _row_from_sqlite(row: sqlite3.Row) -> ChatSettingsRow:
     raw_context_messages = (
         row["context_messages"] if "context_messages" in keys else DEFAULT_CONTEXT_MESSAGES
     )
+    raw_tools_enabled = row["tools_enabled"] if "tools_enabled" in keys else DEFAULT_TOOLS_ENABLED
+    raw_turn_timeout = (
+        row["tool_turn_timeout_s"] if "tool_turn_timeout_s" in keys else DEFAULT_TOOL_TURN_TIMEOUT_S
+    )
+    raw_search_timeout = (
+        row["web_search_timeout_s"]
+        if "web_search_timeout_s" in keys
+        else DEFAULT_WEB_SEARCH_TIMEOUT_S
+    )
+    raw_output_bytes = (
+        row["tool_output_bytes"] if "tool_output_bytes" in keys else DEFAULT_TOOL_OUTPUT_BYTES
+    )
+    raw_max_results = (
+        row["web_search_max_results"]
+        if "web_search_max_results" in keys
+        else DEFAULT_WEB_SEARCH_MAX_RESULTS
+    )
+    raw_rpm = (
+        row["web_search_requests_per_minute"]
+        if "web_search_requests_per_minute" in keys
+        else DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE
+    )
     return ChatSettingsRow(
         revision=int(row["revision"]),
         enabled=bool(row["enabled"]),
@@ -972,6 +1083,26 @@ def _row_from_sqlite(row: sqlite3.Row) -> ChatSettingsRow:
             if raw_context_messages is not None
             else DEFAULT_CONTEXT_MESSAGES
         ),
+        tools_enabled=bool(raw_tools_enabled),
+        tool_turn_timeout_s=(
+            int(raw_turn_timeout) if raw_turn_timeout is not None else DEFAULT_TOOL_TURN_TIMEOUT_S
+        ),
+        web_search_timeout_s=(
+            int(raw_search_timeout)
+            if raw_search_timeout is not None
+            else DEFAULT_WEB_SEARCH_TIMEOUT_S
+        ),
+        tool_output_bytes=(
+            int(raw_output_bytes) if raw_output_bytes is not None else DEFAULT_TOOL_OUTPUT_BYTES
+        ),
+        web_search_max_results=(
+            int(raw_max_results)
+            if raw_max_results is not None
+            else DEFAULT_WEB_SEARCH_MAX_RESULTS
+        ),
+        web_search_requests_per_minute=(
+            int(raw_rpm) if raw_rpm is not None else DEFAULT_WEB_SEARCH_REQUESTS_PER_MINUTE
+        ),
     )
 
 
@@ -990,7 +1121,9 @@ def load_chat_settings_row(conn: sqlite3.Connection) -> ChatSettingsRow:
     """Read the singleton ``chat_settings`` row without touching any key file."""
     row = conn.execute(
         "SELECT revision, enabled, fallback_reply, base_url, model, "
-        "api_key_ciphertext, updated_at, default_character_id, context_tokens, context_messages "
+        "api_key_ciphertext, updated_at, default_character_id, context_tokens, context_messages, "
+        "tools_enabled, tool_turn_timeout_s, web_search_timeout_s, tool_output_bytes, "
+        "web_search_max_results, web_search_requests_per_minute "
         "FROM chat_settings WHERE id = ?",
         (CHAT_SETTINGS_ROW_ID,),
     ).fetchone()
@@ -1050,6 +1183,12 @@ def load_chat_settings_view(
         default_character_id=row.default_character_id,
         context_tokens=row.context_tokens,
         context_messages=row.context_messages,
+        tools_enabled=row.tools_enabled,
+        tool_turn_timeout_s=row.tool_turn_timeout_s,
+        web_search_timeout_s=row.web_search_timeout_s,
+        tool_output_bytes=row.tool_output_bytes,
+        web_search_max_results=row.web_search_max_results,
+        web_search_requests_per_minute=row.web_search_requests_per_minute,
     )
 
 
@@ -1073,6 +1212,12 @@ def load_runtime_chat_settings(
             default_character_id=row.default_character_id,
             context_tokens=row.context_tokens,
             context_messages=row.context_messages,
+            tools_enabled=row.tools_enabled,
+            tool_turn_timeout_s=row.tool_turn_timeout_s,
+            web_search_timeout_s=row.web_search_timeout_s,
+            tool_output_bytes=row.tool_output_bytes,
+            web_search_max_results=row.web_search_max_results,
+            web_search_requests_per_minute=row.web_search_requests_per_minute,
         )
 
     if row.base_url is None or row.model is None:
@@ -1106,6 +1251,12 @@ def load_runtime_chat_settings(
         default_character_id=row.default_character_id,
         context_tokens=row.context_tokens,
         context_messages=row.context_messages,
+        tools_enabled=row.tools_enabled,
+        tool_turn_timeout_s=row.tool_turn_timeout_s,
+        web_search_timeout_s=row.web_search_timeout_s,
+        tool_output_bytes=row.tool_output_bytes,
+        web_search_max_results=row.web_search_max_results,
+        web_search_requests_per_minute=row.web_search_requests_per_minute,
     )
 
 
@@ -1565,6 +1716,12 @@ def update_chat_profiles(
                 actual_revision=current.revision,
             )
 
+        validate_tools_context_budget(
+            context_tokens=context_tokens,
+            tool_output_bytes=current.tool_output_bytes,
+            tools_enabled=current.tools_enabled,
+        )
+
         referenced_card_ids: set[int] = set()
         if default_character_id is not None:
             referenced_card_ids.add(default_character_id)
@@ -1679,11 +1836,409 @@ def update_chat_profiles(
         return updated_row
 
 
+def derive_tool_first_round_timeout_s(
+    tool_turn_timeout_s: int,
+    web_search_timeout_s: int,
+) -> int:
+    """Derive the round-one provider cap preserving the 6-second round-two reserve."""
+    return tool_turn_timeout_s - web_search_timeout_s - TOOL_ROUND_TWO_RESERVE_S
+
+
+def validate_tools_context_budget(
+    *,
+    context_tokens: int,
+    tool_output_bytes: int,
+    tools_enabled: bool,
+) -> None:
+    """Reject tool-enabled settings whose remaining prompt budget falls below 1,024 tokens."""
+    if not tools_enabled:
+        return
+    remaining = (
+        context_tokens
+        - TOOLS_CONTEXT_FIXED_OVERHEAD
+        - math.ceil(tool_output_bytes / 2)
+        - TOOL_SCHEMA_RESERVE_TOKENS
+    )
+    if remaining < MIN_TOOLS_REMAINING_CONTEXT_TOKENS:
+        min_required = (
+            MIN_TOOLS_REMAINING_CONTEXT_TOKENS
+            + TOOLS_CONTEXT_FIXED_OVERHEAD
+            + math.ceil(tool_output_bytes / 2)
+            + TOOL_SCHEMA_RESERVE_TOKENS
+        )
+        raise ChatSettingsValidationError(
+            "insufficient_context_for_tools",
+            f"Model context size must be at least {min_required} tokens when tools are enabled "
+            f"with a {tool_output_bytes}-byte tool output cap.",
+        )
+
+
+def _normalize_tool_timeouts(raw_turn: Any, raw_search: Any) -> tuple[int, int]:
+    if isinstance(raw_search, bool) or not isinstance(raw_search, int):
+        raise ChatSettingsValidationError(
+            "invalid_web_search_timeout",
+            "Web search timeout must be 3 or 4 seconds.",
+        )
+    if raw_search not in VALID_WEB_SEARCH_TIMEOUTS:
+        raise ChatSettingsValidationError(
+            "invalid_web_search_timeout",
+            "Web search timeout must be 3 or 4 seconds.",
+        )
+    if isinstance(raw_turn, bool) or not isinstance(raw_turn, int):
+        raise ChatSettingsValidationError(
+            "invalid_tool_turn_timeout",
+            f"Tool turn timeout must be an integer between {MIN_TOOL_TURN_TIMEOUT_S} and {MAX_TOOL_TURN_TIMEOUT_S} seconds.",
+        )
+    if not (MIN_TOOL_TURN_TIMEOUT_S <= raw_turn <= MAX_TOOL_TURN_TIMEOUT_S):
+        raise ChatSettingsValidationError(
+            "invalid_tool_turn_timeout",
+            f"Tool turn timeout must be between {MIN_TOOL_TURN_TIMEOUT_S} and {MAX_TOOL_TURN_TIMEOUT_S} seconds.",
+        )
+    first_round = derive_tool_first_round_timeout_s(raw_turn, raw_search)
+    if first_round < MIN_TOOL_FIRST_ROUND_TIMEOUT_S:
+        min_turn = raw_search + TOOL_ROUND_TWO_RESERVE_S + MIN_TOOL_FIRST_ROUND_TIMEOUT_S
+        raise ChatSettingsValidationError(
+            "invalid_tool_timeout_combination",
+            f"Tool turn timeout must be at least {min_turn} seconds for a {raw_search}-second search timeout.",
+        )
+    return raw_turn, raw_search
+
+
+def _normalize_tool_output_bytes(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ChatSettingsValidationError(
+            "invalid_tool_output_bytes",
+            f"Tool output cap must be an integer between {MIN_TOOL_OUTPUT_BYTES} and {MAX_TOOL_OUTPUT_BYTES} bytes.",
+        )
+    if not (MIN_TOOL_OUTPUT_BYTES <= raw <= MAX_TOOL_OUTPUT_BYTES):
+        raise ChatSettingsValidationError(
+            "invalid_tool_output_bytes",
+            f"Tool output cap must be between {MIN_TOOL_OUTPUT_BYTES} and {MAX_TOOL_OUTPUT_BYTES} bytes.",
+        )
+    return raw
+
+
+def _normalize_web_search_max_results(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ChatSettingsValidationError(
+            "invalid_web_search_max_results",
+            f"Web search max results must be an integer between {MIN_WEB_SEARCH_MAX_RESULTS} and {MAX_WEB_SEARCH_MAX_RESULTS}.",
+        )
+    if not (MIN_WEB_SEARCH_MAX_RESULTS <= raw <= MAX_WEB_SEARCH_MAX_RESULTS):
+        raise ChatSettingsValidationError(
+            "invalid_web_search_max_results",
+            f"Web search max results must be between {MIN_WEB_SEARCH_MAX_RESULTS} and {MAX_WEB_SEARCH_MAX_RESULTS}.",
+        )
+    return raw
+
+
+def _normalize_web_search_rpm(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ChatSettingsValidationError(
+            "invalid_web_search_rpm",
+            f"Web search rate limit must be an integer between {MIN_WEB_SEARCH_REQUESTS_PER_MINUTE} and {MAX_WEB_SEARCH_REQUESTS_PER_MINUTE} requests per minute.",
+        )
+    if not (MIN_WEB_SEARCH_REQUESTS_PER_MINUTE <= raw <= MAX_WEB_SEARCH_REQUESTS_PER_MINUTE):
+        raise ChatSettingsValidationError(
+            "invalid_web_search_rpm",
+            f"Web search rate limit must be between {MIN_WEB_SEARCH_REQUESTS_PER_MINUTE} and {MAX_WEB_SEARCH_REQUESTS_PER_MINUTE} requests per minute.",
+        )
+    return raw
+
+
+def list_channel_chat_tools(
+    conn: sqlite3.Connection,
+    *,
+    guild_id: int | str | None = None,
+) -> list[ChannelToolRow]:
+    """List saved per-channel tool opt-in rows ordered by guild, channel, and tool name."""
+    if guild_id is not None:
+        norm_guild = _normalize_text_id(guild_id)
+        if norm_guild is None:
+            return []
+        rows = conn.execute(
+            "SELECT guild_id, channel_id, tool_name "
+            "FROM channel_chat_tools WHERE guild_id = ? "
+            "ORDER BY channel_id, tool_name",
+            (norm_guild,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT guild_id, channel_id, tool_name "
+            "FROM channel_chat_tools ORDER BY guild_id, channel_id, tool_name"
+        ).fetchall()
+    return [
+        ChannelToolRow(
+            guild_id=str(row["guild_id"]),
+            channel_id=str(row["channel_id"]),
+            tool_name=str(row["tool_name"]),
+        )
+        for row in rows
+    ]
+
+
+def update_chat_tools(
+    conn: sqlite3.Connection,
+    update: ChatToolsUpdate,
+    *,
+    registered_tools: Collection[str],
+    actor: str,
+    now: datetime | None = None,
+    require_catalog_for_enable: bool = True,
+) -> ChatSettingsRow:
+    """Atomically update chat tool budgets and explicit per-channel tool toggles via revision CAS.
+
+    Preserves ``base_url``, ``model``, and ``api_key_ciphertext`` untouched and performs zero
+    provider probes or search requests.
+    """
+    if isinstance(update.expected_revision, bool) or not isinstance(update.expected_revision, int) or update.expected_revision < 0:
+        raise ChatSettingsValidationError(
+            "invalid_revision",
+            "Expected revision must be a non-negative integer.",
+        )
+    if not isinstance(update.tools_enabled, bool):
+        raise ChatSettingsValidationError(
+            "invalid_tools_enabled",
+            "Tools enabled flag must be a boolean.",
+        )
+    tool_turn_timeout_s, web_search_timeout_s = _normalize_tool_timeouts(
+        update.tool_turn_timeout_s,
+        update.web_search_timeout_s,
+    )
+    tool_output_bytes = _normalize_tool_output_bytes(update.tool_output_bytes)
+    web_search_max_results = _normalize_web_search_max_results(update.web_search_max_results)
+    web_search_rpm = _normalize_web_search_rpm(update.web_search_requests_per_minute)
+    clean_actor = _normalize_actor(actor)
+    updated_at = _utc_iso(now)
+
+    allowed_tool_names = frozenset(registered_tools)
+    normalized_changes: list[ChannelToolChange] = []
+    seen_pairs: set[tuple[str, str, str]] = set()
+    for change in update.channel_tools:
+        if not isinstance(change, ChannelToolChange):
+            raise ChatSettingsValidationError(
+                "invalid_channel_tool",
+                "Channel tool toggle entry is invalid.",
+            )
+        norm_guild = _normalize_text_id(change.guild_id)
+        norm_channel = _normalize_text_id(change.channel_id)
+        if norm_guild is None or norm_channel is None:
+            raise ChatSettingsValidationError(
+                "invalid_channel_tool",
+                "Channel tool guild_id and channel_id must be non-empty.",
+            )
+        if not isinstance(change.tool_name, str) or change.tool_name not in allowed_tool_names:
+            raise ChatSettingsValidationError(
+                "unknown_tool",
+                "Unknown tool name.",
+            )
+        if not isinstance(change.enabled, bool):
+            raise ChatSettingsValidationError(
+                "invalid_channel_tool",
+                "Channel tool toggle value must be a boolean.",
+            )
+        key = (norm_guild, norm_channel, change.tool_name)
+        if key in seen_pairs:
+            raise ChatSettingsValidationError(
+                "duplicate_channel_tool",
+                "Duplicate channel tool toggle in update.",
+            )
+        seen_pairs.add(key)
+        normalized_changes.append(
+            ChannelToolChange(
+                guild_id=norm_guild,
+                channel_id=norm_channel,
+                tool_name=change.tool_name,
+                enabled=change.enabled,
+            )
+        )
+
+    with transaction(conn):
+        current = load_chat_settings_row(conn)
+        if current.revision != update.expected_revision:
+            raise ChatSettingsConflictError(
+                expected_revision=update.expected_revision,
+                actual_revision=current.revision,
+            )
+
+        validate_tools_context_budget(
+            context_tokens=current.context_tokens,
+            tool_output_bytes=tool_output_bytes,
+            tools_enabled=update.tools_enabled,
+        )
+
+        existing_states: dict[tuple[str, str, str], bool] = {}
+        for change in normalized_changes:
+            allowed = conn.execute(
+                "SELECT 1 FROM channel_allowlist WHERE guild_id = ? AND channel_id = ?",
+                (change.guild_id, change.channel_id),
+            ).fetchone()
+            if allowed is None:
+                raise ChatSettingsValidationError(
+                    "channel_not_allowed",
+                    "Channel tool toggles require an allowed channel.",
+                )
+            existing_row = conn.execute(
+                "SELECT 1 FROM channel_chat_tools "
+                "WHERE guild_id = ? AND channel_id = ? AND tool_name = ?",
+                (change.guild_id, change.channel_id, change.tool_name),
+            ).fetchone()
+            has_existing = existing_row is not None
+            existing_states[(change.guild_id, change.channel_id, change.tool_name)] = has_existing
+            if require_catalog_for_enable:
+                catalogued = conn.execute(
+                    "SELECT 1 FROM guild_channels WHERE guild_id = ? AND channel_id = ?",
+                    (change.guild_id, change.channel_id),
+                ).fetchone()
+                if catalogued is None:
+                    if change.enabled or not has_existing:
+                        raise ChatSettingsValidationError(
+                            "channel_not_catalogued",
+                            "Enabling a tool requires a catalogued channel.",
+                        )
+
+        cursor = conn.execute(
+            "UPDATE chat_settings "
+            "SET revision = revision + 1, "
+            "    tools_enabled = ?, "
+            "    tool_turn_timeout_s = ?, "
+            "    web_search_timeout_s = ?, "
+            "    tool_output_bytes = ?, "
+            "    web_search_max_results = ?, "
+            "    web_search_requests_per_minute = ?, "
+            "    updated_at = ? "
+            "WHERE id = ? AND revision = ?",
+            (
+                1 if update.tools_enabled else 0,
+                tool_turn_timeout_s,
+                web_search_timeout_s,
+                tool_output_bytes,
+                web_search_max_results,
+                web_search_rpm,
+                updated_at,
+                CHAT_SETTINGS_ROW_ID,
+                update.expected_revision,
+            ),
+        )
+        if cursor.rowcount == 0:
+            row = conn.execute(
+                "SELECT revision FROM chat_settings WHERE id = ?",
+                (CHAT_SETTINGS_ROW_ID,),
+            ).fetchone()
+            if row is None:
+                raise ChatSettingsMissingError()
+            raise ChatSettingsConflictError(
+                expected_revision=update.expected_revision,
+                actual_revision=int(row["revision"]),
+            )
+
+        toggled_audit: list[dict[str, Any]] = []
+        for change in normalized_changes:
+            was_enabled = existing_states[(change.guild_id, change.channel_id, change.tool_name)]
+            if change.enabled:
+                conn.execute(
+                    "INSERT OR IGNORE INTO channel_chat_tools (guild_id, channel_id, tool_name) "
+                    "VALUES (?, ?, ?)",
+                    (change.guild_id, change.channel_id, change.tool_name),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM channel_chat_tools "
+                    "WHERE guild_id = ? AND channel_id = ? AND tool_name = ?",
+                    (change.guild_id, change.channel_id, change.tool_name),
+                )
+            if was_enabled != change.enabled:
+                toggled_audit.append(
+                    {
+                        "after": change.enabled,
+                        "before": was_enabled,
+                        "channel_id": change.channel_id,
+                        "guild_id": change.guild_id,
+                        "tool_name": change.tool_name,
+                    }
+                )
+
+        updated_row = load_chat_settings_row(conn)
+        changed_fields: dict[str, dict[str, Any]] = {}
+        for field_name in (
+            "tools_enabled",
+            "tool_turn_timeout_s",
+            "web_search_timeout_s",
+            "tool_output_bytes",
+            "web_search_max_results",
+            "web_search_requests_per_minute",
+        ):
+            before_val = getattr(current, field_name)
+            after_val = getattr(updated_row, field_name)
+            if before_val != after_val:
+                changed_fields[field_name] = {"after": after_val, "before": before_val}
+
+        toggled_audit.sort(
+            key=lambda item: (item["guild_id"], item["channel_id"], item["tool_name"])
+        )
+        audit_change = {
+            "changed_fields": changed_fields,
+            "channel_tool_toggles": toggled_audit,
+            "revision": updated_row.revision,
+            "tool_output_bytes": updated_row.tool_output_bytes,
+            "tool_turn_timeout_s": updated_row.tool_turn_timeout_s,
+            "tools_enabled": updated_row.tools_enabled,
+            "web_search_max_results": updated_row.web_search_max_results,
+            "web_search_requests_per_minute": updated_row.web_search_requests_per_minute,
+            "web_search_timeout_s": updated_row.web_search_timeout_s,
+        }
+        conn.execute(
+            "INSERT INTO audit_log (at, actor, action, target, change_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                updated_at,
+                clean_actor,
+                "chat.tools.update",
+                "chat_settings",
+                json.dumps(audit_change, sort_keys=True),
+            ),
+        )
+        return updated_row
+
+
 def _load_card_snapshot_uncounted(
     conn: sqlite3.Connection,
     card_id: int,
 ) -> CharacterCardRecord | None:
     return load_character_card_record(conn, card_id, include_assignments=False)
+
+
+def _read_effective_channel_tools(
+    conn: sqlite3.Connection,
+    *,
+    norm_guild: str,
+    norm_channel: str,
+    norm_parent: str | None,
+    is_thread: bool,
+) -> tuple[tuple[str, ...], str | None]:
+    """Read effective tool opt-ins inside an active transaction.
+
+    Threads inherit tool policy only from an allowed parent channel.
+    """
+    if is_thread:
+        assert norm_parent is not None
+        parent_allowed = conn.execute(
+            "SELECT 1 FROM channel_allowlist WHERE guild_id = ? AND channel_id = ?",
+            (norm_guild, norm_parent),
+        ).fetchone()
+        if parent_allowed is None:
+            return (), None
+        policy_channel_id = norm_parent
+    else:
+        policy_channel_id = norm_channel
+
+    rows = conn.execute(
+        "SELECT tool_name FROM channel_chat_tools "
+        "WHERE guild_id = ? AND channel_id = ? "
+        "ORDER BY tool_name",
+        (norm_guild, policy_channel_id),
+    ).fetchall()
+    return tuple(str(r["tool_name"]) for r in rows), policy_channel_id
 
 
 def capture_mention_snapshot(
@@ -1693,7 +2248,7 @@ def capture_mention_snapshot(
     channel_id: int | str | None,
     parent_id: int | str | None = None,
 ) -> MentionSnapshot | None:
-    """Read eligibility, settings, applicable override, and selected card in one deferred snapshot.
+    """Read eligibility, settings, applicable override, selected card, and effective tools in one deferred snapshot.
 
     Checks allowlist eligibility first inside the deferred transaction. Returns ``None``
     when the channel/thread is not eligible. Ends the read transaction before returning.
@@ -1732,9 +2287,78 @@ def capture_mention_snapshot(
             if selected_card_id is not None
             else None
         )
+        if settings.tools_enabled:
+            enabled_tools, policy_channel_id = _read_effective_channel_tools(
+                conn,
+                norm_guild=norm_guild,
+                norm_channel=norm_channel,
+                norm_parent=norm_parent,
+                is_thread=is_thread,
+            )
+        else:
+            enabled_tools, policy_channel_id = (), None
         return MentionSnapshot(
             settings=settings,
             override=override,
             card=card,
             is_thread=is_thread,
+            enabled_tools=enabled_tools,
+            tool_policy_channel_id=policy_channel_id,
         )
+
+
+def check_tool_turn_freshness(
+    conn: sqlite3.Connection,
+    *,
+    expected_revision: int,
+    guild_id: int | str | None,
+    channel_id: int | str | None,
+    parent_id: int | str | None = None,
+    required_tools: Collection[str] = (),
+) -> bool:
+    """Verify revision, enabled chat, master tool switch, channel eligibility, and tool opt-ins.
+
+    Runs in one short deferred read transaction and releases it before returning.
+    """
+    norm_guild = _normalize_text_id(guild_id)
+    norm_channel = _normalize_text_id(channel_id)
+    norm_parent = _normalize_text_id(parent_id)
+    if norm_guild is None or norm_channel is None:
+        return False
+
+    is_thread = norm_parent is not None and norm_parent != norm_channel
+    required = frozenset(required_tools)
+
+    try:
+        with read_transaction(conn):
+            row = conn.execute(
+                "SELECT revision, enabled, tools_enabled FROM chat_settings WHERE id = ?",
+                (CHAT_SETTINGS_ROW_ID,),
+            ).fetchone()
+            if row is None:
+                return False
+            if int(row["revision"]) != expected_revision:
+                return False
+            if not bool(row["enabled"]) or not bool(row["tools_enabled"]):
+                return False
+            if not channel_allowed(
+                conn,
+                guild_id=norm_guild,
+                channel_id=norm_channel,
+                parent_id=norm_parent,
+            ):
+                return False
+            enabled_tools, policy_channel_id = _read_effective_channel_tools(
+                conn,
+                norm_guild=norm_guild,
+                norm_channel=norm_channel,
+                norm_parent=norm_parent,
+                is_thread=is_thread,
+            )
+            if policy_channel_id is None:
+                return False
+            if required and not required.issubset(enabled_tools):
+                return False
+            return True
+    except sqlite3.Error:
+        return False

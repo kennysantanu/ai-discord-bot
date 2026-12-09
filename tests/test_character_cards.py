@@ -71,7 +71,7 @@ from aibot.core.character_cards import (
     update_character_card,
 )
 from aibot.core.db import connect, transaction
-from aibot.core.migrate import current_version, default_migrations_dir, migrate
+from aibot.core.migrate import current_version, default_migrations_dir, latest_migration_version, migrate
 
 
 def _png_chunk(chunk_type: bytes, data: bytes, *, crc_override: int | None = None) -> bytes:
@@ -1852,9 +1852,10 @@ class TestCharacterCardsMigration(unittest.TestCase):
     def test_migration_from_empty_db_creates_table_constraints_and_checksum(self) -> None:
         conn = connect(self.tmp / "empty.db")
         try:
+            latest = latest_migration_version()
             applied = migrate(conn)
-            self.assertEqual(applied, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
-            self.assertEqual(current_version(conn), 10)
+            self.assertEqual(applied, list(range(1, latest + 1)))
+            self.assertEqual(current_version(conn), latest)
 
             cols = [
                 (str(r["name"]), str(r["type"]), int(r["notnull"]), int(r["pk"]))
@@ -1918,8 +1919,9 @@ class TestCharacterCardsMigration(unittest.TestCase):
                     "UPDATE chat_settings SET fallback_reply = 'custom-fallback', revision = 3 WHERE id = 1"
                 )
 
-            self.assertEqual(migrate(conn), [7, 8, 9, 10])
-            self.assertEqual(current_version(conn), 10)
+            latest = latest_migration_version()
+            self.assertEqual(migrate(conn), list(range(7, latest + 1)))
+            self.assertEqual(current_version(conn), latest)
 
             seed = get_character_card_by_catalog_key(conn, BUILTIN_DEFAULT_CATALOG_KEY)
             assert seed is not None
@@ -1940,13 +1942,13 @@ class TestCharacterCardsMigration(unittest.TestCase):
             self.assertIn("context_tokens", cs_cols)
             self.assertIn("context_messages", cs_cols)
 
-            # New table is ready for imports and all 10 migration checksums are recorded.
+            # New table is ready for imports and all packaged migration checksums are recorded.
             res = import_character_card(conn, _json_bytes(_v1_card(name="Post-Upgrade Card")))
             self.assertFalse(res.duplicate)
             checksum_count = conn.execute(
                 "SELECT COUNT(*) FROM schema_migrations WHERE length(checksum) = 64"
             ).fetchone()[0]
-            self.assertEqual(checksum_count, 10)
+            self.assertEqual(checksum_count, latest)
         finally:
             conn.close()
 
@@ -2085,9 +2087,10 @@ class TestCharacterCardsMigration(unittest.TestCase):
             original_id = imported.card_id
             original_hash = imported.import_hash
 
-            # Upgrade from an earlier schema to latest schema (migrations 8, 9, and 10).
-            self.assertEqual(migrate(conn), [8, 9, 10])
-            self.assertEqual(current_version(conn), 10)
+            # Upgrade from an earlier schema to latest schema.
+            latest = latest_migration_version()
+            self.assertEqual(migrate(conn), list(range(8, latest + 1)))
+            self.assertEqual(current_version(conn), latest)
 
             with transaction(conn):
                 conn.execute(
