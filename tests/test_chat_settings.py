@@ -141,7 +141,7 @@ class TestChatSettingsStorage(unittest.TestCase):
             self.assertIsNone(seeded.base_url)
             self.assertIsNone(seeded.model)
             self.assertIsNone(seeded.api_key_ciphertext)
-            self.assertEqual(seeded.context_messages, 0)
+            self.assertEqual(seeded.context_messages, 10)
         finally:
             uconn.close()
 
@@ -668,7 +668,7 @@ class TestChatSettingsStorage(unittest.TestCase):
         row = load_chat_settings_row(self.conn)
         self.assertEqual(row.default_character_id, seed.id)
         self.assertEqual(row.context_tokens, DEFAULT_CONTEXT_TOKENS)
-        self.assertEqual(row.context_messages, 0)
+        self.assertEqual(row.context_messages, 10)
 
         card_a = self._import_card("Archivist")
         card_b = self._import_card("Navigator")
@@ -729,7 +729,7 @@ class TestChatSettingsStorage(unittest.TestCase):
         self.assertEqual(
             change,
             {
-                "context_messages": 0,
+                "context_messages": 10,
                 "context_tokens": MIN_CONTEXT_TOKENS,
                 "default_character_id": card_a,
                 "override_count": 2,
@@ -832,40 +832,42 @@ class TestChatSettingsStorage(unittest.TestCase):
             load_runtime_chat_settings,
         )
 
+        self.assertEqual(DEFAULT_CONTEXT_MESSAGES, 10)
+        self.assertEqual((MIN_CONTEXT_MESSAGES, MAX_CONTEXT_MESSAGES), (0, 25))
         initial = load_chat_settings_row(self.conn)
         self.assertEqual(initial.context_messages, DEFAULT_CONTEXT_MESSAGES)
         self.assertEqual(
             load_chat_settings_view(self.conn, key_file=None).context_messages,
-            0,
+            10,
         )
         self.assertEqual(
             load_runtime_chat_settings(self.conn, key_file=None).context_messages,
-            0,
+            10,
         )
 
-        # Explicit opt-in to 10 bumps revision and writes audit.
-        opted_in = update_chat_profiles(
+        # Changing the count bumps revision and writes audit.
+        updated = update_chat_profiles(
             self.conn,
             ChatProfilesUpdate(
                 expected_revision=0,
                 default_character_id=None,
                 context_tokens=DEFAULT_CONTEXT_TOKENS,
-                context_messages=10,
+                context_messages=5,
             ),
             actor="panel-admin",
         )
-        self.assertEqual(opted_in.revision, 1)
-        self.assertEqual(opted_in.context_messages, 10)
+        self.assertEqual(updated.revision, 1)
+        self.assertEqual(updated.context_messages, 5)
         self.assertEqual(
             load_chat_settings_view(self.conn, key_file=None).context_messages,
-            10,
+            5,
         )
 
         audit = self.conn.execute(
             "SELECT change_json FROM audit_log WHERE action = 'chat.profiles.update' ORDER BY id DESC LIMIT 1"
         ).fetchone()
         assert audit is not None
-        self.assertEqual(json.loads(audit["change_json"])["context_messages"], 10)
+        self.assertEqual(json.loads(audit["change_json"])["context_messages"], 5)
 
         # Boundary 25 and 0 accepted.
         at_max = update_chat_profiles(

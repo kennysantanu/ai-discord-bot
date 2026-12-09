@@ -1916,7 +1916,8 @@ class TestCharacterCardsMigration(unittest.TestCase):
 
             with transaction(conn):
                 conn.execute(
-                    "UPDATE chat_settings SET fallback_reply = 'custom-fallback', revision = 3 WHERE id = 1"
+                    "UPDATE chat_settings SET fallback_reply = 'custom-fallback', revision = 3, "
+                    "updated_at = '2026-12-07T00:00:00+00:00' WHERE id = 1"
                 )
 
             latest = latest_migration_version()

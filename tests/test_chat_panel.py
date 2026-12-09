@@ -508,6 +508,7 @@ class TestChatPanel(_ChatPanelFixture):
             return Response()
 
         self.app.state.chat_provider = ChatProvider(self.config)
+        self.conn.execute("UPDATE chat_settings SET context_messages = 0 WHERE id = 1")
         self.conn.execute("INSERT INTO channel_allowlist VALUES ('7','10','now','test')")
         bot = AIBot(self.config, self.conn, manifests=())
         bot._connection.user = SimpleNamespace(id=99)
@@ -602,7 +603,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertIn("Default assistant", page.text)
         self.assertIn("Model context size", page.text)
         self.assertIn("estimate", page.text.lower())
-        default_usable = estimate_usable_content_bytes(4096)
+        default_usable = estimate_usable_content_bytes(4096, context_messages=10)
         self.assertLess(default_usable, effective_content_byte_ceiling(4096))
         self.assertIn(f"up to {default_usable:,} ASCII characters", page.text)
         self.assertNotIn(f"up to {effective_content_byte_ceiling(4096):,} ASCII characters", page.text)
@@ -703,7 +704,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertEqual(reloaded.status_code, 200)
         self.assertIn('data-effective-selection="10">Navigator<', reloaded.text)
         self.assertIn('data-effective-selection="20">Stock assistant<', reloaded.text)
-        saved_usable = estimate_usable_content_bytes(8192, char_name="Archivist")
+        saved_usable = estimate_usable_content_bytes(8192, char_name="Archivist", context_messages=0)
         self.assertIn(f"up to {saved_usable:,} ASCII characters", reloaded.text)
 
         # Numeric seed saves succeed for both global default and channel override.
@@ -890,16 +891,14 @@ class TestChatPanel(_ChatPanelFixture):
         finally:
             bot_conn.close()
 
-    async def test_recent_channel_context_control_copy_opt_in_and_zero_probes(self):
+    async def test_recent_channel_context_control_default_save_and_zero_probes(self):
         page = await self.client.get("/chat")
         self.assertEqual(page.status_code, 200)
         text = " ".join(page.text.split())
         self.assertIn("Recent channel context", text)
-        self.assertIn('name="context_messages"', page.text)
-        self.assertIn('min="0"', page.text)
-        self.assertIn('max="25"', page.text)
-        self.assertIn('value="0"', page.text)
-        self.assertIn("10 is a typical value", text)
+        context = next(c for c in _parse_chat_page(page.text).controls if c.get("name") == "context_messages")
+        self.assertEqual((context["min"], context["max"], context["value"]), ("0", "25", "10"))
+        self.assertIn("default 10", text)
         self.assertIn("recent messages from the same allowed channel or thread to the configured provider", text)
         self.assertIn("people who have never mentioned the bot", text)
         self.assertIn("bot keeps no transcript", text)
@@ -907,7 +906,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertIn("Message Content", text)
         self.assertIn("Read Message History", text)
 
-        # Explicit positive save opts in with revision CAS, audit, and zero probes.
+        # An explicit 0 turns off context and is saved with a revision and audit entry.
         saved = await self.client.post(
             "/chat/profiles",
             data={
@@ -915,7 +914,7 @@ class TestChatPanel(_ChatPanelFixture):
                 "revision": "0",
                 "default_character_id": "",
                 "context_tokens": "4096",
-                "context_messages": "10",
+                "context_messages": "0",
             },
         )
         self.assertEqual(saved.status_code, 303, saved.text)
@@ -923,16 +922,17 @@ class TestChatPanel(_ChatPanelFixture):
 
         row = load_chat_settings_row(self.conn)
         self.assertEqual(row.revision, 1)
-        self.assertEqual(row.context_messages, 10)
+        self.assertEqual(row.context_messages, 0)
         audit = self.conn.execute(
             "SELECT change_json FROM audit_log WHERE action = 'chat.profiles.update' ORDER BY id DESC LIMIT 1"
         ).fetchone()
         assert audit is not None
-        self.assertEqual(json.loads(audit["change_json"])["context_messages"], 10)
+        self.assertEqual(json.loads(audit["change_json"])["context_messages"], 0)
 
         reloaded = await self.client.get("/chat")
         self.assertEqual(reloaded.status_code, 200)
-        self.assertIn('value="10"', reloaded.text)
+        context = next(c for c in _parse_chat_page(reloaded.text).controls if c.get("name") == "context_messages")
+        self.assertEqual(context["value"], "0")
         self.assertNotIn("arky", reloaded.text.lower())
 
         # Out-of-range values rejected with 400 and zero probes.
@@ -948,7 +948,7 @@ class TestChatPanel(_ChatPanelFixture):
                 },
             )
             self.assertEqual(r.status_code, 400, bad)
-        self.assertEqual(load_chat_settings_row(self.conn).context_messages, 10)
+        self.assertEqual(load_chat_settings_row(self.conn).context_messages, 0)
         self.provider.probe.assert_not_awaited()
 
     async def test_panel_driven_import_assignment_and_mention_activates_lore_with_fake_upstream(self):
@@ -1396,6 +1396,7 @@ class TestChatPanel(_ChatPanelFixture):
         from aibot.core.db import connect
         from tests.test_chat_listener import message
 
+        self.conn.execute("UPDATE chat_settings SET context_messages = 0 WHERE id = 1")
         self._seed_guild_catalog_and_allow("10", "general")
         seed = get_character_card_by_catalog_key(self.conn, BUILTIN_DEFAULT_CATALOG_KEY)
         assert seed is not None

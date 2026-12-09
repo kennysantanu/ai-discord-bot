@@ -44,6 +44,10 @@ class TestMigrate(unittest.TestCase):
         applied = migrate(self.conn)
         self.assertEqual(applied, expected_range)
         self.assertEqual(current_version(self.conn), latest)
+        chat_settings = self.conn.execute(
+            "SELECT context_messages, revision FROM chat_settings WHERE id = 1"
+        ).fetchone()
+        self.assertEqual(dict(chat_settings), {"context_messages": 10, "revision": 0})
 
         tables = {
             row["name"]
@@ -84,11 +88,17 @@ class TestMigrate(unittest.TestCase):
         self.assertIn("idx_persona_history_at", indexes)
         self.assertIn("idx_login_failures_at", indexes)
 
-        # Running a second time returns [] and does not modify history.
+        # An already recorded migration is skipped even if its predicate matches again.
+        with transaction(self.conn):
+            self.conn.execute("UPDATE chat_settings SET context_messages = 0 WHERE id = 1")
         before = self.conn.execute("SELECT * FROM schema_migrations").fetchall()
         self.assertEqual(migrate(self.conn), [])
         after = self.conn.execute("SELECT * FROM schema_migrations").fetchall()
         self.assertEqual([dict(r) for r in before], [dict(r) for r in after])
+        self.assertEqual(
+            self.conn.execute("SELECT context_messages FROM chat_settings WHERE id = 1").fetchone()[0],
+            0,
+        )
 
     def test_checksum_change_raises_migration_error(self) -> None:
         mig_dir = _copy_packaged_migrations(self.tmp / "migrations")
@@ -271,7 +281,8 @@ class TestMigrate(unittest.TestCase):
             with transaction(uconn):
                 uconn.execute(
                     "UPDATE chat_settings SET enabled = 1, fallback_reply = 'keep', "
-                    "base_url = 'https://provider.example/v1', model = 'm1', revision = 4 WHERE id = 1"
+                    "base_url = 'https://provider.example/v1', model = 'm1', revision = 4, "
+                    "updated_at = '2026-12-07T00:00:00+00:00' WHERE id = 1"
                 )
                 uconn.execute(
                     "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
@@ -369,9 +380,9 @@ class TestMigrate(unittest.TestCase):
                     "context_tokens = 8192, revision = 7 WHERE id = 1"
                 )
 
-            latest = latest_migration_version()
-            self.assertEqual(migrate(uconn), list(range(9, latest + 1)))
-            self.assertEqual(current_version(uconn), latest)
+            mig_010_dir = self._copy_migrations_up_to(self.tmp / "mig_010", 10)
+            self.assertEqual(migrate(uconn, mig_010_dir), [9, 10])
+            self.assertEqual(current_version(uconn), 10)
 
             seed_row = uconn.execute(
                 "SELECT id FROM character_cards WHERE import_hash = 'builtin:default'"
@@ -419,6 +430,47 @@ class TestMigrate(unittest.TestCase):
                 if prefix <= max_version:
                     shutil.copy2(entry, dest / entry.name)
         return dest
+
+    def test_migration_012_updates_untouched_version_10_seed(self) -> None:
+        mig_010 = self._copy_migrations_up_to(self.tmp / "mig_010", 10)
+        mig_012 = self._copy_migrations_up_to(self.tmp / "mig_012", 12)
+        self.assertEqual(migrate(self.conn, mig_010), list(range(1, 11)))
+
+        before = dict(self.conn.execute("SELECT * FROM chat_settings WHERE id = 1").fetchone())
+        self.assertEqual(before["context_messages"], 0)
+        self.assertEqual(before["updated_at"], "1970-01-01T00:00:00+00:00")
+        self.assertEqual(before["revision"], 0)
+
+        self.assertEqual(migrate(self.conn, mig_012), [11, 12])
+        self.assertEqual(current_version(self.conn), 12)
+        after = self.conn.execute("SELECT * FROM chat_settings WHERE id = 1").fetchone()
+        self.assertEqual({column: after[column] for column in before}, dict(before, context_messages=10))
+
+    def test_migration_012_preserves_saved_and_nonzero_context(self) -> None:
+        mig_010 = self._copy_migrations_up_to(self.tmp / "mig_010", 10)
+        mig_012 = self._copy_migrations_up_to(self.tmp / "mig_012", 12)
+        epoch = "1970-01-01T00:00:00+00:00"
+        saved_at = "2026-12-07T00:00:00+00:00"
+        cases = ((0, saved_at, 4), (0, saved_at, 0), (7, epoch, 0), (0, epoch, 4))
+        for context_messages, updated_at, revision in cases:
+            with self.subTest(context_messages=context_messages, updated_at=updated_at, revision=revision):
+                conn = connect(self.tmp / f"context_{context_messages}_{updated_at[:4]}_{revision}.db")
+                try:
+                    self.assertEqual(migrate(conn, mig_010), list(range(1, 11)))
+                    with transaction(conn):
+                        conn.execute(
+                            "UPDATE chat_settings SET context_messages = ?, updated_at = ?, "
+                            "revision = ?, enabled = 1, fallback_reply = 'keep', "
+                            "base_url = 'https://provider.example/v1', model = 'keep-model', "
+                            "api_key_ciphertext = 'keep-ciphertext' WHERE id = 1",
+                            (context_messages, updated_at, revision),
+                        )
+                    before = dict(conn.execute("SELECT * FROM chat_settings WHERE id = 1").fetchone())
+                    self.assertEqual(migrate(conn, mig_012), [11, 12])
+                    after = conn.execute("SELECT * FROM chat_settings WHERE id = 1").fetchone()
+                    self.assertEqual({column: after[column] for column in before}, before)
+                finally:
+                    conn.close()
 
     def test_migration_010_fresh_and_upgrade_009_null_and_numeric_defaults(self) -> None:
         from datetime import datetime
@@ -482,6 +534,7 @@ class TestMigrate(unittest.TestCase):
 
         # 2. Populated 009 upgrade with NULL global default + explicit NULL and numeric overrides.
         mig_009_dir = self._copy_migrations_up_to(self.tmp / "mig_009", 9)
+        mig_010_dir = self._copy_migrations_up_to(self.tmp / "mig_010", 10)
         null_conn = connect(self.tmp / "upgrade_009_null.db")
         try:
             self.assertEqual(migrate(null_conn, mig_009_dir), [1, 2, 3, 4, 5, 6, 7, 8, 9])
@@ -513,8 +566,8 @@ class TestMigrate(unittest.TestCase):
                 null_conn.execute("SELECT * FROM character_cards WHERE id = ?", (imp.card_id,)).fetchone()
             )
 
-            self.assertEqual(migrate(null_conn), list(range(10, latest + 1)))
-            self.assertEqual(current_version(null_conn), latest)
+            self.assertEqual(migrate(null_conn, mig_010_dir), [10])
+            self.assertEqual(current_version(null_conn), 10)
             self.assertEqual(null_conn.execute("PRAGMA foreign_key_check").fetchall(), [])
 
             seed = get_character_card_by_catalog_key(null_conn, BUILTIN_DEFAULT_CATALOG_KEY)
@@ -575,7 +628,7 @@ class TestMigrate(unittest.TestCase):
                     "VALUES ('7', '10', NULL)"
                 )
 
-            self.assertEqual(migrate(num_conn), list(range(10, latest + 1)))
+            self.assertEqual(migrate(num_conn, mig_010_dir), [10])
             self.assertEqual(num_conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             seed = get_character_card_by_catalog_key(num_conn, BUILTIN_DEFAULT_CATALOG_KEY)
             assert seed is not None
@@ -607,10 +660,11 @@ class TestMigrate(unittest.TestCase):
             is_factory_prompt_definition,
             resolve_profile,
         )
-        from aibot.core.chat_settings import load_chat_settings_row
+        from aibot.core.chat_settings import ChatSettingsRow
         from aibot.core.db import read_transaction
 
         mig_009_dir = self._copy_migrations_up_to(self.tmp / "mig_009_reader", 9)
+        mig_010_dir = self._copy_migrations_up_to(self.tmp / "mig_010_reader", 10)
         db_path = self.tmp / "reader_compat.db"
         reader_conn = connect(db_path)
         writer_conn = connect(db_path)
@@ -624,9 +678,8 @@ class TestMigrate(unittest.TestCase):
             # Touch reader_conn on 009 before migration 010 runs on writer_conn.
             self.assertEqual(current_version(reader_conn), 9)
 
-            latest = latest_migration_version()
-            self.assertEqual(migrate(writer_conn), list(range(10, latest + 1)))
-            self.assertEqual(current_version(writer_conn), latest)
+            self.assertEqual(migrate(writer_conn, mig_010_dir), [10])
+            self.assertEqual(current_version(writer_conn), 10)
 
             # Start a fresh read on the original 009 reader connection using the exact pre-010 query.
             def _old_bot_query(conn: sqlite3.Connection, card_id: int) -> CharacterCardRecord:
@@ -652,7 +705,13 @@ class TestMigrate(unittest.TestCase):
                 )
 
             with read_transaction(reader_conn):
-                settings = load_chat_settings_row(reader_conn)
+                row = reader_conn.execute(
+                    "SELECT revision, enabled, fallback_reply, base_url, model, "
+                    "api_key_ciphertext, updated_at, default_character_id, context_tokens, context_messages "
+                    "FROM chat_settings WHERE id = 1"
+                ).fetchone()
+                assert row is not None
+                settings = ChatSettingsRow(**dict(row, enabled=bool(row["enabled"])))
                 assert settings.default_character_id is not None
                 seed_card = _old_bot_query(reader_conn, settings.default_character_id)
                 import_card = _old_bot_query(reader_conn, imp.card_id)

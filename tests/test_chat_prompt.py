@@ -735,6 +735,7 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
                         user_text=text,
                         author_name="Alice",
                         context_tokens=ctx,
+                        context_messages=0,
                     )
                     self.assertEqual(
                         msgs,
@@ -761,6 +762,7 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
             user_text="  Check the archive for {{char}} please.  ",
             author_name="  Ali\nce\u2028\u200b  ",
             context_tokens=DEFAULT_CONTEXT_TOKENS,
+            context_messages=0,
         )
 
         expected_system = (
@@ -823,6 +825,7 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
             user_text="Check {{USER}} and {{Char}}.",
             author_name=author_name,
             context_tokens=DEFAULT_CONTEXT_TOKENS,
+            context_messages=0,
         )
         expected_system = (
             f"{CARD_APPLICATION_INSTRUCTION}\n\n"
@@ -922,7 +925,7 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
         for ctx in (MIN_CONTEXT_TOKENS, DEFAULT_CONTEXT_TOKENS, 13336, MAX_CONTEXT_TOKENS):
             for name in (None, "Archivist", "🦊" * 64):
                 with self.subTest(context_tokens=ctx, char_name=name):
-                    usable = estimate_usable_content_bytes(ctx, char_name=name)
+                    usable = estimate_usable_content_bytes(ctx, char_name=name, context_messages=0)
                     mandatory = _build_mandatory_system_text(sanitize_char_name(name))
                     self.assertLess(usable, effective_content_byte_ceiling(ctx))
                     self.assertTrue(fits_two_message_budget(mandatory, "a" * usable, ctx))
@@ -947,6 +950,7 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
             user_text=odd_user,
             author_name="Alex",
             context_tokens=MIN_CONTEXT_TOKENS,
+            context_messages=0,
         )
         s_bytes = assembled.system_bytes
         u_bytes = assembled.user_bytes
@@ -976,6 +980,7 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
             user_text="hello",
             author_name="Alex",
             context_tokens=MIN_CONTEXT_TOKENS,
+            context_messages=0,
         )
         sys_text = assembled.messages[0].content
         self.assertIn("System guidance:\n" + "M" * 600, sys_text)
@@ -1007,6 +1012,7 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
             profile=tight_profile,
             user_text=user_msg,
             context_tokens=MIN_CONTEXT_TOKENS,
+            context_messages=0,
         )
         self.assertNotIn("Scenario:", tight_res.messages[0].content)
         self.assertEqual(tight_res.omitted_fields, ("scenario",))
@@ -1037,6 +1043,7 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
             user_text=odd_user,
             author_name=long_emoji_user,
             context_tokens=MIN_CONTEXT_TOKENS,
+            context_messages=0,
         )
         limit_2048 = _system_byte_limit(utf8_byte_length(odd_user), MIN_CONTEXT_TOKENS)
         expected_emojis_2048 = (limit_2048 - base_bytes - utf8_byte_length("Desc ")) // 4
@@ -1081,6 +1088,7 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
             user_text=odd_user,
             author_name=long_emoji_user,
             context_tokens=MAX_CONTEXT_TOKENS,
+            context_messages=0,
         )
         limit_max = _system_byte_limit(utf8_byte_length(odd_user), MAX_CONTEXT_TOKENS)
         self.assertEqual(limit_max, MAX_MESSAGE_BYTES - utf8_byte_length(odd_user))
@@ -1130,6 +1138,7 @@ class TestSnapshotsAndAllocator(unittest.TestCase):
                     user_text=cjk_user,
                     author_name="ユーザー🌸",
                     context_tokens=ctx,
+                    context_messages=0,
                 )
                 sys_text = assembled.messages[0].content
                 usr_text = assembled.messages[1].content
@@ -1469,7 +1478,7 @@ class TestChannelContextTranscriptAndBudgets(unittest.TestCase):
             },
         )
 
-    def test_zero_setting_matches_default_snapshots_for_builtin_and_card_even_if_records_passed(self) -> None:
+    def test_zero_setting_ignores_history_for_builtin_and_card(self) -> None:
         sample_history = (TranscriptRecord(source="member", speaker="Bob", text="ignored"),)
 
         builtin = ResolvedProfile(is_builtin=True)
@@ -1491,13 +1500,14 @@ class TestChannelContextTranscriptAndBudgets(unittest.TestCase):
 
         card = _make_card_record()
         card_profile = ResolvedProfile(is_builtin=False, card=card, card_id=card.id, source="default")
-        bounded_context_messages = build_messages(
+        without_history = build_messages(
             profile=card_profile,
             user_text="  Check the archive for {{char}} please.  ",
             author_name="  Ali\nce\u2028\u200b  ",
             context_tokens=DEFAULT_CONTEXT_TOKENS,
+            context_messages=0,
         )
-        zero_context_messages = build_messages(
+        with_history = build_messages(
             profile=card_profile,
             user_text="  Check the archive for {{char}} please.  ",
             author_name="  Ali\nce\u2028\u200b  ",
@@ -1505,7 +1515,7 @@ class TestChannelContextTranscriptAndBudgets(unittest.TestCase):
             context_messages=0,
             history_records=sample_history,
         )
-        self.assertEqual(zero_context_messages, bounded_context_messages)
+        self.assertEqual(with_history, without_history)
 
     def test_available_and_unavailable_states_section_order_and_prefix_rules(self) -> None:
         card = _make_card_record()
@@ -2660,6 +2670,7 @@ class TestEmbeddedLoreActivation(unittest.TestCase):
             user_text="vault {{char}}",
             author_name="{{char}}",
             context_tokens=MIN_CONTEXT_TOKENS,
+            context_messages=0,
         )
         self.assertEqual(short_res.admitted_lore, 2)
         self.assertIn("Hello {{char}} {{original}}", short_res.messages[0].content)
@@ -2674,6 +2685,7 @@ class TestEmbeddedLoreActivation(unittest.TestCase):
             user_text="vault",
             author_name=long_emoji_user,
             context_tokens=MIN_CONTEXT_TOKENS,
+            context_messages=0,
         )
         self.assertEqual(long_res.admitted_lore, 1)
         self.assertEqual(long_res.skipped_lore, 1)

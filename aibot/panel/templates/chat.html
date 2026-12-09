@@ -179,7 +179,7 @@
           required
           aria-describedby="context-messages-help"
         >
-        <p id="context-messages-help" class="help">Integer from {{ profiles.min_context_messages }} to {{ profiles.max_context_messages }} (default {{ profiles.default_context_messages }}; 10 is a typical value). With a count above 0, accepted mentions can send recent messages from the same allowed channel or thread to the configured provider. This can include people who have never mentioned the bot. The bot keeps no transcript. The provider's retention policy applies. The Discord app needs Message Content access and the bot needs Read Message History in that channel. Set the count to 0 to turn off recent channel context.</p>
+        <p id="context-messages-help" class="help">Integer from {{ profiles.min_context_messages }} to {{ profiles.max_context_messages }} (default {{ profiles.default_context_messages }}). With a count above 0, accepted mentions can send recent messages from the same allowed channel or thread to the configured provider. This can include people who have never mentioned the bot. The bot keeps no transcript. The provider's retention policy applies. The Discord app needs Message Content access and the bot needs Read Message History in that channel. Set the count to 0 to turn off recent channel context.</p>
       </div>
 
       <div class="chat-channel-assignments" data-chat-channel-assignments>
