@@ -90,7 +90,7 @@ class _ShellHTMLInspector(HTMLParser):
         self.has_skip_link = False
         self.has_main = False
         self.app_js_deferred = False
-        self.has_inline_script = False
+        self.inline_script_count = 0
         self.nav_hrefs: list[str] = []
         self.active_nav_hrefs: list[str] = []
         self.td_data_labels: list[str | None] = []
@@ -130,7 +130,7 @@ class _ShellHTMLInspector(HTMLParser):
             if attr_map.get("src") == "/static/app.js" and "defer" in attr_map:
                 self.app_js_deferred = True
             elif not attr_map.get("src"):
-                self.has_inline_script = True
+                self.inline_script_count += 1
         elif tag == "nav" and "sidebar-nav" in classes:
             self._in_sidebar_nav = True
         elif tag == "a" and self._in_sidebar_nav:
@@ -234,8 +234,8 @@ class TestPanelApp(unittest.TestCase):
         pw = self.password if password is None else password
         resp = c.post("/login", data={"password": pw}, follow_redirects=False)
         self.assertEqual(resp.status_code, 303, msg=resp.text)
-        self.assertEqual(resp.headers["location"], "/")
-        page = c.get("/")
+        self.assertEqual(resp.headers["location"], "/?notice=signed-in")
+        page = c.get(resp.headers["location"])
         self.assertEqual(page.status_code, 200)
         return _extract_csrf(page.text)
 
@@ -421,7 +421,7 @@ class TestPanelApp(unittest.TestCase):
         # A correct password is NEVER refused because of failure volume (no 429).
         ok = self.client.post("/login", data={"password": self.password}, follow_redirects=False)
         self.assertEqual(ok.status_code, 303)
-        self.assertEqual(ok.headers["location"], "/")
+        self.assertEqual(ok.headers["location"], "/?notice=signed-in")
         self.assertEqual(self.sleeps[-1], 4.0)
         set_cookie = ok.headers.get("set-cookie", "")
         self.assertIn(f"{SESSION_COOKIE_NAME}=", set_cookie)
@@ -645,7 +645,7 @@ class TestPanelApp(unittest.TestCase):
         # Logout revokes session.
         out = self.client.post("/logout", data={"csrf_token": csrf}, follow_redirects=False)
         self.assertEqual(out.status_code, 303)
-        self.assertEqual(out.headers["location"], "/login")
+        self.assertEqual(out.headers["location"], "/login?notice=signed-out")
         self.assertEqual(self.client.get("/api/status").status_code, 401)
 
         # Re-login and go idle for 2h + 1s -> idle timeout expires session.
@@ -1839,7 +1839,7 @@ class TestPanelApp(unittest.TestCase):
         self.assertIn("duration_ms", http_logs[-1])
 
     def test_shell_sidebar_active_links_table_labels_and_deferred_js(self) -> None:
-        # Unauthenticated login page has no sidebar, no inline script, deferred app.js, skip link, and no-js class.
+        # The login page loads the deferred script without an inline bootstrap.
         login_page = self.client.get("/login")
         self.assertEqual(login_page.status_code, 200)
         login_dom = _inspect_html(login_page.text)
@@ -1849,14 +1849,12 @@ class TestPanelApp(unittest.TestCase):
         self.assertTrue(login_dom.has_skip_link)
         self.assertTrue(login_dom.has_main)
         self.assertTrue(login_dom.app_js_deferred)
-        self.assertFalse(login_dom.has_inline_script)
-        self.assertIn("no-js", login_dom.html_classes)
+        self.assertEqual(login_dom.inline_script_count, 0)
+        self.assertNotIn("no-js", login_dom.html_classes)
 
-        # app.js owns the no-js -> js transition, sidebar close control, and inert toggling.
+        # The deferred script still owns the sidebar close control and inert toggling.
         app_js = self.client.get("/static/app.js")
         self.assertEqual(app_js.status_code, 200)
-        self.assertIn('classList.add("js")', app_js.text)
-        self.assertIn('classList.remove("no-js")', app_js.text)
         self.assertIn(".sidebar-close", app_js.text)
         self.assertIn("inert", app_js.text)
 
@@ -1899,14 +1897,14 @@ class TestPanelApp(unittest.TestCase):
                 resp = self.client.get(path)
                 self.assertEqual(resp.status_code, 200)
                 dom = _inspect_html(resp.text)
-                self.assertIn("no-js", dom.html_classes)
+                self.assertNotIn("no-js", dom.html_classes)
                 self.assertTrue(dom.has_sidebar)
                 self.assertTrue(dom.has_sidebar_close)
                 self.assertTrue(dom.has_menu_toggle)
                 self.assertTrue(dom.has_skip_link)
                 self.assertTrue(dom.has_main)
                 self.assertTrue(dom.app_js_deferred)
-                self.assertFalse(dom.has_inline_script)
+                self.assertEqual(dom.inline_script_count, 0)
                 self.assertEqual(
                     dom.nav_hrefs,
                     [
@@ -1975,7 +1973,7 @@ class TestPanelApp(unittest.TestCase):
             self.assertIn("rev 0", page.text)
             self.assertIn("synced on startup", page.text)
             # Switch markup with accessible feature name (no aria-checked on native checkbox),
-            # no-JS Enable/Disable fallback buttons, single polite live region (no role="alert" on card error).
+            # no-JS Enable/Disable fallback buttons, polite progress, and assertive card errors.
             self.assertRegex(
                 page.text,
                 r'<input[^>]+id="feature-switch-deadlock"[^>]+type="checkbox"[^>]+role="switch"',
@@ -1990,7 +1988,7 @@ class TestPanelApp(unittest.TestCase):
                 r'<div[^>]+id="features-announce"[^>]+role="status"[^>]+aria-live="polite"',
             )
             self.assertIn(
-                '<div class="alert alert-error feature-error" data-feature-error hidden></div>',
+                '<div class="alert alert-error feature-error" data-feature-error role="alert" aria-live="assertive"></div>',
                 page.text,
             )
 
@@ -2169,6 +2167,21 @@ class TestPanelApp(unittest.TestCase):
             self.assertNotIn("RuntimeError", failed_json.text)
             self.assertNotIn("secret-internal-db-path", failed_json.text)
 
+            failed_form = client.post(
+                "/features/deadlock",
+                data={"csrf_token": csrf, "desired": "1"},
+                follow_redirects=False,
+            )
+            self.assertEqual(failed_form.status_code, 303)
+            self.assertEqual(failed_form.headers["location"], "/features?notice=feature-failed")
+            failure_page = client.get(failed_form.headers["location"])
+            self.assertRegex(
+                failure_page.text,
+                r'<div class="alert toast alert-warn" data-toast data-severity="warning"[^>]*>'
+                r'<span class="toast-text">Could not apply the feature change\.</span>',
+            )
+            self.assertIn(LOAD_FAILURE_REASON, failure_page.text)
+
             # Non-JSON POST still redirects 303 to /features.
             form_post = client.post(
                 "/features/deadlock",
@@ -2176,7 +2189,7 @@ class TestPanelApp(unittest.TestCase):
                 follow_redirects=False,
             )
             self.assertEqual(form_post.status_code, 303)
-            self.assertEqual(form_post.headers["location"], "/features")
+            self.assertEqual(form_post.headers["location"], "/features?notice=feature-pending")
 
             # Empty registry state renders short explanation.
             with transaction(self.conn):
@@ -2206,8 +2219,9 @@ class TestPanelApp(unittest.TestCase):
         self.assertIn("data-dirty-indicator", initial.text)
         self.assertRegex(
             initial.text,
-            r'<div[^>]+id="persona-notice"[^>]+role="status"[^>]+aria-live="polite"',
+            r'<div[^>]+id="toast-live"[^>]+role="status"[^>]+aria-live="polite"',
         )
+        self.assertNotIn("data-toast", initial.text)
 
         # Verify app.js contains TextEncoder, beforeunload, dialog upgrade, and fix hooks (no aria-checked).
         app_js = self.client.get("/static/app.js")
@@ -2288,10 +2302,11 @@ class TestPanelApp(unittest.TestCase):
             follow_redirects=False,
         )
         self.assertEqual(saved.status_code, 303)
-        self.assertEqual(saved.headers["location"], "/persona?notice=saved")
+        self.assertEqual(saved.headers["location"], "/persona?notice=persona-saved")
 
         after_save = self.client.get(saved.headers["location"])
         self.assertEqual(after_save.status_code, 200)
+        self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', after_save.text), ["success"])
         self.assertIn("Persona saved.", after_save.text)
         self.assertIn("alert-success", after_save.text)
         self.assertIn("<details class=\"restore-disclosure\"", after_save.text)
@@ -2314,9 +2329,10 @@ class TestPanelApp(unittest.TestCase):
             follow_redirects=False,
         )
         self.assertEqual(restored.status_code, 303)
-        self.assertEqual(restored.headers["location"], "/persona?notice=restored")
+        self.assertEqual(restored.headers["location"], "/persona?notice=persona-restored")
         after_restore = self.client.get(restored.headers["location"])
         self.assertEqual(after_restore.status_code, 200)
+        self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', after_restore.text), ["success"])
         self.assertIn("Persona restored from history.", after_restore.text)
         self.assertIn("alert-success", after_restore.text)
 
@@ -2495,8 +2511,9 @@ class TestPanelApp(unittest.TestCase):
             self.assertNotIn(self.password, audit_rows[0]["change_json"])
 
             # Login renders a neutral notice for password-changed and ignores unknown keys.
-            login_page = self.client.get("/login?notice=password-changed")
+            login_page = self.client.get(resp.headers["location"])
             self.assertEqual(login_page.status_code, 200)
+            self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', login_page.text), ["info"])
             self.assertIn("Password updated. Sign in with your new password.", login_page.text)
             self.assertIn("alert-info", login_page.text)
 
@@ -2514,7 +2531,7 @@ class TestPanelApp(unittest.TestCase):
                 "/login", data={"password": new_pw}, follow_redirects=False
             )
             self.assertEqual(new_login.status_code, 303)
-            self.assertEqual(new_login.headers["location"], "/")
+            self.assertEqual(new_login.headers["location"], "/?notice=signed-in")
 
     def test_settings_password_throttle_returns_429_after_5_failures(self) -> None:
         csrf = self._login()
@@ -2651,15 +2668,16 @@ class TestPanelApp(unittest.TestCase):
                 follow_redirects=False,
             )
             self.assertEqual(rev_other.status_code, 303)
-            self.assertEqual(rev_other.headers["location"], "/settings?notice=session-revoked")
+            self.assertEqual(rev_other.headers["location"], "/settings?notice=session-revoked-other")
 
             # client2 is now unauthorized; client1 stays signed in and sees polite notice.
             self.assertEqual(client2.get("/api/status").status_code, 401)
             self.assertEqual(
                 client2.get("/", follow_redirects=False).headers["location"], "/login"
             )
-            after_other = self.client.get("/settings?notice=session-revoked")
+            after_other = self.client.get(rev_other.headers["location"])
             self.assertEqual(after_other.status_code, 200)
+            self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', after_other.text), ["success"])
             self.assertIn("Session revoked.", after_other.text)
             self.assertIn("1 active session", after_other.text)
             self.assertIn("Only your current session is active.", after_other.text)
@@ -2685,7 +2703,10 @@ class TestPanelApp(unittest.TestCase):
                 follow_redirects=False,
             )
             self.assertEqual(rev_self.status_code, 303)
-            self.assertEqual(rev_self.headers["location"], "/login")
+            self.assertEqual(rev_self.headers["location"], "/login?notice=session-revoked")
+            after_self = self.client.get(rev_self.headers["location"])
+            self.assertEqual(after_self.status_code, 200)
+            self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', after_self.text), ["success"])
             self.assertEqual(self.client.get("/api/status").status_code, 401)
 
             # Check two admin.session.revoke audit rows with counts only, never hashes.
@@ -2739,8 +2760,9 @@ class TestPanelApp(unittest.TestCase):
             )
 
             # Login renders the signed-out-everywhere notice.
-            signed_out_login = self.client.get("/login?notice=signed-out-everywhere")
+            signed_out_login = self.client.get(rev_all.headers["location"])
             self.assertEqual(signed_out_login.status_code, 200)
+            self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', signed_out_login.text), ["info"])
             self.assertIn(
                 "All sessions were signed out. Sign in again to continue.",
                 signed_out_login.text,
@@ -3275,7 +3297,7 @@ class TestPanelApp(unittest.TestCase):
             follow_redirects=False,
         )
         self.assertEqual(resp.status_code, 303)
-        self.assertEqual(resp.headers["location"], "/channels")
+        self.assertEqual(resp.headers["location"], "/channels?notice=channel-allowed")
 
         selections = self.conn.execute(
             "SELECT guild_id, channel_id, added_by FROM channel_allowlist"
@@ -3355,7 +3377,7 @@ class TestPanelApp(unittest.TestCase):
             follow_redirects=False,
         )
         self.assertEqual(rem_resp.status_code, 303)
-        self.assertEqual(rem_resp.headers["location"], "/channels")
+        self.assertEqual(rem_resp.headers["location"], "/channels?notice=channel-removed")
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM channel_allowlist").fetchone()[0],
             0,
@@ -3478,7 +3500,7 @@ class TestPanelSetupFlow(unittest.TestCase):
         self.assertTrue(setup_dom.has_skip_link)
         self.assertTrue(setup_dom.has_main)
         self.assertTrue(setup_dom.app_js_deferred)
-        self.assertFalse(setup_dom.has_inline_script)
+        self.assertEqual(setup_dom.inline_script_count, 0)
         self.assertIn('name="password"', setup_page.text)
         self.assertIn('name="confirm"', setup_page.text)
         self.assertTrue(_extract_csrf(setup_page.text))
@@ -3551,7 +3573,7 @@ class TestPanelSetupFlow(unittest.TestCase):
         self.assertEqual(mismatch.status_code, 400)
         self.assertIn("match", mismatch.text.lower())
 
-        # Valid setup succeeds: 303 -> /, session cookie set, credential & audit row exist.
+        # Valid setup redirects to the dashboard with a notice and sets the session cookie.
         pw = "initial-admin-password-42"
         ok = self.client.post(
             "/setup",
@@ -3559,7 +3581,7 @@ class TestPanelSetupFlow(unittest.TestCase):
             follow_redirects=False,
         )
         self.assertEqual(ok.status_code, 303)
-        self.assertEqual(ok.headers["location"], "/")
+        self.assertEqual(ok.headers["location"], "/?notice=setup-complete")
         self.assertIn(f"{SESSION_COOKIE_NAME}=", ok.headers.get("set-cookie", ""))
 
         cred_count = self.conn.execute("SELECT COUNT(*) FROM admin_credentials").fetchone()[0]
@@ -3571,8 +3593,10 @@ class TestPanelSetupFlow(unittest.TestCase):
         self.assertEqual(audit["actor"], PANEL_ACTOR)
 
         # Session cookie works on dashboard.
-        dash = self.client.get("/")
+        dash = self.client.get(ok.headers["location"])
         self.assertEqual(dash.status_code, 200)
+        self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', dash.text), ["success"])
+        self.assertIn("Setup complete.", dash.text)
         self.assertNotIn("Initial setup is not complete", dash.text)
 
         # After setup: GET /setup returns 404, repeat POST /setup returns 403.
@@ -3597,7 +3621,7 @@ class TestPanelSetupFlow(unittest.TestCase):
                 "/login", data={"password": pw}, follow_redirects=False
             )
             self.assertEqual(good_login.status_code, 303)
-            self.assertEqual(good_login.headers["location"], "/")
+            self.assertEqual(good_login.headers["location"], "/?notice=signed-in")
             self.assertEqual(fresh_client.get("/api/status").status_code, 200)
 
     def test_concurrent_setup_allows_exactly_one_winner(self) -> None:
@@ -3859,7 +3883,7 @@ class TestPanelSetupFlow(unittest.TestCase):
             follow_redirects=False,
         )
         self.assertEqual(done.status_code, 303)
-        self.assertEqual(done.headers["location"], "/")
+        self.assertEqual(done.headers["location"], "/?notice=setup-complete")
         self.assertFalse(needs_setup(self.conn))
         self.assertIsNotNone(get_credential_hash(self.conn))
 

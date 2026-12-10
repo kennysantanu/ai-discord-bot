@@ -64,6 +64,7 @@
   --mobile-header-height: 56px;
 
   color-scheme: light dark;
+  scroll-padding-top: var(--toast-bottom, auto);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -145,7 +146,8 @@ a:hover {
 }
 
 /* Visually hidden helper for screen-reader context */
-.visually-hidden {
+.visually-hidden,
+.feature-error:empty {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -293,6 +295,7 @@ a:hover {
 .auth-content {
   flex: 1;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   padding: var(--space-24) var(--space-16);
@@ -611,6 +614,105 @@ td form {
   background: var(--neutral-bg);
   color: var(--text);
   border-color: var(--neutral-border);
+}
+
+.toast-host {
+  width: 100%;
+  max-width: 420px;
+  margin-inline: auto;
+  pointer-events: none;
+}
+
+.toast-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.toast-stack > .alert {
+  margin-bottom: 0;
+}
+
+:root:not(.app-ready) .toast-stack > .toast:last-child {
+  margin-bottom: var(--space-16);
+}
+
+/* The overlay is accepted on mobile and desktop because persistent toasts can
+   be dismissed and timed toasts clear in four seconds. A persistent toast may
+   cover the top band until dismissed. */
+.app-ready .toast-host {
+  position: fixed;
+  top: var(--space-16);
+  inset-inline: var(--gutter);
+  width: auto;
+  z-index: 10;
+}
+
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-12);
+  pointer-events: auto;
+  box-shadow: var(--shadow-elevated);
+  overflow-wrap: anywhere;
+}
+
+.toast.toast-leaving {
+  pointer-events: none;
+}
+
+.toast-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.app-ready .toast-text {
+  max-height: 4lh;
+  overflow: auto;
+}
+
+.toast-dismiss {
+  flex: none;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 var(--space-4);
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 1.25rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .toast.toast-entering {
+    animation: toast-in 0.2s ease-out both;
+  }
+
+  .toast.toast-leaving {
+    animation: toast-out 0.2s ease-in both;
+  }
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes toast-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
 }
 
 /* Feature cards & toggle switches */
@@ -1629,6 +1731,7 @@ button[aria-disabled="true"],
 @media (max-width: 899px) {
   :root {
     --gutter: var(--space-16);
+    scroll-padding-top: calc(max(var(--mobile-header-height), var(--toast-bottom, 0px)) + var(--space-8));
   }
 
   h1 {
@@ -1651,6 +1754,10 @@ button[aria-disabled="true"],
     padding: 0 var(--space-16);
     background: var(--bg-surface);
     border-bottom: 1px solid var(--divider);
+  }
+
+  .app-ready .app-shell .toast-host {
+    top: var(--mobile-header-height);
   }
 
   .mobile-header-title {
@@ -1706,37 +1813,37 @@ button[aria-disabled="true"],
   }
 
   /* JS off-canvas drawer */
-  .js .sidebar {
+  .app-ready .sidebar {
     width: var(--drawer-width);
     max-width: calc(100vw - 48px);
     transform: translateX(-100%);
     visibility: hidden;
   }
 
-  .js.nav-ready .sidebar {
+  .app-ready.nav-ready .sidebar {
     transition: transform 0.2s ease, visibility 0s linear 0.2s;
   }
 
-  .js body.nav-open {
+  .app-ready body.nav-open {
     overflow: hidden;
   }
 
-  .js body.nav-open .sidebar {
+  .app-ready body.nav-open .sidebar {
     transform: translateX(0);
     visibility: visible;
     box-shadow: var(--shadow-elevated);
   }
 
-  .js.nav-ready body.nav-open .sidebar {
+  .app-ready.nav-ready body.nav-open .sidebar {
     transition: transform 0.2s ease, visibility 0s linear 0s;
   }
 
-  .js .nav-link {
+  .app-ready .nav-link {
     width: 100%;
     min-height: 44px;
   }
 
-  .js .nav-backdrop {
+  .app-ready .nav-backdrop {
     display: block;
     position: fixed;
     inset: 0;
@@ -1747,26 +1854,26 @@ button[aria-disabled="true"],
     pointer-events: none;
   }
 
-  .js.nav-ready .nav-backdrop {
+  .app-ready.nav-ready .nav-backdrop {
     transition: opacity 0.2s ease, visibility 0s linear 0.2s;
   }
 
-  .js body.nav-open .nav-backdrop {
+  .app-ready body.nav-open .nav-backdrop {
     opacity: 1;
     visibility: visible;
     pointer-events: auto;
   }
 
-  .js.nav-ready body.nav-open .nav-backdrop {
+  .app-ready.nav-ready body.nav-open .nav-backdrop {
     transition: opacity 0.2s ease, visibility 0s linear 0s;
   }
 
-  /* No-JS fallback: static horizontal nav under mobile header */
-  .no-js .menu-toggle {
+  /* In-flow navigation before the drawer initializes. */
+  :root:not(.app-ready) .menu-toggle {
     display: none;
   }
 
-  .no-js .sidebar {
+  :root:not(.app-ready) .sidebar {
     position: static;
     width: 100%;
     height: auto;
@@ -1780,28 +1887,28 @@ button[aria-disabled="true"],
     overflow: visible;
   }
 
-  .no-js .sidebar-header {
+  :root:not(.app-ready) .sidebar-header {
     display: none;
   }
 
-  .no-js .sidebar-nav {
+  :root:not(.app-ready) .sidebar-nav {
     flex-direction: row;
     flex-wrap: wrap;
     gap: var(--space-4);
     flex: 1 1 auto;
   }
 
-  .no-js .nav-link {
+  :root:not(.app-ready) .nav-link {
     min-height: 44px;
     padding: var(--space-8) var(--space-12);
   }
 
-  .no-js .sidebar-footer {
+  :root:not(.app-ready) .sidebar-footer {
     padding-top: 0;
     border-top: none;
   }
 
-  .no-js .sidebar-footer .btn-block {
+  :root:not(.app-ready) .sidebar-footer .btn-block {
     width: auto;
   }
 }

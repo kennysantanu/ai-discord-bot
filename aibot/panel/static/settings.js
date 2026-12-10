@@ -11,29 +11,6 @@
     return;
   }
 
-  var noticeEl = byId("settings-notice");
-  if (
-    noticeEl &&
-    noticeEl.textContent.trim() &&
-    window.history &&
-    typeof window.history.replaceState === "function" &&
-    typeof window.URL === "function"
-  ) {
-    try {
-      var cleanUrl = new window.URL(window.location.href);
-      if (cleanUrl.searchParams.has("notice")) {
-        cleanUrl.searchParams.delete("notice");
-        window.history.replaceState(
-          window.history.state,
-          "",
-          cleanUrl.pathname + cleanUrl.search + cleanUrl.hash
-        );
-      }
-    } catch (_err) {
-      // Ignore URL errors.
-    }
-  }
-
   if (pwForm) {
     var currentEl = byId("current_password");
     var newEl = byId("new_password");

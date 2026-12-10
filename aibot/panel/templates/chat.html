@@ -5,7 +5,7 @@
 {% set key_status = chat.key_status.value %}
 {% macro behavior_toggle(name, label, effective) %}
   {% set saved = chat|attr(name) %}
-  {% set field_error = behavior_errors.get(name) %}
+  {% set field_error = field_errors.get(name) %}
   <fieldset class="field">
     <legend>{{ label }}</legend>
     {% for value, text in [("on", "On"), ("off", "Off")] %}
@@ -66,7 +66,7 @@
       {{ behavior_toggle("reply_trigger_enabled", "Reply to replies", chat.reply_trigger_enabled) }}
       {{ behavior_toggle("ack_reaction_enabled", "Acknowledgement reaction", behavior_effective["ack_reaction_enabled"]) }}
       <div class="field">
-        {% set emoji_error = behavior_errors.get("ack_emoji") %}
+        {% set emoji_error = field_errors.get("ack_emoji") %}
         <label for="ack_emoji">Acknowledgement emoji</label>
         <input id="ack_emoji" name="ack_emoji" type="text" value="{{ chat.ack_emoji }}" required
           aria-describedby="ack-emoji-help{% if emoji_error %} ack_emoji-error{% endif %}"

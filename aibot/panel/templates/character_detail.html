@@ -12,10 +12,6 @@
   </div>
 </div>
 
-{% if notice %}
-<div class="alert {{ notice_class or 'alert-success' }}" role="status" aria-live="polite">{{ notice }}</div>
-{% endif %}
-
 {% if error %}
 <div class="alert alert-error" role="alert">{{ error }}</div>
 {% endif %}

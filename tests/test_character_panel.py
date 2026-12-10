@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 import json
 from pathlib import Path
+import re
 import struct
 import tempfile
 from types import SimpleNamespace
@@ -154,10 +155,11 @@ class _DomInspector(HTMLParser):
         self.table_wraps: list[dict[str, str]] = []
         self.td_labels: list[str | None] = []
         self.tables_outside_wrap = 0
-        self.has_inline_script = False
+        self.inline_script_count = 0
         self.forms: list[dict[str, object]] = []
         self.confirm_disclosures: list[dict[str, object]] = []
         self.error_alerts: list[str] = []
+        self.error_toasts: list[str] = []
         self._div_stack: list[set[str]] = []
         self._wrap_depth = 0
         self._capture_nav: list[object] | None = None
@@ -186,12 +188,14 @@ class _DomInspector(HTMLParser):
                 self._active_error_alert = []
                 markers.add("alert-error")
             self._div_stack.append(markers)
+        elif tag == "template" and "data-toast" in attr_map and attr_map.get("data-severity") == "error":
+            self.error_toasts.append(attr_map["data-text"])
         elif tag == "table" and self._wrap_depth == 0:
             self.tables_outside_wrap += 1
         elif tag == "td":
             self.td_labels.append(dict(attrs).get("data-label"))
         elif tag == "script" and "src" not in dict(attrs):
-            self.has_inline_script = True
+            self.inline_script_count += 1
         elif tag == "a" and "nav-link" in classes:
             self._capture_nav = ["", attr_map]
         elif tag == "details":
@@ -469,9 +473,10 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             content_type="application/json",
         )
         self.assertEqual(v1_resp.status_code, 303)
-        self.assertRegex(v1_resp.headers["location"], r"^/characters/\d+\?notice=imported$")
+        self.assertRegex(v1_resp.headers["location"], r"^/characters/\d+\?notice=character-imported$")
         v1_detail = await self.client.get(v1_resp.headers["location"])
         self.assertEqual(v1_detail.status_code, 200)
+        self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', v1_detail.text), ["success"])
         self.assertIn("Starlight Navigator", v1_detail.text)
         self.assertIn("chara_card_v1", v1_detail.text)
         self.assertIn("Character card imported.", v1_detail.text)
@@ -529,10 +534,11 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(v3_resp.status_code, 303)
         self.assertRegex(
             v3_resp.headers["location"],
-            r"^/characters/\d+\?notice=imported-warnings$",
+            r"^/characters/\d+\?notice=character-imported-warnings$",
         )
         v3_detail = await self.client.get(v3_resp.headers["location"])
         self.assertEqual(v3_detail.status_code, 200)
+        self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', v3_detail.text), ["warning"])
         self.assertIn("Orbital Cartographer", v3_detail.text)
         self.assertIn("chara_card_v3", v3_detail.text)
         self.assertIn("Compatibility warning", v3_detail.text)
@@ -563,7 +569,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("arky", detail_resp.text.lower())
 
         dom = _inspect(list_resp.text)
-        self.assertFalse(dom.has_inline_script)
+        self.assertEqual(dom.inline_script_count, 0)
         self.assertEqual(dom.tables_outside_wrap, 0)
         self.assertEqual(len(dom.table_wraps), 1)
         self.assertEqual(dom.table_wraps[0].get("tabindex"), "0")
@@ -599,7 +605,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
 
         # Detail page highlights Characters nav item and wraps delete form in a confirmation disclosure.
         detail_dom = _inspect(v3_detail.text)
-        self.assertFalse(detail_dom.has_inline_script)
+        self.assertEqual(detail_dom.inline_script_count, 0)
         detail_char_nav = [
             attrs for _, attrs in detail_dom.nav_links if attrs.get("href") == "/characters"
         ]
@@ -677,10 +683,11 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             content_type="image/png",
         )
         self.assertEqual(second.status_code, 303)
-        self.assertEqual(second.headers["location"], f"/characters/{card_id}?notice=duplicate")
+        self.assertEqual(second.headers["location"], f"/characters/{card_id}?notice=character-duplicate")
 
         page = await self.client.get(second.headers["location"])
         self.assertEqual(page.status_code, 200)
+        self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', page.text), ["info"])
         self.assertIn("Duplicate Fixture", page.text)
         self.assertIn("already in the catalog", page.text)
         self.assertNotIn("alert-error", page.text)
@@ -705,11 +712,14 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             follow_redirects=False,
         )
         self.assertEqual(edited.status_code, 303, edited.text)
-        self.assertEqual(edited.headers["location"], f"/characters/{card_id}?notice=saved")
+        self.assertEqual(edited.headers["location"], f"/characters/{card_id}?notice=character-saved")
+        detail = await self.client.get(edited.headers["location"])
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', detail.text), ["success"])
 
         reupload = await self._import_upload(_json_bytes(card), filename="reupload.json")
         self.assertEqual(reupload.status_code, 303)
-        self.assertEqual(reupload.headers["location"], f"/characters/{card_id}?notice=duplicate")
+        self.assertEqual(reupload.headers["location"], f"/characters/{card_id}?notice=character-duplicate")
         after_reupload = get_character_card(self.conn, card_id)
         assert after_reupload is not None
         self.assertEqual(after_reupload.name, "Duplicate Fixture Edited")
@@ -754,7 +764,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         )
         seed_up1 = await self._import_upload(matching_seed_upload, filename="assistant-1.json")
         self.assertEqual(seed_up1.status_code, 303)
-        self.assertRegex(seed_up1.headers["location"], r"^/characters/\d+\?notice=imported$")
+        self.assertRegex(seed_up1.headers["location"], r"^/characters/\d+\?notice=character-imported$")
         uploaded_seed_id = int(seed_up1.headers["location"].split("/characters/", 1)[1].split("?", 1)[0])
         self.assertNotEqual(uploaded_seed_id, seed.id)
         uploaded_seed_row = get_character_card(self.conn, uploaded_seed_id)
@@ -765,7 +775,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seed_up2.status_code, 303)
         self.assertEqual(
             seed_up2.headers["location"],
-            f"/characters/{uploaded_seed_id}?notice=duplicate",
+            f"/characters/{uploaded_seed_id}?notice=character-duplicate",
         )
 
         # Both uploads preserve the seed's saved definition, catalog key, and assignments.
@@ -940,7 +950,8 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
 
                 dom = _inspect(resp.text)
                 self.assertEqual(len(dom.error_alerts), 1)
-                alert_text = dom.error_alerts[0]
+                alert_text, = dom.error_alerts
+                self.assertEqual(dom.error_toasts, [alert_text])
                 self.assertLessEqual(len(alert_text), 500)
                 self.assertEqual(len(alert_text), 500)
                 self.assertTrue(alert_text.endswith("..."))
@@ -1068,7 +1079,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             r_bad = await self.client.post(f"/characters/{delete_id}/delete", data=bad_payload)
             self.assertEqual(r_bad.status_code, 400, bad_payload)
 
-        # Unassigned delete succeeds -> 303 /characters?notice=deleted, bumps revision, and writes audit row.
+        # Unassigned delete succeeds -> 303 /characters?notice=character-deleted, bumps revision, and writes audit row.
         rev0 = self._current_revision()
         deleted = await self.client.post(
             f"/characters/{delete_id}/delete",
@@ -1076,11 +1087,12 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             follow_redirects=False,
         )
         self.assertEqual(deleted.status_code, 303)
-        self.assertEqual(deleted.headers["location"], "/characters?notice=deleted")
+        self.assertEqual(deleted.headers["location"], "/characters?notice=character-deleted")
         self.assertEqual(self._current_revision(), rev0 + 1)
         self.assertIsNone(get_character_card(self.conn, delete_id))
         after_list = await self.client.get(deleted.headers["location"])
         self.assertEqual(after_list.status_code, 200)
+        self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', after_list.text), ["success"])
         self.assertIn("Character card deleted.", after_list.text)
 
         # Stale delete on already-deleted card returns 409 (not 404).
@@ -1174,7 +1186,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             follow_redirects=False,
         )
         self.assertEqual(seed_deleted.status_code, 303)
-        self.assertEqual(seed_deleted.headers["location"], "/characters?notice=deleted")
+        self.assertEqual(seed_deleted.headers["location"], "/characters?notice=character-deleted")
         self.assertEqual(self._current_revision(), unassigned.revision + 1)
         self.assertIsNone(get_character_card(self.conn, seed.id))
 
@@ -1373,7 +1385,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         # Lore metadata remains read-only with zero controls inside data-character-lore.
         card_id = next(c.id for c in list_character_cards(self.conn) if c.name == "Lore Metadata Viewer")
         dom = _inspect(detail.text)
-        self.assertFalse(dom.has_inline_script)
+        self.assertEqual(dom.inline_script_count, 0)
         self.assertEqual(
             [f["attrs"].get("action") for f in dom.forms],
             ["/logout", f"/characters/{card_id}", f"/characters/{card_id}/delete"],
@@ -1543,12 +1555,13 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                 follow_redirects=False,
             )
             self.assertEqual(created.status_code, 303, created.text)
-            self.assertRegex(created.headers["location"], r"^/characters/\d+\?notice=created$")
+            self.assertRegex(created.headers["location"], r"^/characters/\d+\?notice=character-created$")
             custom_id = int(created.headers["location"].split("/characters/", 1)[1].split("?", 1)[0])
             self.assertEqual(self._current_revision(), rev0 + 1)
 
             detail = await self.client.get(created.headers["location"])
             self.assertEqual(detail.status_code, 200)
+            self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', detail.text), ["success"])
             self.assertIn("Character card created.", detail.text)
             self.assertIn("Custom Guide", detail.text)
             self.assertIn("<code>custom</code>", detail.text)
@@ -1616,7 +1629,10 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                 follow_redirects=False,
             )
             self.assertEqual(noop_edit.status_code, 303)
-            self.assertEqual(noop_edit.headers["location"], f"/characters/{custom_id}?notice=unchanged")
+            self.assertEqual(noop_edit.headers["location"], f"/characters/{custom_id}?notice=character-unchanged")
+            unchanged = await self.client.get(noop_edit.headers["location"])
+            self.assertEqual(unchanged.status_code, 200)
+            self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', unchanged.text), ["info"])
             self.assertEqual(self._current_revision(), rev_after_create)
             self.assertEqual(
                 self.conn.execute(
@@ -1666,7 +1682,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                 follow_redirects=False,
             )
             self.assertEqual(updated.status_code, 303)
-            self.assertEqual(updated.headers["location"], f"/characters/{custom_id}?notice=saved")
+            self.assertEqual(updated.headers["location"], f"/characters/{custom_id}?notice=character-saved")
             self.assertEqual(self._current_revision(), rev_after_create + 1)
             reloaded_custom = get_character_card(self.conn, custom_id)
             assert reloaded_custom is not None
@@ -1831,7 +1847,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                     follow_redirects=False,
                 )
                 self.assertEqual(saved.status_code, 303, saved.text)
-                self.assertEqual(saved.headers["location"], f"/characters/{card_id}?notice=saved")
+                self.assertEqual(saved.headers["location"], f"/characters/{card_id}?notice=character-saved")
 
                 # Assignment preserved and catalog shows updated name + assignment count 1.
                 detail_after = await self.client.get(saved.headers["location"])
@@ -1874,7 +1890,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                     follow_redirects=False,
                 )
                 self.assertEqual(deleted.status_code, 303)
-                self.assertEqual(deleted.headers["location"], "/characters?notice=deleted")
+                self.assertEqual(deleted.headers["location"], "/characters?notice=character-deleted")
                 self.assertIsNone(get_character_card(self.conn, card_id))
 
         self.provider.probe.assert_not_awaited()
@@ -2010,7 +2026,7 @@ class TestCharacterMacroDiagnostics(unittest.TestCase):
                 notice=None,
                 notice_class=None,
                 error=None,
-                stale_conflict=False,
+                conflict_error=None,
                 stale_card_deleted=False,
                 latest_form_url="/characters/42",
                 error_summary=[],

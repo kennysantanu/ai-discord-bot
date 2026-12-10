@@ -1,6 +1,9 @@
 (function () {
   "use strict";
 
+  // A server toast may paint in flow for one frame before this moves it into the fixed host.
+  document.documentElement.classList.add("app-ready");
+
   var toggle = document.querySelector(".menu-toggle");
   var sidebar = document.getElementById("sidebar");
   var backdrop = document.getElementById("nav-backdrop");
@@ -8,9 +11,6 @@
   if (!toggle || !sidebar || !backdrop) {
     return;
   }
-
-  document.documentElement.classList.remove("no-js");
-  document.documentElement.classList.add("js");
 
   var closeBtn = sidebar.querySelector(".sidebar-close");
   var mainEl = document.getElementById("main") || document.querySelector("main");
@@ -168,6 +168,184 @@
     });
   } else {
     document.documentElement.classList.add("nav-ready");
+  }
+})();
+
+(function () {
+  "use strict";
+
+  var MAX_TOASTS = 3;
+  var MAX_WAITING_TOASTS = 3;
+  var AUTO_DISMISS_MS = 4000;
+  var EXIT_MS = 200;
+  var LIVE_RESET_MS = 100;
+  var LIVE_MESSAGE_MS = 1000;
+  var SEVERITY_CLASS = {
+    success: "alert-success",
+    info: "alert-info",
+    warning: "alert-warn",
+    error: "alert-error"
+  };
+
+  var host = document.getElementById("toast-host");
+  var stack = document.getElementById("toast-stack");
+  var live = document.getElementById("toast-live");
+  var waiting = [];
+  var announcements = [];
+  var announcing = false;
+
+  function announceNext() {
+    announcing = announcements.length > 0;
+    if (!announcing) {
+      return;
+    }
+    live.textContent = "";
+    window.setTimeout(function () {
+      live.textContent = announcements.shift();
+      window.setTimeout(announceNext, LIVE_MESSAGE_MS);
+    }, LIVE_RESET_MS);
+  }
+
+  function enqueueAnnouncement(text) {
+    if (live) {
+      announcements.push(text);
+      if (!announcing) {
+        announceNext();
+      }
+    }
+  }
+
+  function updateToastScrollPadding() {
+    var style = document.documentElement.style;
+    if (stack.querySelector(".toast-warning, .toast-error")) {
+      style.setProperty("--toast-bottom", host.getBoundingClientRect().bottom + "px");
+    } else {
+      style.removeProperty("--toast-bottom");
+    }
+  }
+
+  function removeToast(toast) {
+    if (!toast.parentNode || toast.classList.contains("toast-leaving")) {
+      return;
+    }
+    toast.classList.add("toast-leaving");
+    var duration = window.getComputedStyle(toast).animationName === "none" ? 0 : EXIT_MS;
+    var removal = window.setTimeout(finish, duration);
+    toast.addEventListener("animationend", finish);
+
+    function finish() {
+      window.clearTimeout(removal);
+      toast.removeEventListener("animationend", finish);
+      toast.remove();
+      if (waiting.length) {
+        var next = waiting.shift();
+        showToast(next.level, next.text);
+      } else {
+        updateToastScrollPadding();
+      }
+    }
+  }
+
+  function showToast(level, text, animate) {
+    var toast = document.createElement("div");
+    toast.className = "alert toast " + SEVERITY_CLASS[level] + " toast-" + level;
+    if (animate !== false) {
+      toast.classList.add("toast-entering");
+    }
+    var body = document.createElement("span");
+    body.className = "toast-text";
+    body.textContent = text;
+    toast.appendChild(body);
+
+    if (level === "warning" || level === "error") {
+      var close = document.createElement("button");
+      close.type = "button";
+      close.className = "toast-dismiss";
+      close.setAttribute("aria-label", "Dismiss notification");
+      close.textContent = "×";
+      close.addEventListener("click", function () {
+        removeToast(toast);
+      });
+      toast.appendChild(close);
+    } else {
+      window.setTimeout(function () {
+        removeToast(toast);
+      }, AUTO_DISMISS_MS);
+    }
+
+    stack.appendChild(toast);
+    updateToastScrollPadding();
+    if (level !== "error") {
+      enqueueAnnouncement(text);
+    }
+  }
+
+  window.panelToast = function (severity, text, options) {
+    if (!host || !stack) {
+      return;
+    }
+    var level = Object.prototype.hasOwnProperty.call(SEVERITY_CLASS, severity)
+      ? severity
+      : "info";
+    var message = String(text);
+    if (level === "error" && options && options.announce) {
+      enqueueAnnouncement(message);
+    }
+    if (stack.children.length === MAX_TOASTS) {
+      var oldestTimed = stack.querySelector(".toast-success:not(.toast-leaving), .toast-info:not(.toast-leaving)");
+      if (!oldestTimed || waiting.length) {
+        if (waiting.length === MAX_WAITING_TOASTS) {
+          var oldestTimedIndex = waiting.findIndex(function (notice) {
+            return notice.level === "success" || notice.level === "info";
+          });
+          if (oldestTimedIndex >= 0 || level === "warning" || level === "error") {
+            waiting.splice(Math.max(0, oldestTimedIndex), 1);
+          } else if (!oldestTimed) {
+            return;
+          }
+        }
+        if (waiting.length < MAX_WAITING_TOASTS) {
+          waiting.push({ level: level, text: message });
+          return;
+        }
+      }
+      oldestTimed.remove();
+    }
+    showToast(level, message);
+  };
+
+  // Replace the server-rendered notice, then drop its key from the address bar.
+  if (host && stack) {
+    if (typeof window.ResizeObserver === "function") {
+      new window.ResizeObserver(updateToastScrollPadding).observe(host);
+    }
+    window.addEventListener("resize", updateToastScrollPadding);
+    var fallback = stack.querySelector("[data-toast]");
+    if (fallback) {
+      var severity = fallback.getAttribute("data-severity");
+      var text = fallback.getAttribute("data-text");
+      fallback.parentNode.removeChild(fallback);
+      showToast(severity, text || "", false);
+    }
+  }
+  if (
+    window.history &&
+    typeof window.history.replaceState === "function" &&
+    typeof window.URL === "function"
+  ) {
+    try {
+      var cleanUrl = new window.URL(window.location.href);
+      if (cleanUrl.searchParams.has("notice")) {
+        cleanUrl.searchParams.delete("notice");
+        window.history.replaceState(
+          window.history.state,
+          "",
+          cleanUrl.pathname + cleanUrl.search + cleanUrl.hash
+        );
+      }
+    } catch (_err) {
+      // Ignore URL errors.
+    }
   }
 })();
 
@@ -492,6 +670,9 @@
         if (response.status === 401) {
           stopAll();
           renderSessionExpired();
+          if (isManual) {
+            window.panelToast("error", "Session expired. Sign in again");
+          }
           return SKIP;
         }
         if (!response.ok) {
@@ -510,6 +691,9 @@
         inFlight = false;
         applyStatus(data);
         schedulePoll(POLL_INTERVAL_MS);
+        if (isManual) {
+          window.panelToast("success", "Dashboard refreshed");
+        }
       })
       .catch(function (err) {
         if (seq !== requestSeq || stopped) {
@@ -525,7 +709,9 @@
         var delay = BACKOFF_MS[Math.min(failureCount, BACKOFF_MS.length - 1)];
         failureCount += 1;
         renderUpdatedLine();
-        if (!wasFailed) {
+        if (isManual) {
+          window.panelToast("error", "Dashboard refresh failed", { announce: true });
+        } else if (!wasFailed) {
           announceStatus("Status updates paused, retrying");
         }
         schedulePoll(delay);
@@ -712,13 +898,7 @@
     if (!errorEl) {
       return;
     }
-    if (message) {
-      errorEl.textContent = message;
-      errorEl.hidden = false;
-    } else {
-      errorEl.textContent = "";
-      errorEl.hidden = true;
-    }
+    errorEl.textContent = message;
   }
 
   list.addEventListener("click", function (event) {
@@ -806,13 +986,18 @@
           applyFeatureState(card, data);
           showCardError(card, "");
           setSavingState(card, false);
-          announce(
-            featureName +
-              " set to " +
-              (data.desired ? "enabled" : "disabled") +
-              " (" +
-              String(data.status || "updated") +
-              ")."
+          if (data.status === "failed") {
+            window.panelToast(
+              "warning",
+              "Could not apply the change to " + featureName + (data.reason ? ": " + data.reason : ".")
+            );
+            return;
+          }
+          window.panelToast(
+            data.status === "pending" ? "info" : "success",
+            data.status === "pending"
+              ? featureName + " change pending"
+              : featureName + " " + (data.desired ? "enabled" : "disabled")
           );
           return;
         }
@@ -823,9 +1008,9 @@
           syncSwitch(card, prevDesired);
         }
         var reasonMsg = data.error ? String(data.error) : "Toggle rejected.";
-        showCardError(card, reasonMsg);
         setSavingState(card, false);
-        announce(featureName + " not changed: " + reasonMsg);
+        showCardError(card, reasonMsg);
+        window.panelToast("error", featureName + " not changed: " + reasonMsg);
       })
       .catch(function (err) {
         syncSwitch(card, prevDesired);
@@ -833,9 +1018,9 @@
           err && err.userMessage
             ? err.userMessage
             : "Network error while saving. Please try again.";
-        showCardError(card, msg);
         setSavingState(card, false);
-        announce(featureName + ": " + msg);
+        showCardError(card, msg);
+        window.panelToast("error", featureName + ": " + msg);
       });
   });
 
@@ -867,29 +1052,6 @@
   var dialogConfirmBtn = byId("restore-dialog-confirm");
   var updateCountersAndValidity = null;
   var updateDirtyState = null;
-
-  var noticeEl = byId("persona-notice");
-  if (
-    noticeEl &&
-    noticeEl.textContent.trim() &&
-    window.history &&
-    typeof window.history.replaceState === "function" &&
-    typeof window.URL === "function"
-  ) {
-    try {
-      var cleanUrl = new window.URL(window.location.href);
-      if (cleanUrl.searchParams.has("notice")) {
-        cleanUrl.searchParams.delete("notice");
-        window.history.replaceState(
-          window.history.state,
-          "",
-          cleanUrl.pathname + cleanUrl.search + cleanUrl.hash
-        );
-      }
-    } catch (_err) {
-      // Ignore URL errors.
-    }
-  }
 
   if (form) {
     var nameEl = byId("name");
