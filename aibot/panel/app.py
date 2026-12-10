@@ -185,36 +185,53 @@ _UNAUTH_PATHS = frozenset(
 )
 _DB_BUSY_MESSAGE = "Service temporarily unavailable: database busy"
 _SETUP_NONCE_RE = re.compile(rf"[0-9a-fA-F]{{{SETUP_NONCE_BYTES * 2}}}")
-_PERSONA_NOTICES: dict[str, str] = {
-    "saved": "Persona saved.",
-    "restored": "Persona restored from history.",
-}
-_LOGIN_NOTICES: dict[str, str] = {
-    "password-changed": "Password updated. Sign in with your new password.",
-    "signed-out-everywhere": "All sessions were signed out. Sign in again to continue.",
-}
-_SETTINGS_NOTICES: dict[str, str] = {
-    "session-revoked": "Session revoked.",
+NOTICE_SEVERITIES = frozenset({"success", "info", "warning", "error"})
+# Notice keys map to (severity, fixed text, destination path prefix).
+NOTICES: dict[str, tuple[str, str, str]] = {
+    "setup-complete": ("success", "Setup complete.", "/"),
+    "persona-saved": ("success", "Persona saved.", "/persona"),
+    "persona-restored": ("success", "Persona restored from history.", "/persona"),
+    "password-changed": ("info", "Password updated. Sign in with your new password.", "/login"),
+    "signed-in": ("info", "Signed in.", "/"),
+    "signed-out": ("info", "Signed out.", "/login"),
+    "signed-out-everywhere": (
+        "info",
+        "All sessions were signed out. Sign in again to continue.",
+        "/login",
+    ),
+    "session-revoked": ("success", "Session revoked.", "/login"),
+    "session-revoked-other": ("success", "Session revoked.", "/settings"),
+    "character-deleted": ("success", "Character card deleted.", "/characters"),
+    "character-imported": ("success", "Character card imported.", "/characters/"),
+    "character-imported-warnings": (
+        "warning",
+        "Character card imported with compatibility warnings. Review the warnings below.",
+        "/characters/",
+    ),
+    "character-duplicate": (
+        "info",
+        "This character card is already in the catalog. Showing the existing card.",
+        "/characters/",
+    ),
+    "character-created": ("success", "Character card created.", "/characters/"),
+    "character-saved": ("success", "Character card saved.", "/characters/"),
+    "character-unchanged": ("info", "No changes to save.", "/characters/"),
+    "chat-behavior-saved": ("success", "Reply behavior saved", "/chat"),
+    "chat-privacy-saved": ("success", "Privacy filters saved", "/chat"),
+    "chat-profiles-saved": ("success", "Chat profiles saved", "/chat"),
+    "chat-tools-saved": ("success", "Tool settings saved", "/chat"),
+    "chat-saved": ("success", "Chat settings saved", "/chat"),
+    "chat-disabled": ("success", "Chat disabled.", "/chat"),
+    "channel-allowed": ("success", "Channel allowed", "/channels"),
+    "channel-removed": ("success", "Channel removed", "/channels"),
+    "feature-updated": ("success", "Feature setting saved", "/features"),
+    "feature-pending": ("info", "Feature change pending.", "/features"),
+    "feature-failed": ("warning", "Could not apply the feature change.", "/features"),
 }
 _SQLITE_INT64_MAX = (1 << 63) - 1
 _MAX_PANEL_ERROR_CHARS = 500
-_CHARACTER_LIST_NOTICES: dict[str, tuple[str, str]] = {
-    "deleted": ("Character card deleted.", "alert-success"),
-}
-_CHARACTER_DETAIL_NOTICES: dict[str, tuple[str, str]] = {
-    "imported": ("Character card imported.", "alert-success"),
-    "imported-warnings": (
-        "Character card imported with compatibility warnings. Review the warnings below.",
-        "alert-warn",
-    ),
-    "duplicate": (
-        "This character card is already in the catalog. Showing the existing card.",
-        "alert-info",
-    ),
-    "created": ("Character card created.", "alert-success"),
-    "saved": ("Character card saved.", "alert-success"),
-    "unchanged": ("No changes to save.", "alert-info"),
-}
+_CHARACTER_CONFLICT_ERROR = "This character card or chat settings changed while you were editing."
+_CHARACTER_DELETED_CONFLICT_ERROR = "This character card or chat settings changed, and the card may have been removed."
 _CHARACTER_EDITOR_ALLOWED_FIELDS = frozenset(
     {
         "csrf_token",
@@ -1715,14 +1732,24 @@ def create_app(
         request: Request,
         *,
         authenticated: bool = True,
+        status_code: int = 200,
         **extra: Any,
     ) -> dict[str, Any]:
         ctx: dict[str, Any] = {
             "authenticated": authenticated,
             "csrf_token": getattr(request.state, "csrf_token", ""),
-            "errors": {},
+            "field_errors": {},
             "notice": None,
         }
+        if request.method == "GET" and status_code < 400:
+            entry = NOTICES.get(request.query_params.get("notice", "").strip())
+            if entry is not None:
+                severity, text, path_prefix = entry
+                path = request.url.path
+                if path == path_prefix or (
+                    path_prefix != "/" and path_prefix.endswith("/") and path.startswith(path_prefix)
+                ):
+                    ctx["notice"] = {"severity": severity, "text": text}
         ctx.update(extra)
         return ctx
 
@@ -1937,7 +1964,7 @@ def create_app(
             )
 
         assert new_token is not None
-        response = RedirectResponse("/", status_code=303)
+        response = RedirectResponse("/?notice=setup-complete", status_code=303)
         response.set_cookie(
             key=cookie_name,
             value=new_token,
@@ -1966,12 +1993,10 @@ def create_app(
                         return RedirectResponse("/", status_code=303)
             except sqlite3.OperationalError:
                 return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
-        notice_key = request.query_params.get("notice", "").strip()
-        notice = _LOGIN_NOTICES.get(notice_key)
         return templates.TemplateResponse(
             request,
             "login.html",
-            _template_ctx(request, authenticated=False, error=None, notice=notice),
+            _template_ctx(request, authenticated=False, error=None),
         )
 
     @app.post("/login")
@@ -2060,7 +2085,7 @@ def create_app(
             except sqlite3.OperationalError:
                 return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
 
-        response = RedirectResponse("/", status_code=303)
+        response = RedirectResponse("/?notice=signed-in", status_code=303)
         response.set_cookie(
             key=cookie_name,
             value=new_token,
@@ -2083,7 +2108,7 @@ def create_app(
         with db_lock:
             revoke_session(active_conn, session_secret, token)
 
-        response = RedirectResponse("/login", status_code=303)
+        response = RedirectResponse("/login?notice=signed-out", status_code=303)
         response.delete_cookie(
             key=cookie_name,
             path="/",
@@ -2174,11 +2199,7 @@ def create_app(
                     actor=PANEL_ACTOR,
                     manifests=manifest_tuple,
                 )
-                payload = (
-                    _load_feature_json_payload(active_conn, key, error=None)
-                    if is_json
-                    else None
-                )
+                payload = _load_feature_json_payload(active_conn, key, error=None)
         except UnknownFeatureError as exc:
             if is_json:
                 return _feature_json_error(key, str(exc), 404)
@@ -2216,9 +2237,12 @@ def create_app(
             return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
 
         if is_json:
-            assert payload is not None
             return JSONResponse(payload, status_code=200)
-        return RedirectResponse("/features", status_code=303)
+        notice = {
+            "failed": "feature-failed",
+            "pending": "feature-pending",
+        }.get(payload["status"], "feature-updated")
+        return RedirectResponse(f"/features?notice={notice}", status_code=303)
 
     @app.get("/channels")
     async def channels_get(request: Request) -> Response:
@@ -2320,7 +2344,7 @@ def create_app(
                 _template_ctx(request, error=error_msg, **channels_ctx),
                 status_code=400,
             )
-        return RedirectResponse("/channels", status_code=303)
+        return RedirectResponse("/channels?notice=channel-allowed", status_code=303)
 
     @app.post("/channels/remove")
     async def channels_remove_post(request: Request) -> Response:
@@ -2429,12 +2453,10 @@ def create_app(
                 _template_ctx(request, error=error_msg, **channels_ctx),
                 status_code=400,
             )
-        return RedirectResponse("/channels", status_code=303)
+        return RedirectResponse("/channels?notice=channel-removed", status_code=303)
 
     @app.get("/persona")
     async def persona_get(request: Request) -> Response:
-        notice_key = request.query_params.get("notice", "").strip()
-        notice = _PERSONA_NOTICES.get(notice_key)
         with db_lock:
             persona_data, history = _load_persona_view(active_conn)
         return templates.TemplateResponse(
@@ -2445,7 +2467,6 @@ def create_app(
                 persona=persona_data,
                 history=history,
                 error=None,
-                notice=notice,
             ),
         )
 
@@ -2515,7 +2536,7 @@ def create_app(
                     persona=submitted,
                     history=history,
                     error=None,
-                    errors=errors,
+                    field_errors=errors,
                 ),
                 status_code=400,
             )
@@ -2574,7 +2595,7 @@ def create_app(
                 status_code=500,
             )
 
-        return RedirectResponse("/persona?notice=saved", status_code=303)
+        return RedirectResponse("/persona?notice=persona-saved", status_code=303)
 
     @app.post("/persona/restore/{history_id}")
     async def persona_restore_post(request: Request, history_id: int) -> Response:
@@ -2649,14 +2670,12 @@ def create_app(
                 status_code=500,
             )
 
-        return RedirectResponse("/persona?notice=restored", status_code=303)
+        return RedirectResponse("/persona?notice=persona-restored", status_code=303)
 
     def _characters_list_page(
         request: Request,
         *,
         error: str | None = None,
-        notice: str | None = None,
-        notice_class: str | None = None,
         status_code: int = 200,
     ) -> Response:
         try:
@@ -2672,9 +2691,8 @@ def create_app(
             _template_ctx(
                 request,
                 cards=cards,
+                status_code=status_code,
                 error=_truncate_panel_error(error) if error is not None else None,
-                notice=notice,
-                notice_class=notice_class,
             ),
             status_code=status_code,
         )
@@ -2687,7 +2705,7 @@ def create_app(
         field_errors: dict[str, str] | None = None,
         error_summary: list[dict[str, str | None]] | None = None,
         error: str | None = None,
-        stale_conflict: bool = False,
+        conflict_error: str | None = None,
         stale_card_deleted: bool = False,
         latest_form_url: str = "/characters/new",
         status_code: int = 200,
@@ -2706,6 +2724,8 @@ def create_app(
             "character_new.html",
             _template_ctx(
                 request,
+                status_code=status_code,
+                notice=None,
                 editor_values=(
                     editor_values if editor_values is not None else _blank_character_editor_values()
                 ),
@@ -2717,7 +2737,7 @@ def create_app(
                 field_errors=field_errors or {},
                 error_summary=error_summary or [],
                 error=_truncate_panel_error(error) if error is not None else None,
-                stale_conflict=stale_conflict,
+                conflict_error=conflict_error,
                 stale_card_deleted=stale_card_deleted,
                 latest_form_url=latest_form_url,
             ),
@@ -2733,8 +2753,6 @@ def create_app(
         field_errors: dict[str, str] | None = None,
         error_summary: list[dict[str, str | None]] | None = None,
         error: str | None = None,
-        notice: str | None = None,
-        notice_class: str | None = None,
         stale_conflict: bool = False,
         status_code: int = 200,
         missing_status_code: int = 404,
@@ -2746,7 +2764,7 @@ def create_app(
                     request,
                     editor_values=editor_values,
                     editor_revision=editor_revision if editor_revision is not None else 0,
-                    stale_conflict=True,
+                    conflict_error=_CHARACTER_DELETED_CONFLICT_ERROR,
                     stale_card_deleted=True,
                     latest_form_url="/characters/new",
                     status_code=status_code,
@@ -2769,7 +2787,7 @@ def create_app(
                     request,
                     editor_values=editor_values,
                     editor_revision=editor_revision if editor_revision is not None else revision,
-                    stale_conflict=True,
+                    conflict_error=_CHARACTER_DELETED_CONFLICT_ERROR,
                     stale_card_deleted=True,
                     latest_form_url="/characters/new",
                     status_code=status_code,
@@ -2785,6 +2803,7 @@ def create_app(
             _template_ctx(
                 request,
                 card=_build_character_detail_view(card),
+                status_code=status_code,
                 revision=revision,
                 editor_values=(
                     editor_values if editor_values is not None else _card_to_editor_values(card)
@@ -2797,10 +2816,7 @@ def create_app(
                 field_errors=field_errors or {},
                 error_summary=error_summary or [],
                 error=_truncate_panel_error(error) if error is not None else None,
-                notice=notice,
-                notice_class=notice_class,
-                stale_conflict=stale_conflict,
-                stale_card_deleted=False,
+                conflict_error=_CHARACTER_CONFLICT_ERROR if stale_conflict else None,
                 latest_form_url=f"/characters/{card.id}",
             ),
             status_code=status_code,
@@ -2808,15 +2824,7 @@ def create_app(
 
     @app.get("/characters")
     async def characters_get(request: Request) -> Response:
-        notice_key = request.query_params.get("notice", "").strip()
-        notice_pair = _CHARACTER_LIST_NOTICES.get(notice_key)
-        notice, notice_class = notice_pair if notice_pair is not None else (None, None)
-        return await run_in_threadpool(
-            _characters_list_page,
-            request,
-            notice=notice,
-            notice_class=notice_class,
-        )
+        return await run_in_threadpool(_characters_list_page, request)
 
     @app.get("/characters/new")
     async def character_new_get(request: Request) -> Response:
@@ -2875,7 +2883,7 @@ def create_app(
                 request,
                 editor_values=_draft_to_editor_values(draft),
                 editor_revision=revision,
-                stale_conflict=True,
+                conflict_error=_CHARACTER_CONFLICT_ERROR,
                 latest_form_url="/characters/new",
                 status_code=409,
             )
@@ -2893,7 +2901,7 @@ def create_app(
         except (CharacterCardError, sqlite3.Error):
             return PlainTextResponse("Character catalog unavailable.", status_code=503)
 
-        return RedirectResponse(f"/characters/{result.card.id}?notice=created", status_code=303)
+        return RedirectResponse(f"/characters/{result.card.id}?notice=character-created", status_code=303)
 
     @app.post("/characters/import")
     async def characters_import_post(request: Request) -> Response:
@@ -3001,11 +3009,11 @@ def create_app(
             return PlainTextResponse("Character catalog unavailable.", status_code=503)
 
         if result.duplicate:
-            notice_key = "duplicate"
+            notice_key = "character-duplicate"
         elif result.warnings:
-            notice_key = "imported-warnings"
+            notice_key = "character-imported-warnings"
         else:
-            notice_key = "imported"
+            notice_key = "character-imported"
         return RedirectResponse(
             f"/characters/{result.card_id}?notice={notice_key}",
             status_code=303,
@@ -3013,16 +3021,7 @@ def create_app(
 
     @app.get("/characters/{card_id}")
     async def character_detail_get(request: Request, card_id: int) -> Response:
-        notice_key = request.query_params.get("notice", "").strip()
-        notice_pair = _CHARACTER_DETAIL_NOTICES.get(notice_key)
-        notice, notice_class = notice_pair if notice_pair is not None else (None, None)
-        return await run_in_threadpool(
-            _character_detail_page,
-            request,
-            card_id,
-            notice=notice,
-            notice_class=notice_class,
-        )
+        return await run_in_threadpool(_character_detail_page, request, card_id)
 
     @app.post("/characters/{card_id}")
     async def character_edit_post(request: Request, card_id: int) -> Response:
@@ -3110,7 +3109,7 @@ def create_app(
         except (CharacterCardError, sqlite3.Error):
             return PlainTextResponse("Character catalog unavailable.", status_code=503)
 
-        notice_key = "saved" if result.changed else "unchanged"
+        notice_key = "character-saved" if result.changed else "character-unchanged"
         return RedirectResponse(f"/characters/{card_id}?notice={notice_key}", status_code=303)
 
     @app.post("/characters/{card_id}/delete")
@@ -3217,7 +3216,7 @@ def create_app(
         except (CharacterCardError, sqlite3.Error):
             return PlainTextResponse("Character catalog unavailable.", status_code=503)
 
-        return RedirectResponse("/characters?notice=deleted", status_code=303)
+        return RedirectResponse("/characters?notice=character-deleted", status_code=303)
 
     @app.get("/audit")
     async def audit_get(request: Request) -> Response:
@@ -3244,6 +3243,7 @@ def create_app(
                 "audit.html",
                 _template_ctx(
                     request,
+                    status_code=503,
                     load_error=True,
                     retry_url=retry_url,
                     rows=[],
@@ -3297,7 +3297,8 @@ def create_app(
             _template_ctx(
                 request,
                 chat=settings,
-                behavior_errors=behavior_errors or {},
+                status_code=status_code,
+                field_errors=behavior_errors or {},
                 behavior_effective={
                     "ack_reaction_enabled": _ack_reaction_effective(settings),
                 },
@@ -3391,7 +3392,7 @@ def create_app(
             )
         except (ChatSettingsError, sqlite3.Error):
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
-        return RedirectResponse("/chat", status_code=303)
+        return RedirectResponse("/chat?notice=chat-behavior-saved", status_code=303)
 
     def _save_chat_privacy(revision: int, privacy: PrivacySettings) -> None:
         with db_lock:
@@ -3428,7 +3429,7 @@ def create_app(
             )
         except (ChatSettingsError, sqlite3.Error):
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
-        return RedirectResponse("/chat", status_code=303)
+        return RedirectResponse("/chat?notice=chat-privacy-saved", status_code=303)
 
     def _disable_chat(revision: int) -> None:
         with db_lock:
@@ -3583,7 +3584,7 @@ def create_app(
             )
         except sqlite3.Error:
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
-        return RedirectResponse("/chat", status_code=303)
+        return RedirectResponse("/chat?notice=chat-profiles-saved", status_code=303)
 
     def _save_chat_tools(
         *,
@@ -3758,7 +3759,7 @@ def create_app(
             )
         except sqlite3.Error:
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
-        return RedirectResponse("/chat", status_code=303)
+        return RedirectResponse("/chat?notice=chat-tools-saved", status_code=303)
 
     @app.post("/chat")
     async def chat_post(request: Request) -> Response:
@@ -3766,9 +3767,10 @@ def create_app(
         csrf_error = _check_csrf(request, form.get("csrf_token"))
         if csrf_error is not None:
             return csrf_error
+        disable = form.get("action") == "disable"
         try:
             revision = int(str(form.get("revision", "")))
-            if form.get("action") == "disable":
+            if disable:
                 await run_in_threadpool(_disable_chat, revision)
             else:
                 raw_key = form.get("api_key", "")
@@ -3800,7 +3802,8 @@ def create_app(
             logger.warning("chat verification failed", extra={"category": exc.category})
             return await run_in_threadpool(
                 _chat_page, request,
-                error="Provider verification failed. Settings were not saved.", status_code=400,
+                error="Provider verification failed. Settings were not saved.",
+                status_code=400,
             )
         except (ChatSettingsError, ValueError, TypeError):
             return await run_in_threadpool(
@@ -3810,12 +3813,11 @@ def create_app(
             )
         except sqlite3.Error:
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
-        return RedirectResponse("/chat", status_code=303)
+        notice = "chat-disabled" if disable else "chat-saved"
+        return RedirectResponse(f"/chat?notice={notice}", status_code=303)
 
     @app.get("/settings")
     async def settings_get(request: Request) -> Response:
-        notice_key = request.query_params.get("notice", "").strip()
-        notice = _SETTINGS_NOTICES.get(notice_key)
         current_token = getattr(request.state, "session_token", None)
         try:
             with db_lock:
@@ -3830,7 +3832,6 @@ def create_app(
             _template_ctx(
                 request,
                 sessions=sessions,
-                notice=notice,
                 password_error=None,
                 session_error=None,
             ),
@@ -3938,7 +3939,7 @@ def create_app(
                 _template_ctx(
                     request,
                     sessions=sessions,
-                    errors=errors,
+                    field_errors=errors,
                     password_error=None,
                     session_error=None,
                 ),
@@ -3995,7 +3996,7 @@ def create_app(
                 _template_ctx(
                     request,
                     sessions=sessions,
-                    errors={"current_password": "Current password is incorrect."},
+                    field_errors={"current_password": "Current password is incorrect."},
                     password_error=None,
                     session_error=None,
                 ),
@@ -4057,7 +4058,7 @@ def create_app(
             )
 
         if was_current:
-            response = RedirectResponse("/login", status_code=303)
+            response = RedirectResponse("/login?notice=session-revoked", status_code=303)
             response.delete_cookie(
                 key=cookie_name,
                 path="/",
@@ -4067,7 +4068,7 @@ def create_app(
             )
             return response
 
-        return RedirectResponse("/settings?notice=session-revoked", status_code=303)
+        return RedirectResponse("/settings?notice=session-revoked-other", status_code=303)
 
     @app.post("/settings/sessions/revoke-all")
     async def settings_sessions_revoke_all_post(request: Request) -> Response:

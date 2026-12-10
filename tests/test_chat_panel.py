@@ -123,8 +123,15 @@ class TestChatPanel(_ChatPanelFixture):
         async def failed(*_):
             raise ChatProviderError("upstream_status")
         self.provider.probe.side_effect = failed
-        r = await self.client.post("/chat", data=self.form(model="new-model", api_key="PRIVATE_CANDIDATE"))
+        r = await self.client.post(
+            "/chat?notice=chat-saved", data=self.form(model="new-model", api_key="PRIVATE_CANDIDATE"),
+        )
         self.assertEqual(r.status_code, 400)
+        self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', r.text), ["error"])
+        self.assertIn(
+            'class="alert alert-error chat-error" role="alert">Provider verification failed.',
+            r.text,
+        )
         self.assertNotIn("PRIVATE_CANDIDATE", r.text)
         self.assertNotIn("PRIVATE_CANDIDATE", "\n".join(self.conn.iterdump()))
         self.assertEqual(load_chat_settings_row(self.conn), before)
@@ -1963,7 +1970,8 @@ class TestChatPagePresentation(_ChatPanelFixture):
         self.assertEqual(response.status_code, 400)
         dom = _parse_chat_page(response.text)
         self.assertEqual(len(dom.alerts), 1)
-        text, attrs = dom.alerts[0]
+        (text, attrs), = dom.alerts
+        self.assertIn(f'<template data-toast data-severity="error" data-text="{text}">', response.text)
         self.assertTrue(text.startswith("Invalid settings."))
         self.assertEqual(attrs.get("role"), "alert")
         self.assertIn("alert-error", attrs["class"].split())
@@ -2015,7 +2023,7 @@ class TestChatBehaviorPanel(_ChatPanelFixture):
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         if response.status_code == 303:
-            self.assertEqual(response.headers["location"], "/chat")
+            self.assertEqual(response.headers["location"], "/chat?notice=chat-behavior-saved")
         return response
 
     def behavior_audit(self):
@@ -2656,7 +2664,7 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
             "/chat/privacy", content=urlencode(form), headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         if response.status_code == 303:
-            self.assertEqual(response.headers["location"], "/chat")
+            self.assertEqual(response.headers["location"], "/chat?notice=chat-privacy-saved")
         return response.status_code
 
     async def test_auth_csrf_duplicate_unknown_missing_and_malformed(self):

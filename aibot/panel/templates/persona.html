@@ -8,14 +8,6 @@
   </div>
 </div>
 
-<div
-  id="persona-notice"
-  role="status"
-  aria-live="polite"
-  aria-atomic="true"
-  class="{% if notice %}alert alert-success{% else %}visually-hidden{% endif %}"
->{% if notice %}{{ notice }}{% endif %}</div>
-
 {% if error %}
 <div class="alert alert-error" role="alert">{{ error }}</div>
 {% endif %}
@@ -27,11 +19,11 @@
     action="/persona"
     data-persona-form
     data-unsaved-guard
-    data-has-errors="{{ '1' if errors else '0' }}"
+    data-has-errors="{{ '1' if field_errors else '0' }}"
   >
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 
-    <div class="field{% if errors and errors.get('name') %} field-invalid{% endif %}" data-field="name">
+    <div class="field{% if field_errors.get('name') %} field-invalid{% endif %}" data-field="name">
       <label for="name">Name</label>
       <input
         id="name"
@@ -40,18 +32,18 @@
         required
         value="{{ persona.name }}"
         data-max-bytes="64"
-        {% if errors and errors.get('name') %}aria-invalid="true" aria-describedby="name-error name-help name-counter"{% else %}aria-describedby="name-help name-counter"{% endif %}
+        {% if field_errors.get('name') %}aria-invalid="true" aria-describedby="name-error name-help name-counter"{% else %}aria-describedby="name-help name-counter"{% endif %}
       >
       <div class="field-meta">
         <div id="name-help" class="help">Required. Max 64 UTF-8 bytes. Stored only in SQLite.</div>
         <div id="name-counter" class="byte-counter" data-byte-counter="name" hidden></div>
       </div>
-      {% if errors and errors.get('name') %}
-      <p id="name-error" class="field-error" role="alert">{{ errors.get('name') }}</p>
+      {% if field_errors.get('name') %}
+      <p id="name-error" class="field-error" role="alert">{{ field_errors.get('name') }}</p>
       {% endif %}
     </div>
 
-    <div class="field{% if errors and errors.get('system_prompt') %} field-invalid{% endif %}" data-field="system_prompt">
+    <div class="field{% if field_errors.get('system_prompt') %} field-invalid{% endif %}" data-field="system_prompt">
       <label for="system_prompt">System Prompt</label>
       <textarea
         id="system_prompt"
@@ -59,18 +51,18 @@
         rows="10"
         required
         data-max-bytes="20000"
-        {% if errors and errors.get('system_prompt') %}aria-invalid="true" aria-describedby="system_prompt-error system_prompt-help system_prompt-counter"{% else %}aria-describedby="system_prompt-help system_prompt-counter"{% endif %}
+        {% if field_errors.get('system_prompt') %}aria-invalid="true" aria-describedby="system_prompt-error system_prompt-help system_prompt-counter"{% else %}aria-describedby="system_prompt-help system_prompt-counter"{% endif %}
       >{{ persona.system_prompt }}</textarea>
       <div class="field-meta">
         <div id="system_prompt-help" class="help">Required. Max 20,000 UTF-8 bytes.</div>
         <div id="system_prompt-counter" class="byte-counter" data-byte-counter="system_prompt" hidden></div>
       </div>
-      {% if errors and errors.get('system_prompt') %}
-      <p id="system_prompt-error" class="field-error" role="alert">{{ errors.get('system_prompt') }}</p>
+      {% if field_errors.get('system_prompt') %}
+      <p id="system_prompt-error" class="field-error" role="alert">{{ field_errors.get('system_prompt') }}</p>
       {% endif %}
     </div>
 
-    <div class="field{% if errors and errors.get('examples') %} field-invalid{% endif %}" data-field="examples">
+    <div class="field{% if field_errors.get('examples') %} field-invalid{% endif %}" data-field="examples">
       <label for="examples">Examples (one per line)</label>
       <textarea
         id="examples"
@@ -78,14 +70,14 @@
         rows="6"
         data-max-lines="50"
         data-max-line-bytes="500"
-        {% if errors and errors.get('examples') %}aria-invalid="true" aria-describedby="examples-error examples-help examples-counter"{% else %}aria-describedby="examples-help examples-counter"{% endif %}
+        {% if field_errors.get('examples') %}aria-invalid="true" aria-describedby="examples-error examples-help examples-counter"{% else %}aria-describedby="examples-help examples-counter"{% endif %}
       >{{ persona.examples_text }}</textarea>
       <div class="field-meta">
         <div id="examples-help" class="help">Up to 50 lines, max 500 UTF-8 bytes per line.</div>
         <div id="examples-counter" class="byte-counter" data-byte-counter="examples" hidden></div>
       </div>
-      {% if errors and errors.get('examples') %}
-      <p id="examples-error" class="field-error" role="alert">{{ errors.get('examples') }}</p>
+      {% if field_errors.get('examples') %}
+      <p id="examples-error" class="field-error" role="alert">{{ field_errors.get('examples') }}</p>
       {% endif %}
     </div>
 

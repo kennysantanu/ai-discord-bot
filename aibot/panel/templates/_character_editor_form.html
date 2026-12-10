@@ -1,7 +1,7 @@
-{% if stale_conflict %}
+{% if conflict_error %}
 <div class="alert alert-error character-stale-alert" role="alert" data-stale-conflict>
   <p>
-    <strong>{% if stale_card_deleted %}This character card or chat settings changed, and the card may have been removed.{% else %}This character card or chat settings changed while you were editing.{% endif %}</strong>
+    <strong>{{ conflict_error }}</strong>
     Your submitted draft is preserved below so you can copy it before loading a fresh revision.
   </p>
   <div class="character-stale-actions">

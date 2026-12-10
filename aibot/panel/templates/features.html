@@ -84,7 +84,7 @@
         <span class="feature-reason-label">Reason:</span>
         <span data-feature-reason-text>{{ f.reason or "" }}</span>
       </div>
-      <div class="alert alert-error feature-error" data-feature-error hidden></div>
+      <div class="alert alert-error feature-error" data-feature-error role="alert" aria-live="assertive"></div>
     </div>
   </article>
   {% endfor %}

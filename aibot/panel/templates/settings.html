@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% set error = password_error or session_error %}
 {% block title %}Settings | Bot Admin{% endblock %}
 {% block page_title %}Settings{% endblock %}
 {% block extra_scripts %}<script src="/static/settings.js" defer></script>{% endblock %}
@@ -9,14 +10,6 @@
     <p class="page-subtitle muted">Manage the panel login password and active sessions.</p>
   </div>
 </div>
-
-<div
-  id="settings-notice"
-  role="status"
-  aria-live="polite"
-  aria-atomic="true"
-  class="{% if notice %}alert alert-success{% else %}visually-hidden{% endif %}"
->{% if notice %}{{ notice }}{% endif %}</div>
 
 <section class="card settings-password-card" aria-labelledby="change-password-heading">
   <h2 id="change-password-heading" class="card-heading">Change password</h2>
@@ -36,7 +29,7 @@
   >
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 
-    <div class="field{% if errors and errors.get('current_password') %} field-invalid{% endif %}">
+    <div class="field{% if field_errors.get('current_password') %} field-invalid{% endif %}">
       <label for="current_password">Current password</label>
       <input
         id="current_password"
@@ -44,14 +37,14 @@
         type="password"
         autocomplete="current-password"
         required
-        {% if errors and errors.get('current_password') %}aria-invalid="true" aria-describedby="current_password-error"{% endif %}
+        {% if field_errors.get('current_password') %}aria-invalid="true" aria-describedby="current_password-error"{% endif %}
       >
-      {% if errors and errors.get('current_password') %}
-      <p id="current_password-error" class="field-error" role="alert">{{ errors.get('current_password') }}</p>
+      {% if field_errors.get('current_password') %}
+      <p id="current_password-error" class="field-error" role="alert">{{ field_errors.get('current_password') }}</p>
       {% endif %}
     </div>
 
-    <div class="field{% if errors and errors.get('new_password') %} field-invalid{% endif %}">
+    <div class="field{% if field_errors.get('new_password') %} field-invalid{% endif %}">
       <label for="new_password">New password</label>
       <input
         id="new_password"
@@ -61,15 +54,15 @@
         minlength="12"
         maxlength="1024"
         required
-        {% if errors and errors.get('new_password') %}aria-invalid="true" aria-describedby="new_password-error new_password-help"{% else %}aria-describedby="new_password-help"{% endif %}
+        {% if field_errors.get('new_password') %}aria-invalid="true" aria-describedby="new_password-error new_password-help"{% else %}aria-describedby="new_password-help"{% endif %}
       >
       <div id="new_password-help" class="help">At least 12 characters.</div>
-      {% if errors and errors.get('new_password') %}
-      <p id="new_password-error" class="field-error" role="alert">{{ errors.get('new_password') }}</p>
+      {% if field_errors.get('new_password') %}
+      <p id="new_password-error" class="field-error" role="alert">{{ field_errors.get('new_password') }}</p>
       {% endif %}
     </div>
 
-    <div class="field{% if errors and errors.get('confirm') %} field-invalid{% endif %}">
+    <div class="field{% if field_errors.get('confirm') %} field-invalid{% endif %}">
       <label for="confirm">Confirm new password</label>
       <input
         id="confirm"
@@ -79,11 +72,11 @@
         minlength="12"
         maxlength="1024"
         required
-        {% if errors and errors.get('confirm') %}aria-invalid="true" aria-describedby="confirm-error confirm-match"{% else %}aria-describedby="confirm-match"{% endif %}
+        {% if field_errors.get('confirm') %}aria-invalid="true" aria-describedby="confirm-error confirm-match"{% else %}aria-describedby="confirm-match"{% endif %}
       >
       <div id="confirm-match" class="help" data-password-match hidden aria-live="polite"></div>
-      {% if errors and errors.get('confirm') %}
-      <p id="confirm-error" class="field-error" role="alert">{{ errors.get('confirm') }}</p>
+      {% if field_errors.get('confirm') %}
+      <p id="confirm-error" class="field-error" role="alert">{{ field_errors.get('confirm') }}</p>
       {% endif %}
     </div>
 
