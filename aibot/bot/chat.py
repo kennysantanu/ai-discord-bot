@@ -50,12 +50,21 @@ from aibot.core.chat_settings import (
     load_runtime_chat_settings,
 )
 from aibot.core.chat_tools import (
+    SEARCH_STATUS_REPLIES,
+    SEARCH_SUBJECT_REPLY,
     TOOL_MAX_CALLS,
+    WEB_SEARCH_TOOL_NAME,
+    SearchIntent,
     ToolSpec,
     build_runtime_tool_registry,
+    classify_search_request,
+    derive_search_query,
     has_valid_tool_timeout_budget,
+    measure_search_continuation_wire_bytes,
     measure_tool_schema_bytes,
     run_tool_turn,
+    strip_search_discord_tokens,
+    strip_search_spoilers,
 )
 from aibot.core.config import Config
 from aibot.core.db import read_transaction
@@ -356,7 +365,9 @@ def filter_history_messages(
         raw_content = getattr(item, "content", None)
         if not isinstance(raw_content, str):
             continue
-        if is_this_bot and (raw_content == posted_fallback or raw_content == FAILURE_REPLY):
+        if is_this_bot and (
+            raw_content in (posted_fallback, FAILURE_REPLY) or raw_content in SEARCH_STATUS_REPLIES
+        ):
             continue
 
         cleaned = _clean_ambient_text(item, bot_mention_re)
@@ -638,17 +649,42 @@ class MentionChat:
                 )
             privacy = PrivacyContext(row.privacy, self.config.privacy_host_ips, known_ids, mentioned_users)
             local_reply = None
+            search_query = None
+            available_specs: tuple[ToolSpec, ...] = ()
             if row.enabled:
-                local_reply = literal_ip_reply(text, privacy) if text else REQUEST_TEXT_REPLY
+                if (
+                    row.tools_enabled
+                    and snapshot.enabled_tools
+                    and hasattr(self.provider, "complete_turn")
+                    and has_valid_tool_timeout_budget(
+                        row.tool_turn_timeout_s,
+                        row.web_search_timeout_s,
+                    )
+                ):
+                    runtime_registry = self._active_tool_registry()
+                    available_specs = tuple(
+                        runtime_registry[name]
+                        for name in snapshot.enabled_tools
+                        if name in runtime_registry and runtime_registry[name].handler is not None
+                    )
+                profile = resolve_profile(
+                    row, snapshot.override, snapshot.card, is_thread=snapshot.is_thread,
+                )
+                character_name = profile.card.name if profile.card is not None else None
+                search_request = mention.sub("", content, count=1).strip()
+                intent = classify_search_request(search_request, character_name=character_name)
+                if intent is SearchIntent.EXPLICIT:
+                    search_query = derive_search_query(text, intent) or None
+                if (
+                    intent is SearchIntent.EXPLICIT and search_query is None
+                    and any(spec.name == WEB_SEARCH_TOOL_NAME for spec in available_specs)
+                ):
+                    local_reply = SEARCH_SUBJECT_REPLY
+                else:
+                    local_reply = literal_ip_reply(text, privacy) if text else REQUEST_TEXT_REPLY
             if local_reply is not None:
                 reply = local_reply
             elif row.enabled:
-                profile = resolve_profile(
-                    row,
-                    snapshot.override,
-                    snapshot.card,
-                    is_thread=snapshot.is_thread,
-                )
                 if profile.unavailable:
                     logger.warning(
                         "chat profile unavailable",
@@ -691,28 +727,24 @@ class MentionChat:
                         if not self._current_and_eligible(message, row.revision):
                             return
 
+                if intent is SearchIntent.CURRENT and row.privacy.core_filters_enabled:
+                    if history_records:
+                        intent = classify_search_request(
+                            search_request, character_name=character_name,
+                            speaker_names=tuple(record.speaker for record in history_records),
+                        )
+                    if intent is SearchIntent.CURRENT:
+                        search_query = derive_search_query(text, intent) or None
+
                 try:
                     canary = token_hex(16) if row.privacy.privacy_prompt_leakage else None
-                    available_specs: tuple[ToolSpec, ...] = ()
-                    if (
-                        row.tools_enabled
-                        and snapshot.enabled_tools
-                        and hasattr(self.provider, "complete_turn")
-                        and has_valid_tool_timeout_budget(
-                            row.tool_turn_timeout_s,
-                            row.web_search_timeout_s,
-                        )
-                    ):
-                        runtime_registry = self._active_tool_registry()
-                        available_specs = tuple(
-                            runtime_registry[name]
-                            for name in snapshot.enabled_tools
-                            if name in runtime_registry and runtime_registry[name].handler is not None
-                        )
-
                     assembled_tool = None
-                    if available_specs:
-                        schema_bytes = measure_tool_schema_bytes(available_specs)
+                    search_text = strip_search_spoilers(text)
+                    preselected_query = search_query if any(
+                        spec.name == WEB_SEARCH_TOOL_NAME for spec in available_specs
+                    ) else None
+                    if available_specs and search_text.strip():
+                        schema_bytes = 0 if preselected_query is not None else measure_tool_schema_bytes(available_specs)
                         try:
                             assembled_tool = assemble_tool_prompt(
                                 profile=prompt_profile,
@@ -740,14 +772,19 @@ class MentionChat:
 
                     if assembled_tool is not None and available_specs:
                         try:
-                            r1_wire = serialize_tool_request_bytes(
-                                settings.model,
-                                assembled_tool.messages,
-                                tools=[spec.to_provider_tool() for spec in available_specs],
-                                max_tokens=DEFAULT_MAX_TOKENS,
-                                max_tool_calls=TOOL_MAX_CALLS,
-                            )
-                            if len(r1_wire) > MAX_TOOL_WIRE_BYTES:
+                            if preselected_query is not None:
+                                wire_bytes = measure_search_continuation_wire_bytes(
+                                    settings.model, assembled_tool.messages, preselected_query,
+                                )
+                            else:
+                                wire_bytes = len(serialize_tool_request_bytes(
+                                    settings.model,
+                                    assembled_tool.messages,
+                                    tools=[spec.to_provider_tool() for spec in available_specs],
+                                    max_tokens=DEFAULT_MAX_TOKENS,
+                                    max_tool_calls=TOOL_MAX_CALLS,
+                                ))
+                            if wire_bytes > MAX_TOOL_WIRE_BYTES:
                                 assembled_tool = None
                         except ChatProviderError:
                             assembled_tool = None
@@ -805,8 +842,9 @@ class MentionChat:
                             web_search_requests_per_minute=row.web_search_requests_per_minute,
                             is_fresh=_is_tool_fresh,
                             clock=self.clock,
-                            request_text=text,
+                            request_text=strip_search_discord_tokens(search_text),
                             privacy=privacy,
+                            search_query=search_query,
                         )
                         if outcome.suppressed:
                             return
