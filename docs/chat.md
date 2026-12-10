@@ -549,9 +549,35 @@ search** off in every channel (including existing allowed channels).
   receives one final plain-text reply with no progress message, edits, citations,
   or sources footer. Search queries can contain Discord text and are forwarded by
   SearXNG to external search engines; results are returned as untrusted reference
-  text (`title` and `snippet` only, no URLs). Any search failure or empty/unusable
-  result falls back to a plain-text recovery request without exposing internal
-  error categories.
+  text (`title` and `snippet` only, no URLs).
+- **Search before generating a reply**: when web search is enabled, the bot
+  searches explicit requests such as `search for Python releases` and
+  `look up Tokyo`, including polite forms such as `please search for` and
+  `can you look up`.
+  With the core privacy filters on, it also searches current-information
+  questions that contain a freshness word such as `today` or `latest`, a query
+  phrase such as `weather in` or `release date`, and a specific subject.
+  These questions must avoid recent speaker names, extra mentions, and
+  capitalization that suggests a person's name. The bot allows capitals at the
+  start of the question and in names in certain query phrases, such as `weather
+  in Tokyo`. A lowercase name that the bot does not recognize from recent
+  channel messages can still be searched. A capitalized name outside those
+  phrases goes through ordinary reply generation.
+- **Search query and status**: the bot builds the query from the current request
+  and applies the enabled privacy checks before sending it. It posts one short
+  status line if the search service reports that search is disabled, the query
+  is blocked, the search times out, returns no usable results, is rate limited,
+  or fails. It gives no invented answer. If the search succeeds but reply
+  generation fails or returns an empty reply, the bot posts
+  “The web search succeeded, but I couldn't provide an answer.” If the reply
+  claims the assistant cannot search and gives no usable answer, the bot
+  replaces it with a status line.
+- **Other requests and follow-ups**: if an explicit request has no subject, the
+  bot asks “What would you like me to search for?” A follow-up like `cats` is
+  treated as a new message. For other messages, the model can still request an
+  optional search when web search is enabled. If that search fails, the bot
+  silently retries reply generation without search. Turning web search off in
+  settings leaves ordinary replies available.
 - **Channel removal and uncatalogued channels**: removing a channel on `/channels`
   explicitly clears its tool rows and records a sorted `tools_cleared` array in the
   `channel.remove` audit entry; re-allowing starts with search off. If an allowed

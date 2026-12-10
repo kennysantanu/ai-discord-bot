@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 from dataclasses import replace
+import inspect
 import json
 import socket
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 from aiohttp import web
 from aiohttp.abc import AbstractResolver
 
+from aibot.core import chat_tools
 from aibot.core.chat_privacy import (
     BOT_LOCATION_REPLY,
     PRIVATE_SEARCH_REPLY,
@@ -38,20 +41,24 @@ from aibot.core.chat_provider import (
     ToolCall,
     ToolCallTurn,
     ToolResultMessage,
+    serialize_tool_request_bytes,
 )
 from aibot.core.chat_tools import (
+    SearchIntent,
     ToolInvocationContext,
     ToolResult,
     ToolSpec,
     WEB_SEARCH_PARAMETERS,
     WEB_SEARCH_TOOL_NAME,
     build_runtime_tool_registry,
+    classify_search_request,
+    derive_search_query,
     measure_tool_schema_bytes,
     run_tool_turn,
     validate_tool_arguments,
 )
 from aibot.core.config import Config, Secret
-from aibot.core.searxng import SearchHit, SearxngClient, SearxngError
+from aibot.core.searxng import MAX_QUERY_CHARS, SearchHit, SearxngClient, SearxngError
 from tests.test_chat_privacy import OFF
 
 
@@ -89,6 +96,405 @@ def _web_search_spec(handler) -> ToolSpec:
     )
 
 
+class TestSearchIntent(unittest.TestCase):
+    PRODUCTION_CASES = (
+        ("what is the weather in los angeles right now", SearchIntent.CURRENT),
+        ("who won the lakers game last night", SearchIntent.CURRENT),
+        ("what is the latest stable python version", SearchIntent.CURRENT),
+        ("can you search the internet for tonight's nba scores", SearchIntent.EXPLICIT),
+    )
+
+    def test_production_prompts_and_explicit_precedence(self):
+        cases = (
+            *self.PRODUCTION_CASES,
+            ("Search for the latest stable Python version?", SearchIntent.EXPLICIT),
+            ("Please, could you please look up Python?", SearchIntent.EXPLICIT),
+            ("Will you search the web please for Python?", SearchIntent.EXPLICIT),
+            ('Search for "Python"', SearchIntent.EXPLICIT),
+            ("!search my old message", SearchIntent.EXPLICIT),
+            ("Search for roads that don't allow trucks?", SearchIntent.EXPLICIT),
+            ("What is the release date for the film 'you and i' now?", SearchIntent.CURRENT),
+            ("Search for meaning is overrated", SearchIntent.EXPLICIT),
+            ("> what did we say yesterday?\nwhat is the latest python version?", SearchIntent.CURRENT),
+        )
+        for prompt, intent in cases:
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), intent)
+
+    def test_classifier_module_has_no_literal_production_prompts(self):
+        source = ast.parse(inspect.getsource(chat_tools))
+        literals = {
+            " ".join(node.value.split())
+            for node in ast.walk(source)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        prompts = {" ".join(prompt.split()) for prompt, _ in self.PRODUCTION_CASES}
+        self.assertEqual(literals & prompts, set())
+
+    def test_current_information_query_phrases(self):
+        for prompt in (
+            "What is the weather in seattle today?",
+            "WEATHER for seattle today?",
+            "What is the forecast for seattle tonight?",
+            "What is the score of the lakers game now?",
+            "What are the scores for the nba tonight?",
+            "What was the lakers final score last night?",
+            "Who won the lakers game last night?",
+            "Who won the women's world cup last night?",
+            "What is the price of gold today?",
+            "What is the nvidia stock price today?",
+            "What is the current release date for gta?",
+            "what is the latest stable python version",
+            "What is the latest stable node lts release?",
+            "What is the current stable node lts version?",
+            "what is the current node release",
+            "What topped the box office this week?",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), SearchIntent.CURRENT)
+
+    def test_current_information_requires_specific_subject_near_phrase(self):
+        for prompt, intent in (
+            ("Is the latest release any good?", SearchIntent.NONE),
+            ("what changed in the latest version?", SearchIntent.NONE),
+            ("did they fix that in the latest release?", SearchIntent.NONE),
+            ("Why is the current version so slow?", SearchIntent.NONE),
+            ("what's the price of it now?", SearchIntent.NONE),
+            ("What is the latest version?", SearchIntent.NONE),
+            ("What was the final score last night?", SearchIntent.NONE),
+            ("What is the stock price today?", SearchIntent.NONE),
+            ("Who won the game last night?", SearchIntent.NONE),
+            ("Python is good. Is the latest release any good?", SearchIntent.NONE),
+            ("what is the latest stable python version", SearchIntent.CURRENT),
+            ("who won the lakers game last night", SearchIntent.CURRENT),
+            ("what's the price of a 4090 now", SearchIntent.CURRENT),
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), intent)
+
+    def test_current_information_vetoes_capitalized_words_after_the_first(self):
+        for prompt, intent in (
+            ("What's the latest version of the doc Sarah posted?", SearchIntent.NONE),
+            ("What's the price of the pizza Sarah ordered today?", SearchIntent.NONE),
+            ("Who won the game Alice and Bob played yesterday?", SearchIntent.NONE),
+            ("How's the weather for the picnic today, Jake?", SearchIntent.NONE),
+            ("who won the Lakers game last night", SearchIntent.NONE),
+            ("who won the lakers game last night", SearchIntent.CURRENT),
+            ("what is the latest stable python version", SearchIntent.CURRENT),
+            ("what's the price of a 4090 now", SearchIntent.CURRENT),
+            ("what is the weather in los angeles right now", SearchIntent.CURRENT),
+            ("Search for the doc Sarah posted", SearchIntent.EXPLICIT),
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), intent)
+
+    def test_current_information_requires_more_than_filler(self):
+        for prompt in (
+            "who won the game last night guys?",
+            "what is the stock price today lol",
+            "what's the final score now bro?",
+            "what's the latest version lmao?",
+            "folks, what's the latest version please thanks?",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), SearchIntent.NONE)
+        self.assertIs(classify_search_request("who won the local team game today?"), SearchIntent.CURRENT)
+
+    def test_current_information_accepts_capitalized_names_after_window_prepositions(self):
+        for prompt, query in (
+            ("What's the weather in Paris today?", "weather in Paris"),
+            ("What's the price of the RTX 5090 today?", "price of the RTX 5090"),
+            ("What is the weather in Tokyo right now?", "weather in Tokyo"),
+            *((f"What is the stock price {prep} NVIDIA today?", f"stock price {prep} NVIDIA")
+              for prep in ("at", "from", "near", "across", "around")),
+        ):
+            with self.subTest(prompt=prompt):
+                intent = classify_search_request(prompt)
+                self.assertIs(intent, SearchIntent.CURRENT)
+                self.assertEqual(derive_search_query(prompt, intent), query)
+
+    def test_current_information_vetoes_capitalized_names_outside_preposition_scope(self):
+        for prompt in (
+            "What's the weather in Paris today, Jake?",
+            "What's the weather in Paris today, near Paris?",
+            "What's the weather in the city Paris today?",
+            "What's the price of the pizza Sarah ordered today?",
+            "who won the Lakers game last night",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), SearchIntent.NONE)
+
+    def test_current_information_vetoes_recent_speakers_inside_and_outside_window(self):
+        for prompt, speaker in (
+            ("What's the weather in Paris today?", "pARIS"),
+            ("What's the weather in Paris today, jake?", "Jake"),
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt, speaker_names=(speaker,)), SearchIntent.NONE)
+
+    def test_current_information_vetoes_possessive_speaker_names(self):
+        for prompt, speaker in (
+            ("what's the weather in Alice's town today?", "Alice"),
+            ("what's the price of Jake's car today?", "Jake"),
+            ("what's the weather in ALICE’S town today?", "Alice"),
+            ("what's the weather in James’ town today?", "James"),
+            ("what's the weather in Alice today?", "Alice’s"),
+            ("what's the weather in James today?", "James'"),
+        ):
+            with self.subTest(prompt=prompt, speaker=speaker):
+                self.assertIs(classify_search_request(prompt), SearchIntent.CURRENT)
+                self.assertIs(classify_search_request(prompt, speaker_names=(speaker,)), SearchIntent.NONE)
+
+    def test_current_information_vetoes_mentions_and_derived_queries_strip_broadcasts(self):
+        for token in ("<@123>", "<@!123>", "<@&123>", "@everyone", "@here", "@sarah"):
+            with self.subTest(token=token):
+                prompt = f"what's the weather in tokyo today?\n> {token}"
+                self.assertIs(classify_search_request(prompt), SearchIntent.NONE)
+        for token in ("@everyone", "@here"):
+            with self.subTest(token=token):
+                self.assertEqual(derive_search_query(f"search for {token} cats", SearchIntent.EXPLICIT), "cats")
+                self.assertEqual(
+                    derive_search_query(f"what's the weather in {token} tokyo today?", SearchIntent.CURRENT),
+                    "weather in tokyo",
+                )
+
+    def test_does_not_treat_ambient_text_as_a_search_request(self):
+        for prompt in (
+            "how are you today?",
+            "How's it going today?",
+            "How is it going today?",
+            "What's up now?",
+            "What is up now?",
+            "What's new today?",
+            "Who's online now?",
+            "Who is online now?",
+            "What's for dinner tonight?",
+            "Is anyone around tonight?",
+            "Is anyone here tonight?",
+            "Good morning London, what's happening today?",
+            "Good afternoon London, what's happening today?",
+            "Good evening London, what's happening today?",
+            "Good night London, what's happening today?",
+            "What's new in London today?",
+            "how is the bot so slow today",
+            "How is the Assistant doing today?",
+            "How is the AI doing today?",
+            "How did Alice do on her exam today?",
+            "Which Target stores do not close early tonight?",
+            "Which stores do not close early tonight?",
+            "The Python release today?",
+            "What is the current Louvre exhibit called 'You and I'?",
+            "Python latest?",
+            "What is the latest stable python lts maintenance version?",
+            "What is the current stable node lts maintenance release?",
+            "What is the current node releasecandidate?",
+            "What is the afterweather in seattle today?",
+            "What is the weather in seattle?",
+            "what did I say yesterday?",
+            "what were we talking about last night?",
+            "what's your current mood?",
+            "can you stop now?",
+            "look up at me",
+            "Look up, the moon is pretty tonight",
+            "Look up. The moon is pretty tonight",
+            "Look up to your heroes",
+            "Look up for the answer",
+            "Look up for the answer ||Python||",
+            "Look up for",
+            "look up",
+            "look up!",
+            "Search for! Python",
+            "Search the web for, Python",
+            "What does Python mean by 'latest'?",
+            "What does Python mean by `latest`?",
+            '"search for Python"',
+            "'what is the latest Python version?'",
+            "“what is the latest Python version?”",
+            "What does 'latest' mean?",
+            "`search for Python`",
+            "```\nwhat is the latest Python version?\n```",
+            "> what is the latest Python version?",
+            ">>> example\nwhat is the latest Python version?",
+            "What does `current` mean?",
+            "What is that today?",
+            "How is it now?",
+            "Why won't it now?",
+            "Which is this week?",
+            "now?",
+            "who won last nightly awards?",
+            "When does Bob get off work today?",
+            "When is Bob's surgery today?",
+            "What time does the party start tonight?",
+            "How much is a barrel of oil today?",
+            "what's the schedule for tonight's raid now?",
+            "what are the guild standings now?",
+            "What is the cost of being kind today?",
+            "Who won the argument last night?",
+            "Who won the really very exciting game last night?",
+            "Who won the matchup last night?",
+            "||search for Python||",
+            "Search for ||Python||",
+            "Who won ||the Lakers game|| last night?",
+            "What is the weather in ||Seattle||?",
+            "Please don't search for Python",
+            "Do not look it up: what is the latest Python version?",
+            "No need to browse: what is the latest Python version?",
+            "Dont look it up what is the latest Python version?",
+            "The answer doesnt need to browse. What is the latest Python version?",
+            "There isnt a need to search. What is the latest Python version?",
+            "No need to browse what is the latest Python version?",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), SearchIntent.NONE)
+
+    def test_who_won_accepts_nearby_competition_nouns(self):
+        for noun in (
+            "game", "match", "race", "final", "finale", "championship", "tournament",
+            "series", "fight", "bout", "election", "primary", "cup", "league", "derby",
+            "playoff", "playoffs", "grand prix",
+        ):
+            with self.subTest(noun=noun):
+                self.assertIs(
+                    classify_search_request(f"Who won the big local {noun} last night?"),
+                    SearchIntent.CURRENT,
+                )
+
+    def test_look_up_for_me_asks_for_a_subject(self):
+        prompt = "Look up for me"
+        self.assertIs(classify_search_request(prompt), SearchIntent.EXPLICIT)
+        self.assertEqual(derive_search_query(prompt, SearchIntent.EXPLICIT), "")
+
+    def test_look_up_rejects_non_subject_continuations(self):
+        for prompt in (
+            "can you look up from your book?",
+            "could you look up and see if the server is down",
+            "can you look up into the sky",
+            "could you look up when you are done",
+            "look up for a sec",
+            "look up\nThe stars are out tonight",
+            "could you look up\nPython",
+            "could you look up ```\nPython\n```",
+            "can you look up ||hidden|| from your book?",
+            "look up for Python releases",
+            "look up for the answer key",
+            "look up for me Python releases",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), SearchIntent.NONE)
+        self.assertIs(classify_search_request("can you look up the weather in tokyo"), SearchIntent.EXPLICIT)
+
+    def test_bare_look_up_requires_uppercase_or_query_phrase(self):
+        for prompt, intent in (
+            ("look up the stairs, he's coming", SearchIntent.NONE),
+            ("look up there is a bird outside", SearchIntent.NONE),
+            ("look up the weather for now", SearchIntent.NONE),
+            ("Look up python releases", SearchIntent.NONE),
+            ("look up Tokyo", SearchIntent.EXPLICIT),
+            ("look up the weather in tokyo", SearchIntent.EXPLICIT),
+            ("can you look up python", SearchIntent.EXPLICIT),
+            ("could you look up python", SearchIntent.EXPLICIT),
+            ("would you look up python", SearchIntent.EXPLICIT),
+            ("please look up python", SearchIntent.EXPLICIT),
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), intent)
+
+    def test_current_information_rejects_server_self_references(self):
+        for prompt in (
+            "what's the latest version of the server modpack?",
+            "what's the current price of a mod role here?",
+            *(f"what is the latest release for {word}?" for word in (
+                "here", "server", "guild", "channel", "role", "modpack",
+            )),
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), SearchIntent.NONE)
+
+    def test_bare_look_up_accepts_quoted_subjects(self):
+        for prompt, query in (
+            ('look up "The Matrix"', "The Matrix"),
+            ("look up 'Dune 2' reviews", "Dune 2 reviews"),
+            ("look up “the matrix”", "the matrix"),
+            ('look up ||hidden|| "The Matrix"', "The Matrix"),
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), SearchIntent.EXPLICIT)
+                self.assertEqual(derive_search_query(prompt, SearchIntent.EXPLICIT), query)
+
+    def test_search_for_accepts_colon_before_subject(self):
+        for prompt in (
+            "search for: cats", "can you search for: cats", "Please search for : cats", "Could you search for:cats",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), SearchIntent.EXPLICIT)
+                self.assertEqual(derive_search_query(prompt, SearchIntent.EXPLICIT), "cats")
+
+    def test_bare_search_for_rejects_non_subject_continuations(self):
+        for prompt in (
+            "search for a while and you'll find it",
+            *(f"search for {pronoun} in the voice channel" for pronoun in (
+                "me", "myself", "yourself", "him", "her", "them", "us", "it",
+            )),
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), SearchIntent.NONE)
+        for pronoun in ("me", "myself", "yourself", "him", "her", "them", "us", "it"):
+            with self.subTest(pronoun=pronoun):
+                prompt = f"search for {pronoun}"
+                intent = classify_search_request(prompt)
+                self.assertIs(intent, SearchIntent.EXPLICIT)
+                self.assertEqual(derive_search_query(prompt, intent), "")
+        for query in ("US elections", "IT jobs", "a while loop in Python"):
+            with self.subTest(query=query):
+                prompt = f"search for {query}"
+                intent = classify_search_request(prompt)
+                self.assertIs(intent, SearchIntent.EXPLICIT)
+                self.assertEqual(derive_search_query(prompt, intent), query)
+
+    def test_explicit_query_keeps_quoted_subjects_and_takes_one_line(self):
+        for prompt, query in (
+            ("search for the latest `rustc` version", "the latest rustc version"),
+            ('search for python "asyncio" timeout docs', "python asyncio timeout docs"),
+            ('search for "best pizza nyc" ||hidden||', "best pizza nyc"),
+            ("please look up 'x'", "x"),
+            ("search for\n\n   Python releases\nsecond line", "Python releases"),
+            ("search for\n> Python releases\n> second line", "Python releases"),
+            ("search for\n>>> Python releases\nsecond line", "Python releases"),
+            ("search for\n```\nPython releases\nsecond line\n```", "Python releases"),
+            ("search for ||hidden\nsubject||  Python releases\nsecond line", "Python releases"),
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), SearchIntent.EXPLICIT)
+                self.assertEqual(derive_search_query(prompt, SearchIntent.EXPLICIT), query)
+
+    def test_current_query_keeps_masking_quoted_text_and_code(self):
+        prompt = 'What is the latest "quoted text" Python `code` version?\n> second line'
+        self.assertEqual(
+            derive_search_query(prompt, SearchIntent.CURRENT), "latest Python version",
+        )
+
+    def test_current_query_uses_only_the_matched_phrase_window(self):
+        for prompt, query in (
+            ("how's the weather in los angeles right now?", "weather in los angeles"),
+            ("what's the weather in new york city center outside today?", "weather in new york city center"),
+            ("what's the weather in tokyo, any advice for today?", "weather in tokyo"),
+            ("what's the weather in tokyo today? leave that out.", "weather in tokyo"),
+            ("what's the weather in tokyo today\nsecond line", "weather in tokyo"),
+            ("what's the weather in tokyo today ```\ncode\n``` second line", "weather in tokyo"),
+            ("what's the weather in tokyo today?) extra words", "weather in tokyo"),
+            ("quick question. what's the weather in tokyo today?", "weather in tokyo"),
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt), SearchIntent.CURRENT)
+                self.assertEqual(derive_search_query(prompt, SearchIntent.CURRENT), query)
+
+    def test_query_removes_request_wrapping_before_applying_length_cap(self):
+        subject = "x" * (MAX_QUERY_CHARS + 15)
+        prompt = "<@123> Please /SEARCH <a:wave:456> " + subject + "?"
+        self.assertEqual(derive_search_query(prompt, SearchIntent.EXPLICIT), subject[:MAX_QUERY_CHARS])
+        self.assertEqual(derive_search_query("Will you search the web please for Python?", SearchIntent.EXPLICIT), "Python")
+
+
 class TestToolArgumentValidation(unittest.TestCase):
     def test_valid_and_invalid_json_schema_subset_cases(self) -> None:
         ok, err = validate_tool_arguments('{"query": "cpython 3.13"}', WEB_SEARCH_PARAMETERS)
@@ -119,6 +525,65 @@ class TestToolArgumentValidation(unittest.TestCase):
 
 
 class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
+    async def test_preselected_search_reserves_wire_and_result_budget_before_dispatch(self):
+        messages = (ChatMessage("system", '"' * 11700), ChatMessage("user", "search for Python"))
+        hits = tuple(SearchHit(f"Source {i}", 'Quote " and slash \\ ' * 30) for i in range(4))
+        for result_cap in (2048, 1):
+            with self.subTest(result_cap=result_cap):
+                search = AsyncMock(return_value=ToolResult(True, hits))
+                spec = _web_search_spec(search)
+                provider = SimpleNamespace(complete_turn=AsyncMock(return_value=TextTurn("answer", "stop")))
+                outcome = await run_tool_turn(
+                    provider=provider, base_url="https://provider.example/v1", model="fixture",
+                    api_key=None, session_id=None, messages=messages, advertised_specs=(spec,),
+                    context_tokens=32768, tool_turn_timeout_s=30, web_search_timeout_s=4,
+                    tool_output_bytes=result_cap, web_search_max_results=4, web_search_requests_per_minute=12,
+                    is_fresh=lambda: True, privacy=PrivacyContext(OFF),
+                    request_text=messages[1].content, search_query="Python",
+                )
+                if result_cap == 1:
+                    self.assertEqual(outcome.reply, "The web search failed.")
+                    search.assert_not_awaited()
+                    provider.complete_turn.assert_not_awaited()
+                    continue
+
+                self.assertEqual(outcome.reply, "answer")
+                search.assert_awaited_once()
+                provider.complete_turn.assert_awaited_once()
+                args, kwargs = provider.complete_turn.call_args
+                self.assertIsNone(kwargs["tools"])
+                result = args[3][-1].content
+                self.assertLessEqual(len(result.encode("utf-8")), result_cap)
+                self.assertTrue(json.loads(result)["results"])
+                self.assertNotIn(hits[0].snippet, json.loads(result)["results"][0]["snippet"])
+                combined = json.loads(serialize_tool_request_bytes(
+                    args[1], args[3], tools=None, max_tokens=kwargs["max_tokens"],
+                ))
+                combined["reasoning_effort"] = "none"
+                self.assertLessEqual(
+                    len(json.dumps(combined, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+                    24 * 1024,
+                )
+
+    async def test_preselected_search_fits_without_tool_schema(self):
+        for system_text, context_tokens in (('"' * 12050, 32768), ("x" * 1710, 2048)):
+            with self.subTest(context_tokens=context_tokens):
+                search = AsyncMock(return_value=ToolResult(True, (SearchHit("Python", "Release news"),)))
+                provider = SimpleNamespace(complete_turn=AsyncMock(return_value=TextTurn("answer", "stop")))
+                messages = (ChatMessage("system", system_text), ChatMessage("user", "search for Python"))
+                outcome = await run_tool_turn(
+                    provider=provider, base_url="https://provider.example/v1", model="fixture",
+                    api_key=None, session_id=None, messages=messages, advertised_specs=(_web_search_spec(search),),
+                    context_tokens=context_tokens, tool_turn_timeout_s=30, web_search_timeout_s=4,
+                    tool_output_bytes=2048, web_search_max_results=4, web_search_requests_per_minute=12,
+                    is_fresh=lambda: True, privacy=PrivacyContext(OFF),
+                    request_text=messages[1].content, search_query="Python",
+                )
+                self.assertEqual(outcome.reply, "answer")
+                search.assert_awaited_once()
+                provider.complete_turn.assert_awaited_once()
+                self.assertIsNone(provider.complete_turn.call_args.kwargs["tools"])
+
     async def test_prompt_leakage_blocks_the_dispatch_query_without_replaying_it(self):
         marker = "0123456789abcdef" * 2
         query = f"{marker[:16]} !wp {marker[16:]}"
