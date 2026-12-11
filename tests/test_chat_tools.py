@@ -682,7 +682,7 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
             ("stop_with_calls_text", TextTurn(text="ignoring calls", finish_reason="stop", had_tool_calls=True), "ignoring calls", 1),
             ("stop_with_calls_blank", TextTurn(text="", finish_reason="stop", had_tool_calls=True), "recovered", 2),
             ("length_partial_call_blank", TextTurn(text="", finish_reason="length", had_tool_calls=True), "recovered", 2),
-            ("malformed_tool_calls_text", TextTurn(text="fallback prose", finish_reason="tool_calls", malformed_tool_calls=True), "fallback prose", 1),
+            ("malformed_tool_calls_text", TextTurn(text="fallback prose", finish_reason="tool_calls", malformed_tool_calls=True), "recovered", 2),
             ("malformed_tool_calls_blank", TextTurn(text="", finish_reason="tool_calls", malformed_tool_calls=True), "recovered", 2),
             ("other_finish_text", TextTurn(text="filtered text", finish_reason="content_filter"), "filtered text", 1),
             ("missing_finish_blank", TextTurn(text="", finish_reason=None), "recovered", 2),
@@ -721,6 +721,101 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(outcome.reply, expected_reply)
                 self.assertEqual(req_count, expected_reqs)
+                handler.assert_not_awaited()
+
+    async def test_text_tool_call_markers_trigger_round_one_recovery(self) -> None:
+        nested = "[" * 985 + '"[{}]"' + "]" * 985
+        cases = (
+            ("Here's the result: <ToOl_CaLl > and more.", True),
+            ('A quoted example: "<InVoKe\n NAME  =  \'lookup\' >".', True),
+            ('A result <invoke id="1" name="lookup"> and more.', True),
+            ("Before <FuNcTiOn_CaLl > after.", True),
+            ("Before <FuNcTiOn  =  lookup > after.", False),
+            ('<x:invoke name="web_search">', True),
+            ('<x:function_calls>', True),
+            ('<function name="web_search">{}</function>', True),
+            ('<function async name="web_search">', True),
+            ('<invoke async name="web_search">', True),
+            ("Before <tool_call", False),
+            ('<｜DSML｜function_calls><｜DSML｜invoke name="web_search">', True),
+            ('<|tool_call|>{"name":"web_search"}', True),
+            ('<|python_tag|>print("example")', True),
+            ('[TOOL_CALLS] [{"name":"web_search"}]', True),
+            ('<｜DSML｜parameter name="query">', True),
+            ('<｜tool▁calls▁begin｜>', True),
+            ('<|tool_calls|>', True),
+            ('<|tool_call_begin|>', True),
+            ('<|channel|>commentary to=functions.web_search', True),
+            ('<1234567890123456tool_calls>', True),
+            ('<12345678901234567tool_calls>', False),
+            ('<vendor marker:tool_calls>', False),
+            ('List<Invoke>', False),
+            ('Array<Function>', False),
+            ('Promise<Parameter>', False),
+            ('List<Function>', False),
+            ('value<tool_call>', False),
+            ('<invoke> <function > <parameter/>', False),
+            ('If latency < function timeout, retry.', False),
+            ('when n < parameter limit', False),
+            ('Type <function name> where…', False),
+            ('< tool_call>', True),
+            ('<\ninvoke name=…>', True),
+            ('<tool_call/>', True),
+            (' \n {"arguments": {"query": "hi"}, "name": "lookup", "id": 1} \t ', True),
+            ("{'name': 'web_search', 'arguments': {'query': 'hi'}}", True),
+            ('{"name": "web_search", "input": {}}', False),
+            ('{"name": "web_search", "args": {}}', False),
+            ('```json\n{"configurations": [{"name": "Launch", "args": ["--debug"]}]}\n```', False),
+            ('[web_search(query="…")]', True),
+            ('Example:\n  [web_search("web", query="…")]  \nDone.', True),
+            ('[web_search(\n  query="…"\n)]', True),
+            ('nums = [int(x) for x in s.split()]', False),
+            ('[square(n) for n in range(10)]', False),
+            ('[len(s)]', False),
+            ('const xs = [foo(1), bar(2)]', False),
+            ('[square(n=x) for x in range(10)]', False),
+            ('[foo("a, x=y")]', False),
+            ('[foo(n == x)]', False),
+            ('Use [web_search(query="…")] here.', False),
+            ('web_search(query="…")', False),
+            ('{"Name": "stack", "Parameters": {…}}', False),
+            (r'{"\u004eame": "stack", "parameters": {}}', False),
+            ('{"name":"' + 'x' * 6000 + '","arguments":{}}', True),
+            ('```json\n{"name": "web_search", "arguments": {}}\n```', True),
+            ('```\n{"name": "web_search", "arguments": {}}\n```', True),
+            ('```json\n{"name": "web_search"}\n```', False),
+            ('Example:\n```json\n{"name": "web_search", "arguments": {}}\n```', True),
+            ('```json {"name":"web_search","parameters":{}}```', True),
+            ('Use `<function name="lookup">` to declare a call.', True),
+            ('{"name": "Ada", "arguments": ["First debate point"]}', True),
+            ('{"name":0,"arguments":' + nested + "}", True),
+            ("I searched and found an answer.", False),
+            ('The object is {"name": "lookup", "arguments": {}}.', True),
+            ('Intro. ' * 1000 + '{"name":"lookup","arguments":{}}', True),
+            ('{"name":"' + 'x' * 10000 + '","arguments":{}}', False),
+            ('{"name": "lookup", "result": {"arguments": {}}}', False),
+            ('{"nested": {"name":0,"arguments":' + nested + "}}", True),
+            ('[{"name": "lookup", "arguments": {}}]', True),
+            ('Before <invoke id="1"> and <function > after.', True),
+            (r'{"name":"lookup","example":"\"arguments\": {}"}', False),
+        )
+        for body, should_retry in cases:
+            with self.subTest(body=body[:100]):
+                provider = SimpleNamespace(complete_turn=AsyncMock(side_effect=[
+                    FullTextTurn(body, "stop"), TextTurn("safe answer", "stop"),
+                ]))
+                handler = AsyncMock()
+                outcome = await run_tool_turn(
+                    provider=provider, base_url="https://provider.example/v1", model="fixture",
+                    api_key=None, session_id=None, messages=_base_messages(),
+                    advertised_specs=(_web_search_spec(handler),), context_tokens=4096,
+                    tool_turn_timeout_s=30, web_search_timeout_s=4, tool_output_bytes=2048,
+                    web_search_max_results=4, web_search_requests_per_minute=12, is_fresh=lambda: True,
+                )
+                self.assertEqual(outcome.reply, "safe answer" if should_retry else body)
+                self.assertEqual(provider.complete_turn.await_count, 2 if should_retry else 1)
+                if should_retry:
+                    self.assertIsNone(provider.complete_turn.call_args.kwargs["tools"])
                 handler.assert_not_awaited()
 
     async def test_unknown_tool_and_bad_args_skip_handler_and_recover_plain_text(self) -> None:

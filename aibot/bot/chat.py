@@ -50,6 +50,7 @@ from aibot.core.chat_settings import (
     load_runtime_chat_settings,
 )
 from aibot.core.chat_tools import (
+    SEARCH_ANSWER_REPLY,
     SEARCH_STATUS_REPLIES,
     SEARCH_SUBJECT_REPLY,
     TOOL_MAX_CALLS,
@@ -60,6 +61,7 @@ from aibot.core.chat_tools import (
     classify_search_request,
     derive_search_query,
     has_valid_tool_timeout_budget,
+    is_text_tool_call,
     measure_search_continuation_wire_bytes,
     measure_tool_schema_bytes,
     run_tool_turn,
@@ -631,6 +633,7 @@ class MentionChat:
             reply = row.fallback_reply
             trusted_reply = True
             read_history_denied = False
+            preselected_search = False
             tool_turn_freshness: Callable[[], bool] | None = None
             mentioned_users = frozenset(
                 member.id for member in (getattr(message, "mentions", ()) or ())
@@ -826,6 +829,7 @@ class MentionChat:
                             )
 
                         tool_turn_freshness = _is_tool_fresh
+                        preselected_search = preselected_query is not None
                         outcome = await run_tool_turn(
                             provider=self.provider,
                             base_url=settings.base_url,
@@ -933,6 +937,8 @@ class MentionChat:
 
             try:
                 reply = filter_reply(reply, ctx=privacy, trusted=trusted_reply)
+                if is_text_tool_call(reply):
+                    reply = SEARCH_ANSWER_REPLY if preselected_search else FAILURE_REPLY
                 if typing_task is not None:
                     typing_task.cancel()
                     await asyncio.gather(typing_task, return_exceptions=True)
