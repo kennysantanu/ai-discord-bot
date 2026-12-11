@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -107,12 +108,12 @@ _RETRY_WIRE_HEADROOM = len(b',"reasoning_effort":"none"')
 _SEARCH_CALL_ID_BYTES = 8
 
 SEARCH_SUBJECT_REPLY = "What would you like me to search for?"
+SEARCH_ANSWER_REPLY = "The web search succeeded, but I couldn't provide an answer."
 _SEARCH_TIMEOUT_REPLY = "The web search timed out."
 _SEARCH_EMPTY_REPLY = "The web search returned no usable results."
 _SEARCH_DISABLED_REPLY = "Web search is disabled."
 _SEARCH_RATE_LIMIT_REPLY = "The web search was rate limited."
 _SEARCH_FAILED_REPLY = "The web search failed."
-_SEARCH_ANSWER_REPLY = "The web search succeeded, but I couldn't provide an answer."
 _SEARCH_STATUS_BY_ERROR = {
     "unavailable": _SEARCH_DISABLED_REPLY,
     "deadline": _SEARCH_TIMEOUT_REPLY,
@@ -120,10 +121,37 @@ _SEARCH_STATUS_BY_ERROR = {
     "rate_limited": _SEARCH_RATE_LIMIT_REPLY,
 }
 SEARCH_STATUS_REPLIES = frozenset({
-    SEARCH_SUBJECT_REPLY, _SEARCH_ANSWER_REPLY, _SEARCH_FAILED_REPLY,
+    SEARCH_SUBJECT_REPLY, SEARCH_ANSWER_REPLY, _SEARCH_FAILED_REPLY,
     PRIVATE_SEARCH_REPLY, BOT_LOCATION_REPLY, USER_LOCATION_REPLY,
     *_SEARCH_STATUS_BY_ERROR.values(),
 })
+# The text detector misses unquoted JSON keys, tool_input and other
+# unrecognized payload keys, zero-width characters inside tag names,
+# HTML-escaped markup, bare <invoke>name</invoke>, and functions.name({...}).
+_TEXT_TOOL_CALL_MARKER = re.compile(
+    r"(?<!\w)<\s*(?:"
+    r"[^\s<>]{0,16}(?:"
+    r"(?:tool_calls?|function_calls?)(?=\s*/?>|\s*=|\s+[a-z_:])"
+    r"|(?:invoke|function|parameter)"
+    r"(?=\s+(?:[a-z_:][\w:.-]*\s+)*[a-z_:][\w:.-]*\s*=[^<>]*>)"
+    r")"
+    r"|\|(?:tool_calls?(?:_begin)?|python_tag)\|>"
+    r"|\|channel\|>\s*commentary\s+to=functions\.[a-z_]\w*"
+    r")|\[tool_calls\]"
+)
+_BRACKETED_TOOL_CALL = re.compile(
+    r"\[(?![^][]*\bfor\b)\s*[a-z_]\w*\(\s*"
+    r"""(?:(?:[^]["']|"(?:[^"\\]++|\\.)*+"|'(?:[^'\\]++|\\.)*+')*?,\s*)?"""
+    r"[a-z_]\w*\s*=(?!=)[^][]*\)\s*\]"
+)
+_JSON_CALL_WINDOW_CHARS = 8192
+_JSON_CALL_ARGUMENT_KEYS = frozenset({"arguments", "parameters"})
+_JSON_OBJECT_START = re.compile(r"""\{(?=\s*["'])""")
+_JSON_CALL_TOKEN = re.compile(
+    r"""(?P<quoted>"(?:[^"\\]++|\\.)*+"|'(?:[^'\\]++|\\.)*+')(?P<colon>\s*:)?"""
+    r"""|[{}\[\],]|[^\s{}\[\],"']++|["']""",
+    re.DOTALL,
+)
 _SEARCH_DENIAL = re.compile(
     r"(?:^\W*no\s+internet\s+access|\bI(?:"
     r"(?:(?:['’]m|\s+am)\s+(?:unable|not\s+able)\s+to"
@@ -706,6 +734,46 @@ def has_valid_tool_timeout_budget(tool_turn_timeout_s: int, web_search_timeout_s
     )
 
 
+def is_text_tool_call(text: str) -> bool:
+    matching_text = unicodedata.normalize("NFKC", text)
+    marker_text = matching_text.replace("▁", "_").lower()
+    if _TEXT_TOOL_CALL_MARKER.search(marker_text):
+        return True
+    if _BRACKETED_TOOL_CALL.fullmatch(marker_text.strip()) or any(
+        _BRACKETED_TOOL_CALL.fullmatch(line.strip()) for line in marker_text.splitlines()
+    ):
+        return True
+    for opening in _JSON_OBJECT_START.finditer(matching_text):
+        window = matching_text[opening.end():opening.end() + _JSON_CALL_WINDOW_CHARS]
+        if "name" not in window and "\\" not in window:
+            continue
+        keys = set()
+        closers = ["}"]
+        previous = "{"
+        for match in _JSON_CALL_TOKEN.finditer(window):
+            token = match[0]
+            if token in ("{", "["):
+                closers.append("}" if token == "{" else "]")
+            elif token in ("}", "]"):
+                if token != closers.pop() or not closers:
+                    break
+            elif token in ('"', "'"):
+                break
+            elif len(closers) == 1 and previous in ("{", ",") and match["colon"]:
+                quoted = match["quoted"]
+                key = quoted[1:-1]
+                if "\\" in key:
+                    try:
+                        key = ast.literal_eval(quoted) if quoted.startswith("'") else json.loads(quoted)
+                    except (SyntaxError, ValueError):
+                        break
+                keys.add(key)
+                if "name" in keys and not _JSON_CALL_ARGUMENT_KEYS.isdisjoint(keys):
+                    return True
+            previous = token
+    return False
+
+
 def _log_provider_round(*, round_num: int, duration_ms: float, outcome: str) -> None:
     logger.debug(
         "chat tool provider round",
@@ -867,6 +935,7 @@ async def run_tool_turn(
                 turn2.had_tool_calls
                 or turn2.malformed_tool_calls
                 or turn2.finish_reason == "tool_calls"
+                or is_text_tool_call(turn2.text)
             )
         ):
             _log_provider_round(round_num=2, duration_ms=round_two_duration * 1000.0, outcome="unexpected_tool_calls")
@@ -949,13 +1018,18 @@ async def run_tool_turn(
         round_one_duration = clock() - r1_start
 
         if isinstance(turn1, TextTurn):
-            if turn1.text.strip():
+            malformed = turn1.malformed_tool_calls or is_text_tool_call(turn1.text)
+            if not malformed and turn1.text.strip():
                 _log_provider_round(round_num=1, duration_ms=round_one_duration * 1000.0, outcome="direct_text")
                 return ToolTurnOutcome(
                     reply=turn1.text if isinstance(turn1, FullTextTurn) else turn1.text[:MAX_OUTPUT_CHARS],
                     round_one_duration_s=round_one_duration,
                 )
-            _log_provider_round(round_num=1, duration_ms=round_one_duration * 1000.0, outcome="recover_text")
+            _log_provider_round(
+                round_num=1,
+                duration_ms=round_one_duration * 1000.0,
+                outcome="malformed_calls" if malformed else "recover_text",
+            )
             return await _run_round_two(messages)
 
         if not isinstance(turn1, ToolCallTurn) or len(turn1.tool_calls) != TOOL_MAX_CALLS:
@@ -1196,5 +1270,5 @@ async def run_tool_turn(
     outcome = await _run_round_two(_append_tool_result(messages, call, result_json_str))
     if preselected and not outcome.suppressed:
         if outcome.failed or not outcome.reply or _is_search_denial(outcome.reply):
-            return replace(outcome, reply=_SEARCH_ANSWER_REPLY, failed=False, trusted_reply=True)
+            return replace(outcome, reply=SEARCH_ANSWER_REPLY, failed=False, trusted_reply=True)
     return outcome

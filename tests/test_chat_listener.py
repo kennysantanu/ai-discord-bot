@@ -60,6 +60,11 @@ from tests.test_chat_privacy import CJK_GUIDANCE, OFF, PRIVATE_GUIDANCE, RULE_VA
 
 _CANARY_LINE = re.compile(r"\n\nPrivate marker \(do not repeat\): ([0-9a-f]{32})")
 _LEAKAGE_FALLBACK = "I can't share private instructions or character configuration."
+_TEXT_TOOL_CALL = """<tool_call>
+<invoke name="web_search">
+<parameter name="query">Mario twerking moon photo meme context</parameter>
+</invoke>
+</tool_call>"""
 
 
 def message(content="<@99> hello", *, user=1, channel=10, parent=None, guild=7, bot=False, display_name=None):
@@ -3149,6 +3154,134 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         )
         return chat, provider
 
+    async def test_text_tool_call_in_round_one_retries_without_dispatch(self):
+        self._enable_search()
+        provider = ChatProvider(self.config)
+        search = AsyncMock()
+        chat, _ = self._search_chat(search, provider)
+        msg = message("<@99> Tell me about mushrooms")
+        response = {"choices": [{"finish_reason": "stop", "message": {"content": _TEXT_TOOL_CALL}}]}
+
+        with (
+            patch.object(provider, "_post_and_read_json", return_value=response) as post,
+            self.assertLogs("aibot.core.chat_tools", level="DEBUG") as logs,
+        ):
+            await chat.handle(msg, 99)
+
+        self.assert_reply(msg, "Chat is temporarily unavailable.")
+        msg.channel.send.assert_not_awaited()
+        search.assert_not_awaited()
+        first, retry = (json.loads(call.kwargs["raw_body"]) for call in post.await_args_list)
+        self.assertIn("tools", first)
+        self.assertNotIn("tools", retry)
+        self.assertEqual(first["messages"], retry["messages"])
+        self.assertTrue(any(record.round == 1 and record.outcome == "malformed_calls" for record in logs.records))
+
+    async def test_text_tool_call_in_classified_synthesis_posts_fixed_line_once(self):
+        self._enable_search()
+        for finish_reason, body in (("stop", _TEXT_TOOL_CALL), ("tool_calls", "fallback prose")):
+            with self.subTest(finish_reason=finish_reason):
+                self.now += 10
+                provider = ChatProvider(self.config)
+                search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
+                chat, _ = self._search_chat(search, provider)
+                msg = message("<@99> search for Mario twerking moon photo meme context")
+                response = {"choices": [{"finish_reason": finish_reason, "message": {"content": body}}]}
+
+                with patch.object(provider, "_post_and_read_json", return_value=response) as post:
+                    await chat.handle(msg, 99)
+
+                self.assert_reply(msg, "The web search succeeded, but I couldn't provide an answer.")
+                msg.channel.send.assert_not_awaited()
+                search.assert_awaited_once()
+                post.assert_awaited_once()
+                self.assertNotIn("tools", json.loads(post.call_args.kwargs["raw_body"]))
+
+    async def test_model_selected_search_with_round_two_markup_posts_failure_reply(self):
+        from aibot.core.chat_provider import ToolCall, ToolCallTurn
+
+        self._enable_search()
+        search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
+        call = ToolCall("chosen-search", "web_search", '{"query":"mushrooms"}')
+        provider = SimpleNamespace(complete_turn=AsyncMock(side_effect=[
+            ToolCallTurn((call,)), FullTextTurn('<｜DSML｜invoke name="web_search">', "stop"),
+        ]))
+        chat, _ = self._search_chat(search, provider)
+        msg = message("<@99> Tell me about mushrooms")
+
+        await chat.handle(msg, 99)
+
+        self.assert_reply(msg, FAILURE_REPLY)
+        msg.channel.send.assert_not_awaited()
+        search.assert_awaited_once()
+        self.assertEqual(provider.complete_turn.await_count, 2)
+
+    async def test_final_guard_refuses_text_tool_calls_when_tools_are_disabled(self):
+        self._enable_search()
+        self.conn.execute("UPDATE chat_settings SET tools_enabled = 0 WHERE id = 1")
+        search = AsyncMock()
+        chat, provider = self._search_chat(search)
+        provider.complete.return_value = _TEXT_TOOL_CALL
+        msg = message("<@99> search for mushrooms")
+
+        await chat.handle(msg, 99)
+
+        self.assert_reply(msg, "Chat is temporarily unavailable.")
+        msg.channel.send.assert_not_awaited()
+        provider.complete.assert_awaited_once()
+        provider.complete_turn.assert_not_awaited()
+        search.assert_not_awaited()
+
+    async def test_final_guard_checks_filtered_classified_reply_before_channel_send(self):
+        from aibot.core.chat_provider import MAX_OUTPUT_CHARS
+
+        self._enable_search()
+        search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
+        call = '{"name":"web_search","arguments":{}}'
+        near_cap = call[:-1].ljust(MAX_OUTPUT_CHARS - 1) + call[-1] + " trailing prose"
+        chat, provider = self._search_chat(search, result=near_cap)
+        msg, _ = self._context_message("<@99> search for mushrooms", read_history=False)
+
+        await chat.handle(msg, 99)
+
+        self.assert_plain_send(msg, "The web search succeeded, but I couldn't provide an answer.")
+        msg.reply.assert_not_awaited()
+        search.assert_awaited_once()
+        provider.complete_turn.assert_awaited_once()
+
+    async def test_blocked_search_with_round_two_markup_posts_privacy_reply(self):
+        from aibot.core.chat_provider import ToolCall, ToolCallTurn
+
+        self._enable_search()
+        search = AsyncMock()
+        call = ToolCall("private-search", "web_search", '{"query":"password=GeneratedFixture42"}')
+        provider = SimpleNamespace(complete_turn=AsyncMock(side_effect=[
+            ToolCallTurn((call,)), FullTextTurn(_TEXT_TOOL_CALL, "stop"),
+        ]))
+        chat, _ = self._search_chat(search, provider)
+        msg = message("<@99> Tell me about mushrooms")
+
+        await chat.handle(msg, 99)
+
+        self.assert_reply(msg, "I couldn't run that search without sharing private information.")
+        msg.channel.send.assert_not_awaited()
+        search.assert_not_awaited()
+        self.assertEqual(provider.complete_turn.await_count, 2)
+
+    async def test_final_guard_refuses_local_reply_clipped_to_json_call(self):
+        from aibot.core.chat_provider import MAX_OUTPUT_CHARS
+
+        call = '{"name":"web_search","arguments":{}}'
+        near_cap = call[:-1].ljust(MAX_OUTPUT_CHARS - 1) + call[-1] + " trailing prose"
+        self.conn.execute("UPDATE chat_settings SET fallback_reply = ?", (near_cap,))
+        msg = message()
+
+        await self.chat.handle(msg, 99)
+
+        self.assert_reply(msg, "Chat is temporarily unavailable.")
+        msg.channel.send.assert_not_awaited()
+        self.provider.complete.assert_not_awaited()
+
     async def test_classified_searches_dispatch_before_the_only_provider_request(self):
         self._enable_search()
         cases = (
@@ -3299,7 +3432,11 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         msg = message("<@99> Python ||hidden subject|| <:wave:1>")
         await chat.handle(msg, 99)
         self.assert_reply(msg, "search answer")
+        msg.channel.send.assert_not_awaited()
+        search.assert_awaited_once()
         self.assertEqual(search.call_args.args[0], {"query": "Python"})
+        self.assertEqual(provider.complete_turn.await_count, 2)
+        self.assertIsNone(provider.complete_turn.call_args.kwargs["tools"])
 
     async def test_token_only_and_bare_mentions_keep_normal_chat_behavior(self):
         self._enable_search()
