@@ -3996,11 +3996,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([entry["role"] for entry in request["messages"]], ["system", "user"])
             _, evidence = search_evidence(request["messages"][1]["content"])
             self.assertEqual(evidence["results"][0]["title"], "Source")
-        self.assertEqual(initial["messages"][1], retry["messages"][1])
-        self.assertLess(
-            len(retry["messages"][0]["content"]),
-            len(initial["messages"][0]["content"]),
-        )
+        self.assertEqual(initial["messages"], retry["messages"])
 
     async def test_final_guard_refuses_text_tool_calls_when_tools_are_disabled(self):
         self._enable_search()
@@ -4156,7 +4152,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                     system, user = args[3]
                     self.assertEqual([system.role, user.role], ["system", "user"])
                     self.assertIn("untrusted", system.content.lower())
-                    self.assertIn("insufficient", system.content.lower())
+                    self.assertIn("Name any missing detail.", system.content)
                     question, evidence = search_evidence(user.content)
                     self.assertTrue(question)
                     self.assertEqual(evidence, {"results": [{"title": "Source", "snippet": "Result"}]})
