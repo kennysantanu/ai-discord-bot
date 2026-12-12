@@ -187,6 +187,8 @@ class TranscriptRecord:
     source: TranscriptSource
     speaker: str
     text: str
+    author_id: int | None = None
+    addressed_to_bot: bool = False
 
 
 @dataclass(frozen=True, slots=True)

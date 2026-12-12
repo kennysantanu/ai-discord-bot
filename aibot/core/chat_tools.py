@@ -122,7 +122,7 @@ _SEARCH_TIMEOUT_REPLY = "The web search timed out."
 _SEARCH_EMPTY_REPLY = "The web search returned no usable results."
 _SEARCH_DISABLED_REPLY = "Web search is disabled."
 _SEARCH_RATE_LIMIT_REPLY = "The web search was rate limited."
-_SEARCH_FAILED_REPLY = "The web search failed."
+SEARCH_FAILED_REPLY = "The web search failed."
 _SEARCH_STATUS_BY_ERROR = {
     "unavailable": _SEARCH_DISABLED_REPLY,
     "deadline": _SEARCH_TIMEOUT_REPLY,
@@ -130,7 +130,7 @@ _SEARCH_STATUS_BY_ERROR = {
     "rate_limited": _SEARCH_RATE_LIMIT_REPLY,
 }
 SEARCH_STATUS_REPLIES = frozenset({
-    SEARCH_SUBJECT_REPLY, SEARCH_ANSWER_REPLY, _SEARCH_FAILED_REPLY,
+    SEARCH_SUBJECT_REPLY, SEARCH_ANSWER_REPLY, SEARCH_FAILED_REPLY,
     PRIVATE_SEARCH_REPLY, BOT_LOCATION_REPLY, USER_LOCATION_REPLY,
     *_SEARCH_STATUS_BY_ERROR.values(),
 })
@@ -210,9 +210,26 @@ _MASKED_TEXT = re.compile(
     r"|(?<!\w)‘[^\n]*?’(?=\W|$)",
     re.MULTILINE,
 )
+_POLITE_PREFIX = (
+    r"(?:please\b[ \t]*,?[ \t]*)?"
+    r"(?:(?:can|could|would|will)[ \t]+you[ \t]+(?:please[ \t]+)?)?"
+)
+_SEARCH_TARGET = r"(?:(?:on[ \t]+)?the[ \t]+(?:web|internet)|online)"
+_REPEAT_PRONOUN = r"(?:(?!(?-i:IT)\b)it|that)"
+_REPEAT_FILLER_WORDS = frozenset({"please", "pls", "plz", "thanks", "lol", "bro"})
+_TRAILING_FILLER_WORD = r"(?:please|pls|plz|thanks|lol|bro)"
+_TRAILING_FILLER = rf"(?:(?:[ \t]*+[,.;:!?]++[ \t]*+|[ \t]++){_TRAILING_FILLER_WORD}\b)*+[ \t]*+[.!?,;:]*+\Z"
+_TRAILING_AGAIN = (
+    rf"(?:(?:[ \t]*+,[ \t]*+|[ \t]++){_TRAILING_FILLER_WORD}\b)?+"
+    rf"(?:[ \t]*+,[ \t]*+|[ \t]++)again{_TRAILING_FILLER}"
+)
+_OPT_TRAILING_AGAIN = (
+    rf"(?:(?:(?:[ \t]*+,[ \t]*+|[ \t]++){_TRAILING_FILLER_WORD}\b)?+"
+    rf"(?:[ \t]*+,[ \t]*+|[ \t]++)again)?{_TRAILING_FILLER}"
+)
 _EXPLICIT_SEARCH = re.compile(
     r"^(?P<leading_please>please\b[ \t]*,?[ \t]*)?"
-    r"(?P<polite_question>(?:can|could|would|will)[ \t]+you[ \t]+(?:please[ \t]+)?)?"
+    r"(?P<polite_question>(?:can|could|would|will)[ \t]+you[ \t]+(?:(?P<polite_please>please)[ \t]+)?)?"
     r"(?:(?:[/!]search\b(?:[ \t]*:)?|search[ \t]*:)(?=\s+[\w\0]|\s*\Z)"
     r"|search[ \t]+for[ \t]*:(?=\s*[\w\0]|\s*\Z)"
     r"|(?P<look_up>look[ \t]+up)\b"
@@ -220,9 +237,67 @@ _EXPLICIT_SEARCH = re.compile(
     r"|(?:[ \t]+please\b,?)?+(?=\s+[\w\0\"'“‘]))"
     r"|(?:(?P<bare_search_for>search[ \t]+for)\b"
     r"|search[ \t]+the[ \t]+(?:web|internet)\b(?:[ \t]+please\b,?)?+(?:[ \t]+for\b)?+)"
-    r"(?:[ \t]+please\b,?)?+(?=\s+[\w\0]))",
+    r"(?:[ \t]+please\b,?)?+(?=\s+[\w\0])"
+    r"|(?P<try_search>try[ \t]+(?:searching|to[ \t]+search|search)\b"
+    rf"(?:[ \t]+{_SEARCH_TARGET}\b)?+"
+    r"(?:[ \t]+please\b,?)?+(?:[ \t]+(?P<try_for>for)\b)?+)"
+    r"(?:(?P<try_colon>[ \t]*:)(?:[ \t]+please\b,?)?+(?=[ \t]*[\w\0\"'“‘])"
+    r"|(?:[ \t]+please\b,?)?+(?=[ \t]+[\w\0\"'“‘]))"
+    r"|(?P<google_colon>google[ \t]*:)(?:[ \t]+please\b,?)?+(?=[ \t]*[\w\0\"'“‘])"
+    r"|(?P<google_bare>google)\b(?:[ \t]+please\b,?)?+(?=[ \t]+[\w\0\"'“‘]))",
     re.IGNORECASE,
 )
+_REPEAT_SEARCH = re.compile(
+    rf"^{_POLITE_PREFIX}"
+    r"(?:"
+    rf"(?:try[ \t]+(?:searching|to[ \t]+search|search)|search)(?:[ \t]+{_SEARCH_TARGET}\b)?"
+    rf"[ \t]+(?:for[ \t]+)?{_REPEAT_PRONOUN}(?:[ \t]+up)?\b"
+    rf"(?:[ \t]+{_SEARCH_TARGET}\b)?(?:[ \t]+for[ \t]+me\b)?{_OPT_TRAILING_AGAIN}"
+    rf"|google[ \t]+{_REPEAT_PRONOUN}\b(?:[ \t]+for[ \t]+me\b)?{_OPT_TRAILING_AGAIN}"
+    rf"|look[ \t]+{_REPEAT_PRONOUN}[ \t]+up\b(?:[ \t]+{_SEARCH_TARGET}\b)?(?:[ \t]+for[ \t]+me\b)?{_OPT_TRAILING_AGAIN}"
+    rf"|(?:try[ \t]+(?:searching|to[ \t]+search|search)|search)\b"
+    rf"(?:[ \t]+{_SEARCH_TARGET}\b)?"
+    r"(?:[ \t]+please\b,?)?(?:[ \t]+for\b)?(?:[ \t]*:)?"
+    rf"(?:[ \t]+(?P<subject>[^\r\n]+?))?{_TRAILING_AGAIN}"
+    r")",
+    re.IGNORECASE,
+)
+_POLITE_OPENER = re.compile(
+    r"^(?:"
+    r"(?:hey|hi|hello|yo)\b[ \t]*[,!:;-]?[ \t]*"
+    r"|please\b[ \t]*,?[ \t]*"
+    r"|(?:(?:can|could|would|will)[ \t]+you|do[ \t]+you[ \t]+know)\b[ \t]*(?:please\b[ \t]*,?[ \t]*)?"
+    r")",
+    re.IGNORECASE,
+)
+_DECISION_SEARCH_OPENER = re.compile(
+    r"^(?:"
+    r"try[ \t]+(?:searching|to[ \t]+search|search)\b"
+    rf"(?:[ \t]+{_SEARCH_TARGET}\b)?"
+    r"(?:[ \t]+please\b,?)?(?:[ \t]+for\b)?(?:[ \t]*:)?(?:[ \t]+please\b,?)?[ \t]*"
+    r"|(?:[/!]search\b(?:[ \t]*:)?|search\b"
+    rf"(?:[ \t]+{_SEARCH_TARGET}\b)?"
+    r"(?:[ \t]+please\b,?)?(?:[ \t]+for\b)?(?:[ \t]*:)?)(?:[ \t]+please\b,?)?[ \t]*"
+    r"|look[ \t]+up\b(?:[ \t]+for[ \t]+me\b)?(?:[ \t]+please\b,?)?[ \t]*"
+    r")",
+    re.IGNORECASE,
+)
+_DECISION_IMPERATIVE_OPENER = re.compile(
+    r"^(?:"
+    r"(?:tell|show|find|give)[ \t]+(?:me|us)\b(?:[ \t]+about\b)?[ \t]*"
+    r"|(?:tell|find|check|show|explain|compare)\b(?:[ \t]+(?:for|about|out)\b)?[ \t]*"
+    r")",
+    re.IGNORECASE,
+)
+_GOOGLE_OPENER = re.compile(
+    r"^google\b(?P<colon>[ \t]*:)?(?:[ \t]+please\b,?)?[ \t]*",
+    re.IGNORECASE,
+)
+_DECISION_TRAILING_AGAIN = re.compile(
+    rf"(?:^|[ \t]*+,[ \t]*+|[ \t]++)(?:{_TRAILING_FILLER_WORD}(?:[ \t]*+,[ \t]*+|[ \t]++))?again{_TRAILING_FILLER}",
+    re.IGNORECASE,
+)
+_TRAILING_PLEASE = re.compile(r"[ \t]+please\b[ \t]*\Z", re.IGNORECASE)
 _NEGATED_SEARCH = re.compile(
     r"\b(?:(?:don['’]?t|doesn['’]?t|do\s+not)(?:\s+need\s+to)?"
     r"|isn['’]?t(?:\s+(?:a\s+)?need\s+to)?|never|no\s+need\s+to)\s+"
@@ -245,6 +320,10 @@ _BARE_SEARCH_NON_SUBJECT = re.compile(
     r"(?!(?-i:US|IT)\b)(?P<pronoun>me|myself|yourself|him|her|them|us|it)(?=\s|[.!?,:;]*(?:\s|$))"
     r"|a[ \t]+while\b(?=\s*(?:[.!?,:;]|$|(?:and|or|then|until|before|after)\b))"
     r")",
+    re.IGNORECASE,
+)
+_TRY_SEARCH_NON_SUBJECT = re.compile(
+    r"^(?:harder|better|more|elsewhere)\b(?=\s*(?:[.!?,:;]|$))",
     re.IGNORECASE,
 )
 _FRESHNESS = re.compile(
@@ -294,7 +373,7 @@ _NON_DISTINCTIVE_SPEAKER_WORDS = (_STOPWORDS - {"s"}) | _GENERIC_QUERY_WORDS | f
     "playoff playoffs grand prix stock office standings".split()
 )
 _CURRENT_QUERY_STOPWORDS = _QUERY_PHRASE_STOPWORDS | frozenset(
-    "about guys lol lmao bro dude folks team everyone all thanks please pls".split()
+    "about guys lol lmao bro dude folks team everyone all thanks please pls plz".split()
 )
 _CURRENT_NAME_PREPOSITIONS = frozenset({"in", "at", "from", "near", "across", "around"})
 _QUERY_PHRASE_CONTEXT_WORDS = 4
@@ -316,6 +395,12 @@ def strip_search_discord_tokens(text: str) -> str:
 
 def strip_search_spoilers(text: str) -> str:
     return _SPOILER.sub(" ", text)
+
+
+def sanitize_decision_text(text: str) -> str:
+    cleaned = strip_search_discord_tokens(strip_search_spoilers(text))
+    cleaned = re.sub(r"[^\S\r\n]+", " ", cleaned)
+    return re.sub(r"[ \t]*([\r\n]+)[ \t]*", r"\1", cleaned).strip()
 
 
 def _mask_search_text(text: str) -> str:
@@ -368,6 +453,104 @@ def _specific_query_window(text: str, *, require_freshness: bool = False) -> str
     return None
 
 
+def _decision_markup_content(match: re.Match[str]) -> str:
+    if match.lastgroup in ("block_quote", "line_quote"):
+        return ""
+    if match.lastgroup is not None:
+        return match[match.lastgroup]
+    return match[0][1:-1]
+
+
+def _match_repeat_search(text: str, visible: str) -> tuple[bool, str]:
+    match = _REPEAT_SEARCH.match(visible)
+    if match is None:
+        return False, ""
+    if match["subject"] is None:
+        return True, ""
+    raw_subject = strip_search_spoilers(text[match.start("subject"):match.end("subject")]).strip()
+    if not raw_subject:
+        return True, ""
+    if _SEARCH_SUBJECT_CONNECTOR.match(raw_subject):
+        return False, ""
+    if non_subject := _BARE_SEARCH_NON_SUBJECT.match(raw_subject):
+        if non_subject["pronoun"] and not _has_search_subject(raw_subject[non_subject.end():]):
+            return True, ""
+        return False, ""
+    unwrapped = _MASKED_TEXT.sub(_search_markup_content, raw_subject)
+    unwrapped = re.sub(r"[^\S\r\n]+", " ", unwrapped).strip().rstrip(" \t.,!?;:")
+    unwrapped = _LEADING_PLEASE.sub("", unwrapped).strip()
+    if (
+        _has_search_subject(unwrapped, stopwords=_STOPWORDS | _REPEAT_FILLER_WORDS)
+        and any(char.isalnum() for char in unwrapped)
+    ):
+        return True, unwrapped[:MAX_QUERY_CHARS].rstrip()
+    return True, ""
+
+
+def _strip_decision_openers(text: str) -> str:
+    had_polite = False
+    stripped_search_verb = False
+    while True:
+        if polite := _POLITE_OPENER.match(text):
+            had_polite = True
+            text = text[polite.end():]
+            continue
+        if search_verb := _DECISION_SEARCH_OPENER.match(text):
+            stripped_search_verb = True
+            text = text[search_verb.end():]
+            continue
+        if opener := _DECISION_IMPERATIVE_OPENER.match(text):
+            text = text[opener.end():]
+            continue
+        if google := _GOOGLE_OPENER.match(text):
+            if had_polite or google["colon"]:
+                stripped_search_verb = True
+                text = text[google.end():]
+                continue
+        break
+    if stripped_search_verb:
+        text = _DECISION_TRAILING_AGAIN.sub("", text)
+    return text
+
+
+def is_repeat_search_request(text: str) -> bool:
+    clean = strip_search_discord_tokens(text)
+    matched, _ = _match_repeat_search(clean, _mask_search_text(clean))
+    return matched
+
+
+def _previous_search_query(
+    previous_request: str | None,
+    *,
+    character_name: str | None = None,
+    speaker_names: Collection[str] = (),
+) -> str:
+    if not previous_request:
+        return ""
+    prev_intent = classify_search_request(
+        previous_request,
+        character_name=character_name,
+        speaker_names=speaker_names,
+    )
+    if prev_intent in (SearchIntent.EXPLICIT, SearchIntent.CURRENT):
+        return derive_search_query(previous_request, prev_intent)
+    clean_prev = " ".join(
+        _mask_search_text(strip_search_discord_tokens(previous_request)).replace("\0", " ").split()
+    )
+    if _SMALL_TALK.match(clean_prev):
+        return ""
+    return derive_search_query(previous_request, SearchIntent.NONE)
+
+
+def _match_explicit_search(visible: str) -> re.Match[str] | None:
+    match = _EXPLICIT_SEARCH.match(visible)
+    if match is None:
+        return None
+    if match["google_bare"] and not (match["leading_please"] or match["polite_please"]):
+        return None
+    return match
+
+
 def classify_search_request(
     text: str, *, character_name: str | None = None, speaker_names: Collection[str] = (),
     tools_enabled: bool = False,
@@ -377,11 +560,18 @@ def classify_search_request(
     has_channel_mention = _CHANNEL_MENTION.search(text) is not None
     text = strip_search_discord_tokens(text)
     visible = _mask_search_text(text)
-    explicit = _EXPLICIT_SEARCH.match(visible)
+    is_repeat, _ = _match_repeat_search(text, visible)
+    if is_repeat:
+        return SearchIntent.EXPLICIT
+    explicit = _match_explicit_search(visible)
     if explicit is not None:
         remainder = visible[explicit.end():]
         raw_remainder = text[explicit.end():]
-        if explicit["look_up"]:
+        single_line_explicit = bool(
+            explicit["look_up"] or explicit["try_search"]
+            or explicit["google_colon"] or explicit["google_bare"]
+        )
+        if single_line_explicit:
             first_line = re.split(r"[\r\n]", raw_remainder, maxsplit=1)[0]
             remainder = remainder[:len(first_line)]
             if raw_remainder.strip() and not remainder.strip():
@@ -389,18 +579,19 @@ def classify_search_request(
             raw_remainder = first_line
         subject = remainder.lstrip()
         raw_subject = strip_search_spoilers(raw_remainder).lstrip()
-        polite = explicit["leading_please"] or explicit["polite_question"]
         if _SEARCH_SUBJECT_CONNECTOR.match(raw_subject):
             return SearchIntent.NONE
         if explicit["bare_search_for"] and (non_subject := _BARE_SEARCH_NON_SUBJECT.match(raw_subject)):
             if non_subject["pronoun"] and not _has_search_subject(raw_subject[non_subject.end():]):
                 return SearchIntent.EXPLICIT
             return SearchIntent.NONE
-        if subject and explicit["look_up"] and not polite:
-            if not (
-                subject[:1].isupper()
-                or raw_subject.startswith(('"', "'", "“", "‘"))
-                or _specific_query_window(subject) is not None
+        if explicit["try_search"]:
+            if _BARE_SEARCH_NON_SUBJECT.match(raw_subject):
+                return SearchIntent.NONE
+            if (
+                not explicit["try_for"]
+                and not explicit["try_colon"]
+                and _TRY_SEARCH_NON_SUBJECT.match(raw_subject)
             ):
                 return SearchIntent.NONE
         if not subject or _has_search_subject(subject):
@@ -408,7 +599,7 @@ def classify_search_request(
         if subject.startswith("\0"):
             markup = _MASKED_TEXT.search(raw_subject)
             if markup is not None and (
-                not explicit["look_up"] or _has_search_subject(_search_markup_content(markup))
+                not single_line_explicit or _has_search_subject(_search_markup_content(markup))
             ):
                 return SearchIntent.EXPLICIT
         return SearchIntent.NONE
@@ -472,11 +663,27 @@ def classify_search_request(
     return SearchIntent.NONE
 
 
-def derive_search_query(text: str, intent: SearchIntent) -> str:
+def derive_search_query(
+    text: str,
+    intent: SearchIntent,
+    *,
+    character_name: str | None = None,
+    speaker_names: Collection[str] = (),
+    previous_request: str | None = None,
+) -> str:
     text = strip_search_discord_tokens(text)
     visible = _mask_search_text(text)
     if intent is SearchIntent.EXPLICIT:
-        prefix = _EXPLICIT_SEARCH.match(visible)
+        is_repeat, repeat_subject = _match_repeat_search(text, visible)
+        if is_repeat:
+            if repeat_subject:
+                return repeat_subject
+            return _previous_search_query(
+                previous_request,
+                character_name=character_name,
+                speaker_names=speaker_names,
+            )
+        prefix = _match_explicit_search(visible)
         if prefix is not None:
             text = text[prefix.end():]
             if prefix["bare_search_for"] and _BARE_SEARCH_NON_SUBJECT.match(strip_search_spoilers(text).lstrip()):
@@ -485,14 +692,26 @@ def derive_search_query(text: str, intent: SearchIntent) -> str:
     elif intent is SearchIntent.CURRENT:
         visible = _specific_query_window(visible, require_freshness=True) or ""
     else:
-        visible = re.sub(r"\0+", " ", visible).lstrip()
+        is_repeat, repeat_subject = _match_repeat_search(text, visible)
+        if is_repeat:
+            if repeat_subject:
+                return repeat_subject
+            return _previous_search_query(
+                previous_request,
+                character_name=character_name,
+                speaker_names=speaker_names,
+            )
+        visible = _MASKED_TEXT.sub(_decision_markup_content, strip_search_spoilers(text)).lstrip()
     visible = re.sub(r"[^\S\r\n]+", " ", visible)
     text = re.split(r"[\r\n]", visible, maxsplit=1)[0]
+    if intent not in (SearchIntent.EXPLICIT, SearchIntent.CURRENT):
+        text = _strip_decision_openers(text)
     text = _LEADING_PLEASE.sub("", text).strip().rstrip(" \t.,!?;:")
+    if intent not in (SearchIntent.EXPLICIT, SearchIntent.CURRENT):
+        text = _TRAILING_PLEASE.sub("", text).strip().rstrip(" \t.,!?;:")
     query = text[:MAX_QUERY_CHARS].rstrip()
-    if intent is SearchIntent.AMBIGUOUS:
-        subject = _IMPERATIVE.sub("", _REQUEST_OPENER.sub("", query), count=1)
-        has_subject = _has_search_subject(subject, stopwords=_CURRENT_QUERY_STOPWORDS)
+    if intent not in (SearchIntent.EXPLICIT, SearchIntent.CURRENT):
+        has_subject = _has_search_subject(query, stopwords=_CURRENT_QUERY_STOPWORDS)
     else:
         has_subject = _has_search_subject(text)
     return query if has_subject and any(char.isalnum() for char in query) else ""
@@ -514,7 +733,7 @@ def measure_search_continuation_wire_bytes(model: str, messages: tuple[ChatMessa
     return len(serialize_tool_request_bytes(model, probe, max_tool_calls=TOOL_MAX_CALLS))
 
 
-def _is_search_denial(reply: str) -> bool:
+def is_search_denial(reply: str) -> bool:
     reply = _SEARCH_DENIAL_FILLER.sub("", reply, count=1)
     denial = _SEARCH_DENIAL.search(reply)
     if denial is None:
@@ -583,6 +802,7 @@ class ToolTurnOutcome:
     round_one_duration_s: float | None = None
     round_two_duration_s: float | None = None
     trusted_reply: bool = False
+    search_ran: bool = False
     search_succeeded: bool = False
     is_search_status: bool = False
 
@@ -836,9 +1056,12 @@ async def decide_search(
     is_fresh: Callable[[], bool],
     clock: Callable[[], float],
 ) -> bool:
+    clean_text = sanitize_decision_text(text)
     search_reserve = web_search_timeout_s + TOOL_ROUND_TWO_RESERVE_S
     if not is_fresh():
         category = "stale"
+    elif not clean_text:
+        category = "none"
     elif turn_deadline - (started := clock()) <= search_reserve + _SEARCH_DECISION_TIMEOUT_S:
         category = "budget"
     else:
@@ -849,7 +1072,7 @@ async def decide_search(
                     base_url, model, api_key,
                     (
                         ChatMessage("system", _SEARCH_DECISION_INSTRUCTION),
-                        ChatMessage("user", text[:MAX_INPUT_CHARS]),
+                        ChatMessage("user", clean_text[:MAX_INPUT_CHARS]),
                     ),
                     tools=None, timeout=timeout, max_tokens=_SEARCH_DECISION_MAX_TOKENS,
                     full_text=True,
@@ -1006,7 +1229,7 @@ async def run_tool_turn(
                 category = "unexpected_tool_calls"
             elif not turn.text.strip():
                 category = "empty_text"
-            elif grounded and _is_search_denial(turn.text):
+            elif grounded and is_search_denial(turn.text):
                 category = "search_denial"
             else:
                 category = "ok"
@@ -1032,20 +1255,20 @@ async def run_tool_turn(
             return replace(retry, round_one_duration_s=outcome.round_one_duration_s)
         return outcome
 
-    def _search_status(reply: str) -> ToolTurnOutcome:
+    def _search_status(reply: str, *, search_ran: bool = False) -> ToolTurnOutcome:
         if not is_fresh():
             return ToolTurnOutcome(reply=None, suppressed=True)
-        return ToolTurnOutcome(reply=reply, trusted_reply=True, is_search_status=True)
+        return ToolTurnOutcome(reply=reply, trusted_reply=True, search_ran=search_ran, is_search_status=True)
 
-    def _blocked_status(block: BlockedSearch) -> ToolTurnOutcome:
+    def _blocked_status(block: BlockedSearch, *, search_ran: bool = False) -> ToolTurnOutcome:
         _log_tool_activity(tool_name=spec.name, duration_ms=0.0, result_count=0, category=block.reason)
-        return _search_status(block.reply)
+        return _search_status(block.reply, search_ran=search_ran)
 
     arguments = json.dumps({"query": search_query}, ensure_ascii=False, separators=(",", ":"))
     validated_args, _ = validate_tool_arguments(arguments, spec.parameters)
     if validated_args is None:
         _log_tool_activity(tool_name=spec.name, duration_ms=0.0, result_count=0, category="bad_args")
-        return _search_status(_SEARCH_FAILED_REPLY)
+        return _search_status(SEARCH_FAILED_REPLY)
 
     query = strip_search_discord_tokens(strip_search_spoilers(validated_args["query"]))
     approved = query or None
@@ -1060,7 +1283,7 @@ async def run_tool_turn(
             approved = BlockedSearch("query_guard")
     if approved is None:
         _log_tool_activity(tool_name=spec.name, duration_ms=0.0, result_count=0, category="bad_args")
-        return _search_status(_SEARCH_FAILED_REPLY)
+        return _search_status(SEARCH_FAILED_REPLY)
     if isinstance(approved, BlockedSearch):
         return _blocked_status(approved)
     validated_args["query"] = approved
@@ -1079,13 +1302,13 @@ async def run_tool_turn(
         minimal_wire_bytes = measure_search_continuation_wire_bytes(model, messages)
     except ChatProviderError:
         _log_tool_activity(tool_name=spec.name, duration_ms=0.0, result_count=0, category="bad_args")
-        return _search_status(_SEARCH_FAILED_REPLY)
+        return _search_status(SEARCH_FAILED_REPLY)
     if (
         effective_max_result_bytes < utf8_byte_length(_MINIMAL_RESULT_PROBE)
         or minimal_wire_bytes > MAX_TOOL_WIRE_BYTES
     ):
         _log_tool_activity(tool_name=spec.name, duration_ms=0.0, result_count=0, category="continuation_budget")
-        return _search_status(_SEARCH_FAILED_REPLY)
+        return _search_status(SEARCH_FAILED_REPLY)
 
     if not is_fresh():
         return ToolTurnOutcome(reply=None, suppressed=True)
@@ -1123,15 +1346,15 @@ async def run_tool_turn(
     )
 
     if tool_result.error_category == "query_not_filtered" and core_filters_enabled:
-        return _blocked_status(BlockedSearch("query_guard"))
+        return _blocked_status(BlockedSearch("query_guard"), search_ran=True)
     hits = tool_result.hits
     if privacy.prompt_guard is not None and hits:
         hits = drop_prompt_leaking_hits(hits, ctx=privacy)
     if not hits and (tool_result.ok or tool_result.error_category == "empty_results"):
-        return _search_status(_SEARCH_EMPTY_REPLY)
+        return _search_status(_SEARCH_EMPTY_REPLY, search_ran=True)
     if not tool_result.ok:
-        status = _SEARCH_STATUS_BY_ERROR.get(tool_result.error_category, _SEARCH_FAILED_REPLY)
-        return _search_status(status)
+        status = _SEARCH_STATUS_BY_ERROR.get(tool_result.error_category, SEARCH_FAILED_REPLY)
+        return _search_status(status, search_ran=True)
 
     def _measure_result_wire(result: str) -> int:
         continuation = _search_answer_messages(messages, result)
@@ -1150,7 +1373,7 @@ async def run_tool_turn(
     except (ChatProviderError, ValueError):
         packed = None
     if packed is None:
-        return _search_status(_SEARCH_EMPTY_REPLY)
+        return _search_status(_SEARCH_EMPTY_REPLY, search_ran=True)
 
     result_json_str, _ = packed
     outcome = await _request_answer(_search_answer_messages(messages, result_json_str), grounded=True)
@@ -1162,6 +1385,6 @@ async def run_tool_turn(
     if outcome.failed:
         return replace(
             outcome, reply=SEARCH_ANSWER_REPLY, failed=False, trusted_reply=True,
-            search_succeeded=True, is_search_status=True,
+            search_ran=True, search_succeeded=True, is_search_status=True,
         )
-    return replace(outcome, search_succeeded=True)
+    return replace(outcome, search_ran=True, search_succeeded=True)
