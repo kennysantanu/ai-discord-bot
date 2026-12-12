@@ -53,6 +53,7 @@ from aibot.core.chat_settings import (
 )
 from aibot.core.chat_tools import (
     SEARCH_ANSWER_REPLY,
+    SEARCH_FAILED_REPLY,
     SEARCH_REFERENCE_OVERHEAD_BYTES,
     SEARCH_STATUS_REPLIES,
     SEARCH_SUBJECT_REPLY,
@@ -65,9 +66,12 @@ from aibot.core.chat_tools import (
     decide_search,
     derive_search_query,
     has_valid_tool_timeout_budget,
+    is_repeat_search_request,
+    is_search_denial,
     is_text_tool_call,
     measure_search_continuation_wire_bytes,
     run_tool_turn,
+    sanitize_decision_text,
     strip_search_discord_tokens,
     strip_search_spoilers,
 )
@@ -342,11 +346,39 @@ def _clean_ambient_text(item: Any, bot_mention_re: re.Pattern[str]) -> str:
     return cleaned.strip()
 
 
+def _history_replies_to_bot(item: Any, channel_id: int | None, bot_id: int) -> bool:
+    msg_type = getattr(item, "type", None)
+    is_reply = (
+        msg_type is discord.MessageType.reply
+        or msg_type == 19
+        or msg_type == "reply"
+        or getattr(msg_type, "value", None) == 19
+        or getattr(msg_type, "name", None) == "reply"
+    )
+    if not is_reply:
+        return False
+    reference = getattr(item, "reference", None)
+    if reference is None:
+        return False
+    ref_channel_id = getattr(reference, "channel_id", None)
+    if channel_id is not None and ref_channel_id is not None and ref_channel_id != channel_id:
+        return False
+    target = getattr(reference, "resolved", None)
+    if isinstance(target, discord.DeletedReferencedMessage):
+        return False
+    if target is None:
+        target = getattr(reference, "cached_message", None)
+    if target is None:
+        return False
+    return getattr(getattr(target, "author", None), "id", None) == bot_id
+
+
 def filter_history_messages(
     raw_messages: Sequence[Any],
     *,
     bot_id: int,
     fallback_reply: str,
+    channel_id: int | None = None,
 ) -> list[TranscriptRecord]:
     """Filter newest-first Discord history messages into typed transcript records."""
     bot_mention_re = re.compile(rf"<@!?{bot_id}>")
@@ -386,14 +418,24 @@ def filter_history_messages(
                     source="bot",
                     speaker=sanitize_char_name(raw_name),
                     text=cleaned,
+                    author_id=author_id,
                 )
             )
         else:
+            item_channel_id = (
+                channel_id if channel_id is not None else getattr(getattr(item, "channel", None), "id", None)
+            )
+            addressed_to_bot = (
+                bot_mention_re.search(raw_content) is not None
+                or _history_replies_to_bot(item, item_channel_id, bot_id)
+            )
             records.append(
                 TranscriptRecord(
                     source="member",
                     speaker=sanitize_user_name(raw_name),
                     text=cleaned,
+                    author_id=author_id,
+                    addressed_to_bot=addressed_to_bot,
                 )
             )
     return records
@@ -553,6 +595,7 @@ class MentionChat:
             raw_messages,
             bot_id=bot_id,
             fallback_reply=fallback_reply,
+            channel_id=getattr(channel, "id", None),
         )
         return records, True, False
 
@@ -637,7 +680,11 @@ class MentionChat:
             reply = row.fallback_reply
             trusted_reply = True
             read_history_denied = False
+            search_enabled = False
+            search_requested = False
+            search_ran = False
             search_succeeded = False
+            search_status_reply: str | None = None
             tool_turn_freshness: Callable[[], bool] | None = None
             mentioned_users = frozenset(
                 member.id for member in (getattr(message, "mentions", ()) or ())
@@ -680,6 +727,7 @@ class MentionChat:
                 character_name = profile.card.name if profile.card is not None else None
                 search_request = mention.sub("", content, count=1).strip()
                 search_enabled = any(spec.name == WEB_SEARCH_TOOL_NAME for spec in available_specs)
+                repeat_search = is_repeat_search_request(search_request)
                 intent = classify_search_request(
                     search_request, character_name=character_name, tools_enabled=search_enabled,
                 )
@@ -688,6 +736,7 @@ class MentionChat:
                 if (
                     intent is SearchIntent.EXPLICIT and search_query is None
                     and search_enabled
+                    and not repeat_search
                 ):
                     local_reply = SEARCH_SUBJECT_REPLY
                 else:
@@ -737,10 +786,32 @@ class MentionChat:
                         if not self._current_and_eligible(message, row.revision):
                             return
 
-                if intent in (SearchIntent.CURRENT, SearchIntent.AMBIGUOUS):
-                    speaker_names = {record.speaker for record in history_records if record.source == "member"}
-                    if author_name:
-                        speaker_names.add(author_name)
+                speaker_names = {record.speaker for record in history_records if record.source == "member"}
+                if author_name:
+                    speaker_names.add(author_name)
+                previous_request: str | None = None
+                if repeat_search and search_query is None and history_records:
+                    for record in history_records:
+                        if (
+                            record.source == "member"
+                            and record.author_id == author.id
+                            and record.addressed_to_bot
+                        ):
+                            if is_repeat_search_request(record.text) and not derive_search_query(
+                                record.text, SearchIntent.EXPLICIT,
+                            ):
+                                continue
+                            previous_request = record.text
+                            break
+                    if previous_request is not None:
+                        search_query = derive_search_query(
+                            text,
+                            SearchIntent.EXPLICIT,
+                            character_name=character_name,
+                            speaker_names=speaker_names,
+                            previous_request=previous_request,
+                        ) or None
+                elif intent is SearchIntent.CURRENT:
                     intent = classify_search_request(
                         search_request, character_name=character_name, tools_enabled=search_enabled,
                         speaker_names=speaker_names,
@@ -748,57 +819,179 @@ class MentionChat:
                 if intent is SearchIntent.CURRENT and row.privacy.core_filters_enabled:
                     search_query = derive_search_query(text, intent) or None
 
-                try:
-                    settings = load_runtime_chat_settings(
-                        self.conn, key_file=self.config.chat_key_file
-                    )
-                    if (
-                        not settings.enabled
-                        or settings.revision != row.revision
-                        or not self._current_and_eligible(message, row.revision)
-                    ):
-                        return
+                if repeat_search and search_query is None:
+                    intent = SearchIntent.NONE
+                search_requested = repeat_search or intent in (SearchIntent.EXPLICIT, SearchIntent.CURRENT)
 
-                    turn_deadline = turn_started + (
-                        row.tool_turn_timeout_s if available_specs else MAX_TOOL_TURN_TIMEOUT_S
-                    )
-                    advertised_names = tuple(spec.name for spec in available_specs)
-
-                    def _is_tool_fresh() -> bool:
-                        return check_tool_turn_freshness(
-                            self.conn,
-                            expected_revision=row.revision,
-                            guild_id=guild_id,
-                            channel_id=channel_id,
-                            parent_id=parent_id,
-                            required_tools=advertised_names,
+                if intent is SearchIntent.EXPLICIT and search_query is None and search_enabled:
+                    reply = SEARCH_SUBJECT_REPLY
+                else:
+                    try:
+                        settings = load_runtime_chat_settings(
+                            self.conn, key_file=self.config.chat_key_file
                         )
-
-                    if intent is SearchIntent.AMBIGUOUS and row.privacy.core_filters_enabled:
-                        tool_turn_freshness = _is_tool_fresh
-                        # Accept wasted calls on prompt size failures. The turn deadline bounds them.
-                        if await decide_search(
-                            provider=self.provider,
-                            base_url=settings.base_url,
-                            model=settings.model,
-                            api_key=settings.api_key,
-                            text=search_request,
-                            turn_deadline=turn_deadline,
-                            web_search_timeout_s=row.web_search_timeout_s,
-                            is_fresh=_is_tool_fresh,
-                            clock=self.clock,
+                        if (
+                            not settings.enabled
+                            or settings.revision != row.revision
+                            or not self._current_and_eligible(message, row.revision)
                         ):
-                            search_query = derive_search_query(text, intent) or None
-                        if not _is_tool_fresh():
                             return
 
-                    canary = token_hex(16) if row.privacy.privacy_prompt_leakage else None
-                    assembled_tool = None
-                    search_text = strip_search_spoilers(text)
-                    preselected_query = search_query if search_enabled else None
-                    if available_specs and search_text.strip():
-                        try:
-                            assembled_tool = assemble_tool_prompt(
+                        turn_deadline = turn_started + (
+                            row.tool_turn_timeout_s if available_specs else MAX_TOOL_TURN_TIMEOUT_S
+                        )
+                        advertised_names = tuple(spec.name for spec in available_specs)
+
+                        def _is_tool_fresh() -> bool:
+                            return check_tool_turn_freshness(
+                                self.conn,
+                                expected_revision=row.revision,
+                                guild_id=guild_id,
+                                channel_id=channel_id,
+                                parent_id=parent_id,
+                                required_tools=advertised_names,
+                            )
+
+                        search_text = strip_search_spoilers(text)
+                        decision_text = sanitize_decision_text(text)
+                        if (
+                            search_enabled
+                            and row.privacy.core_filters_enabled
+                            and search_query is None
+                            and decision_text
+                        ):
+                            tool_turn_freshness = _is_tool_fresh
+                            # Accept wasted calls on prompt size failures. The turn deadline bounds them.
+                            if await decide_search(
+                                provider=self.provider,
+                                base_url=settings.base_url,
+                                model=settings.model,
+                                api_key=settings.api_key,
+                                text=decision_text,
+                                turn_deadline=turn_deadline,
+                                web_search_timeout_s=row.web_search_timeout_s,
+                                is_fresh=_is_tool_fresh,
+                                clock=self.clock,
+                            ):
+                                search_requested = True
+                                search_query = derive_search_query(
+                                    text,
+                                    SearchIntent.NONE,
+                                    character_name=character_name,
+                                    speaker_names=speaker_names,
+                                    previous_request=previous_request,
+                                ) or None
+                            if not _is_tool_fresh():
+                                return
+
+                        canary = token_hex(16) if row.privacy.privacy_prompt_leakage else None
+                        assembled_tool = None
+                        preselected_query = search_query if search_enabled else None
+                        if available_specs and search_text.strip():
+                            try:
+                                assembled_tool = assemble_tool_prompt(
+                                    profile=prompt_profile,
+                                    user_text=text,
+                                    author_name=author_name,
+                                    context_tokens=row.context_tokens,
+                                    context_messages=row.context_messages,
+                                    history_records=history_records,
+                                    prompt_canary=canary,
+                                    reference_bytes=(
+                                        row.tool_output_bytes + SEARCH_REFERENCE_OVERHEAD_BYTES
+                                        if preselected_query is not None else 0
+                                    ),
+                                )
+                            except ToolPromptBudgetError:
+                                assembled_tool = None
+
+                        if assembled_tool is not None:
+                            try:
+                                if preselected_query is not None:
+                                    wire_bytes = measure_search_continuation_wire_bytes(
+                                        settings.model, assembled_tool.messages,
+                                    )
+                                else:
+                                    wire_bytes = len(serialize_tool_request_bytes(
+                                        settings.model,
+                                        assembled_tool.messages,
+                                        max_tokens=DEFAULT_MAX_TOKENS,
+                                        max_tool_calls=TOOL_MAX_CALLS,
+                                    ))
+                                if wire_bytes > MAX_TOOL_WIRE_BYTES:
+                                    assembled_tool = None
+                            except ChatProviderError:
+                                assembled_tool = None
+
+                        session_id = build_mention_session_id(guild_id, channel_id, author.id)
+
+                        use_plain_answer = assembled_tool is None
+                        if assembled_tool is not None:
+                            if canary is not None:
+                                privacy = replace(privacy, prompt_leakage=PromptLeakageGuard.from_sections(
+                                    canary, assembled_tool.protected_sections,
+                                ))
+                            if row.context_messages > 0 and history_fetch_ok:
+                                if not history_records:
+                                    logger.debug(
+                                        "channel_context_unavailable",
+                                        extra={
+                                            "category": "channel_context_unavailable",
+                                            "reason": "empty_window",
+                                        },
+                                    )
+                                elif assembled_tool.admitted_history == 0:
+                                    logger.debug(
+                                        "channel_context_unavailable",
+                                        extra={
+                                            "category": "channel_context_unavailable",
+                                            "reason": "history_budget",
+                                        },
+                                    )
+                            tool_turn_freshness = _is_tool_fresh
+                            outcome = await run_tool_turn(
+                                provider=self.provider,
+                                base_url=settings.base_url,
+                                model=settings.model,
+                                api_key=settings.api_key,
+                                session_id=session_id,
+                                messages=assembled_tool.messages,
+                                advertised_specs=available_specs,
+                                context_tokens=row.context_tokens,
+                                tool_turn_timeout_s=row.tool_turn_timeout_s,
+                                web_search_timeout_s=row.web_search_timeout_s,
+                                tool_output_bytes=row.tool_output_bytes,
+                                web_search_max_results=row.web_search_max_results,
+                                web_search_requests_per_minute=row.web_search_requests_per_minute,
+                                is_fresh=_is_tool_fresh,
+                                clock=self.clock,
+                                request_text=strip_search_discord_tokens(search_text),
+                                privacy=privacy,
+                                search_query=preselected_query,
+                                turn_deadline=turn_deadline,
+                            )
+                            if outcome.suppressed:
+                                return
+                            search_ran = outcome.search_ran
+                            search_succeeded = outcome.search_succeeded
+                            if outcome.is_search_status:
+                                search_status_reply = outcome.reply
+                            if outcome.is_search_status and intent is not SearchIntent.EXPLICIT:
+                                if not _is_tool_fresh():
+                                    return
+                                # The fallback may answer from memory after the evidence answer fails.
+                                use_plain_answer = True
+                            elif outcome.failed or outcome.reply is None:
+                                logger.warning(
+                                    "chat request failed",
+                                    extra={"category": outcome.failure_category or "request_failed"},
+                                )
+                                reply = FAILURE_REPLY
+                            else:
+                                reply = outcome.reply
+                                trusted_reply = outcome.trusted_reply
+                        if use_plain_answer:
+                            assembled = assemble_prompt(
                                 profile=prompt_profile,
                                 user_text=text,
                                 author_name=author_name,
@@ -806,181 +999,95 @@ class MentionChat:
                                 context_messages=row.context_messages,
                                 history_records=history_records,
                                 prompt_canary=canary,
-                                reference_bytes=(
-                                    row.tool_output_bytes + SEARCH_REFERENCE_OVERHEAD_BYTES
-                                    if preselected_query is not None else 0
-                                ),
                             )
-                        except ToolPromptBudgetError:
-                            assembled_tool = None
-
-                    if assembled_tool is not None:
-                        try:
-                            if preselected_query is not None:
-                                wire_bytes = measure_search_continuation_wire_bytes(
-                                    settings.model, assembled_tool.messages,
-                                )
-                            else:
-                                wire_bytes = len(serialize_tool_request_bytes(
-                                    settings.model,
-                                    assembled_tool.messages,
-                                    max_tokens=DEFAULT_MAX_TOKENS,
-                                    max_tool_calls=TOOL_MAX_CALLS,
+                            if canary is not None:
+                                privacy = replace(privacy, prompt_leakage=PromptLeakageGuard.from_sections(
+                                    canary, assembled.protected_sections,
                                 ))
-                            if wire_bytes > MAX_TOOL_WIRE_BYTES:
-                                assembled_tool = None
-                        except ChatProviderError:
-                            assembled_tool = None
-
-                    session_id = build_mention_session_id(guild_id, channel_id, author.id)
-
-                    use_plain_answer = assembled_tool is None
-                    if assembled_tool is not None:
-                        if canary is not None:
-                            privacy = replace(privacy, prompt_leakage=PromptLeakageGuard.from_sections(
-                                canary, assembled_tool.protected_sections,
-                            ))
-                        if row.context_messages > 0 and history_fetch_ok:
-                            if not history_records:
-                                logger.debug(
-                                    "channel_context_unavailable",
-                                    extra={
-                                        "category": "channel_context_unavailable",
-                                        "reason": "empty_window",
-                                    },
-                                )
-                            elif assembled_tool.admitted_history == 0:
-                                logger.debug(
-                                    "channel_context_unavailable",
-                                    extra={
-                                        "category": "channel_context_unavailable",
-                                        "reason": "history_budget",
-                                    },
-                                )
-                        tool_turn_freshness = _is_tool_fresh
-                        outcome = await run_tool_turn(
-                            provider=self.provider,
-                            base_url=settings.base_url,
-                            model=settings.model,
-                            api_key=settings.api_key,
-                            session_id=session_id,
-                            messages=assembled_tool.messages,
-                            advertised_specs=available_specs,
-                            context_tokens=row.context_tokens,
-                            tool_turn_timeout_s=row.tool_turn_timeout_s,
-                            web_search_timeout_s=row.web_search_timeout_s,
-                            tool_output_bytes=row.tool_output_bytes,
-                            web_search_max_results=row.web_search_max_results,
-                            web_search_requests_per_minute=row.web_search_requests_per_minute,
-                            is_fresh=_is_tool_fresh,
-                            clock=self.clock,
-                            request_text=strip_search_discord_tokens(search_text),
-                            privacy=privacy,
-                            search_query=preselected_query,
-                            turn_deadline=turn_deadline,
-                        )
-                        if outcome.suppressed:
-                            return
-                        search_succeeded = outcome.search_succeeded
-                        if outcome.is_search_status and intent is not SearchIntent.EXPLICIT:
-                            if not _is_tool_fresh():
+                            if row.context_messages > 0 and history_fetch_ok:
+                                if not history_records:
+                                    logger.debug(
+                                        "channel_context_unavailable",
+                                        extra={
+                                            "category": "channel_context_unavailable",
+                                            "reason": "empty_window",
+                                        },
+                                    )
+                                elif assembled.admitted_history == 0:
+                                    logger.debug(
+                                        "channel_context_unavailable",
+                                        extra={
+                                            "category": "channel_context_unavailable",
+                                            "reason": "history_budget",
+                                        },
+                                    )
+                            if not self._current_and_eligible(message, row.revision):
                                 return
-                            # The fallback may answer from memory after the evidence answer fails.
-                            use_plain_answer = True
-                        elif outcome.failed or outcome.reply is None:
-                            logger.warning(
-                                "chat request failed",
-                                extra={"category": outcome.failure_category or "request_failed"},
+                            logger.debug(
+                                "chat prompt assembled",
+                                extra={
+                                    "is_legacy": assembled.is_legacy,
+                                    "context_state": assembled.context_state,
+                                    "admitted_history": assembled.admitted_history,
+                                    "skipped_history": assembled.skipped_history,
+                                    "system_bytes": assembled.system_bytes,
+                                    "user_bytes": assembled.user_bytes,
+                                    "total_bytes": assembled.total_bytes,
+                                    "estimated_tokens": assembled.estimated_tokens,
+                                    "trimmed_fields": list(assembled.trimmed_fields),
+                                    "omitted_fields": list(assembled.omitted_fields),
+                                    "admitted_examples": assembled.admitted_examples,
+                                    "skipped_examples": assembled.skipped_examples,
+                                    "admitted_lore": assembled.admitted_lore,
+                                    "skipped_lore": assembled.skipped_lore,
+                                    "lore_bytes": assembled.lore_bytes,
+                                    "user_truncated": assembled.user_truncated,
+                                },
                             )
-                            reply = FAILURE_REPLY
-                        else:
-                            reply = outcome.reply
-                            trusted_reply = outcome.trusted_reply
-                    if use_plain_answer:
-                        assembled = assemble_prompt(
-                            profile=prompt_profile,
-                            user_text=text,
-                            author_name=author_name,
-                            context_tokens=row.context_tokens,
-                            context_messages=row.context_messages,
-                            history_records=history_records,
-                            prompt_canary=canary,
-                        )
-                        if canary is not None:
-                            privacy = replace(privacy, prompt_leakage=PromptLeakageGuard.from_sections(
-                                canary, assembled.protected_sections,
-                            ))
-                        if row.context_messages > 0 and history_fetch_ok:
-                            if not history_records:
-                                logger.debug(
-                                    "channel_context_unavailable",
-                                    extra={
-                                        "category": "channel_context_unavailable",
-                                        "reason": "empty_window",
-                                    },
+                            projection = {"full_text": True} if canary is not None else {}
+                            remaining = turn_deadline - self.clock()
+                            if remaining <= 0:
+                                raise ChatProviderError("deadline")
+                            async with asyncio.timeout(remaining):
+                                response = await self.provider.complete(
+                                    settings.base_url,
+                                    settings.model,
+                                    settings.api_key,
+                                    list(assembled.messages),
+                                    session_id=session_id,
+                                    **projection,
                                 )
-                            elif assembled.admitted_history == 0:
-                                logger.debug(
-                                    "channel_context_unavailable",
-                                    extra={
-                                        "category": "channel_context_unavailable",
-                                        "reason": "history_budget",
-                                    },
-                                )
-                        if not self._current_and_eligible(message, row.revision):
-                            return
-                        logger.debug(
-                            "chat prompt assembled",
-                            extra={
-                                "is_legacy": assembled.is_legacy,
-                                "context_state": assembled.context_state,
-                                "admitted_history": assembled.admitted_history,
-                                "skipped_history": assembled.skipped_history,
-                                "system_bytes": assembled.system_bytes,
-                                "user_bytes": assembled.user_bytes,
-                                "total_bytes": assembled.total_bytes,
-                                "estimated_tokens": assembled.estimated_tokens,
-                                "trimmed_fields": list(assembled.trimmed_fields),
-                                "omitted_fields": list(assembled.omitted_fields),
-                                "admitted_examples": assembled.admitted_examples,
-                                "skipped_examples": assembled.skipped_examples,
-                                "admitted_lore": assembled.admitted_lore,
-                                "skipped_lore": assembled.skipped_lore,
-                                "lore_bytes": assembled.lore_bytes,
-                                "user_truncated": assembled.user_truncated,
-                            },
-                        )
-                        projection = {"full_text": True} if canary is not None else {}
-                        remaining = turn_deadline - self.clock()
-                        if remaining <= 0:
-                            raise ChatProviderError("deadline")
-                        async with asyncio.timeout(remaining):
-                            response = await self.provider.complete(
-                                settings.base_url,
-                                settings.model,
-                                settings.api_key,
-                                list(assembled.messages),
-                                session_id=session_id,
-                                **projection,
-                            )
-                        reply = response.text if isinstance(response, FullReply) else response
-                        trusted_reply = False
-                except asyncio.CancelledError:
-                    raise
-                except ChatProviderError as exc:
-                    logger.warning("chat request failed", extra={"category": exc.category})
-                    reply = FAILURE_REPLY
-                except TimeoutError:
-                    logger.warning("chat request failed", extra={"category": "deadline"})
-                    reply = FAILURE_REPLY
-                except Exception:
-                    logger.warning("chat request failed", extra={"category": "request_failed"})
-                    reply = FAILURE_REPLY
+                            reply = response.text if isinstance(response, FullReply) else response
+                            trusted_reply = False
+                    except asyncio.CancelledError:
+                        raise
+                    except ChatProviderError as exc:
+                        logger.warning("chat request failed", extra={"category": exc.category})
+                        reply = FAILURE_REPLY
+                    except TimeoutError:
+                        logger.warning("chat request failed", extra={"category": "deadline"})
+                        reply = FAILURE_REPLY
+                    except Exception:
+                        logger.warning("chat request failed", extra={"category": "request_failed"})
+                        reply = FAILURE_REPLY
 
             try:
                 reply = filter_reply(reply, ctx=privacy, trusted=trusted_reply)
                 if is_text_tool_call(reply):
                     reply = FAILURE_REPLY
+                if (
+                    search_enabled
+                    and row.privacy.core_filters_enabled
+                    and not trusted_reply
+                    and is_search_denial(reply)
+                    and (search_requested or search_ran)
+                ):
+                    if search_succeeded:
+                        reply = SEARCH_ANSWER_REPLY
+                    elif not search_ran:
+                        reply = SEARCH_FAILED_REPLY
+                    elif search_status_reply is not None:
+                        reply = search_status_reply
                 if search_succeeded and (
                     reply == FAILURE_REPLY or (use_plain_answer and reply == PROMPT_LEAKAGE_REPLY)
                 ):

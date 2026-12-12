@@ -489,21 +489,219 @@ class TestSearchIntent(unittest.TestCase):
                 self.assertIs(classify_search_request(prompt), SearchIntent.NONE)
         self.assertIs(classify_search_request("can you look up the weather in tokyo"), SearchIntent.EXPLICIT)
 
-    def test_bare_look_up_requires_uppercase_or_query_phrase(self):
-        for prompt, intent in (
-            ("look up the stairs, he's coming", SearchIntent.NONE),
-            ("look up there is a bird outside", SearchIntent.NONE),
-            ("look up the weather for now", SearchIntent.NONE),
-            ("Look up python releases", SearchIntent.NONE),
-            ("look up Tokyo", SearchIntent.EXPLICIT),
-            ("look up the weather in tokyo", SearchIntent.EXPLICIT),
-            ("can you look up python", SearchIntent.EXPLICIT),
-            ("could you look up python", SearchIntent.EXPLICIT),
-            ("would you look up python", SearchIntent.EXPLICIT),
-            ("please look up python", SearchIntent.EXPLICIT),
+    def test_bare_look_up_accepts_lowercase_subjects(self):
+        for prompt, intent, expected_query in (
+            ("look up python releases", SearchIntent.EXPLICIT, "python releases"),
+            ("Look up python releases", SearchIntent.EXPLICIT, "python releases"),
+            ("look up the moon mario meme", SearchIntent.EXPLICIT, "the moon mario meme"),
+            ("look up Tokyo", SearchIntent.EXPLICIT, "Tokyo"),
+            ("look up the weather in tokyo", SearchIntent.EXPLICIT, "the weather in tokyo"),
+            ("can you look up python", SearchIntent.EXPLICIT, "python"),
+            ("could you look up python", SearchIntent.EXPLICIT, "python"),
+            ("would you look up python", SearchIntent.EXPLICIT, "python"),
+            ("please look up python", SearchIntent.EXPLICIT, "python"),
+            ("look up it", SearchIntent.NONE, None),
+            ("look up there", SearchIntent.NONE, None),
+            ("look up at me", SearchIntent.NONE, None),
         ):
             with self.subTest(prompt=prompt):
                 self.assertIs(classify_search_request(prompt), intent)
+                if expected_query is not None:
+                    self.assertEqual(derive_search_query(prompt, intent), expected_query)
+
+    def test_try_search_and_google_fast_paths_and_non_fast_paths(self):
+        for prompt, expected_query in (
+            ("try searching the internet for cats", "cats"),
+            ("try search cats", "cats"),
+            ("try to search for weather in Paris", "weather in Paris"),
+            ("please google rust", "rust"),
+            ("google: rust release", "rust release"),
+            ("google: python 3.13", "python 3.13"),
+            ("please google python 3.13", "python 3.13"),
+            ("please google: python 3.13", "python 3.13"),
+            ("try searching python releases", "python releases"),
+            ("try searching for python releases", "python releases"),
+            ("try searching the internet for python releases", "python releases"),
+            ("try searching the web for python releases", "python releases"),
+            ("try search python releases", "python releases"),
+            ("try search for python releases", "python releases"),
+            ("try to search python releases", "python releases"),
+            ("try to search for python releases", "python releases"),
+            ("please try searching python releases", "python releases"),
+            ('try searching "The Matrix"', "The Matrix"),
+        ):
+            with self.subTest(prompt=prompt, kind="explicit"):
+                self.assertIs(classify_search_request(prompt), SearchIntent.EXPLICIT)
+                self.assertEqual(derive_search_query(prompt, SearchIntent.EXPLICIT), expected_query)
+
+        for prompt in (
+            "Google released a new phone",
+            "google maps keeps crashing",
+            "Google sucks",
+            "google the moon mario meme",
+            "Google python 3.13",
+            "can you google the moon mario meme?",
+            'google "The Matrix"',
+            "google",
+            "google?",
+            "google:",
+            "please google",
+            "Google is down",
+            "Google was founded in 1998",
+            "Google and Apple",
+            "google\npython releases",
+            "try searching harder",
+            "try searching",
+            "try search",
+            "try to search",
+            "try searching the internet",
+            "try searching for me",
+            "try searching ||hidden||",
+        ):
+            with self.subTest(prompt=prompt, kind="none"):
+                self.assertIs(classify_search_request(prompt), SearchIntent.NONE)
+
+    def test_repeat_search_forms_resolve_prior_or_strip_to_subject(self):
+        repeat_forms = (
+            "search again",
+            "please search again?",
+            "search the internet again",
+            "search the web again",
+            "search for it",
+            "can you search for it?",
+            "search for it again",
+            "search it",
+            "search it again",
+            "search it up",
+            "search it up again",
+            "can you search it up?",
+            "search that",
+            "search that again",
+            "search that up",
+            "search that up again",
+            "please search that up",
+            "search for that",
+            "search for that again",
+            "Try searching the internet again",
+            "try searching the web again",
+            "try searching again",
+            "try searching again, please",
+            "search again pls",
+            "search again plz",
+            "search again thanks",
+            "search it again lol",
+            "search again bro",
+            "try searching the internet again, thanks bro!",
+            "please try searching the internet again?",
+            "try searching for it",
+            "try searching for it again",
+            "try searching it up",
+            "try to search again",
+            "try to search the internet again",
+            "try to search the web again",
+            "try to search for it",
+            "try to search for it again",
+            "try to search that up",
+            "google it",
+            "google it again",
+            "please google it again?",
+            "look it up",
+            "look it up again",
+            "can you look it up again?",
+        )
+        for prompt in ("try again", "please try again", "can you try again?"):
+            with self.subTest(prompt=prompt, kind="bare_try_again_not_repeat"):
+                self.assertFalse(chat_tools.is_repeat_search_request(prompt))
+                self.assertIs(classify_search_request(prompt), SearchIntent.NONE)
+
+        for prompt in repeat_forms:
+            with self.subTest(prompt=prompt, previous="explicit"):
+                prev = "search for python 3.13"
+                self.assertIs(classify_search_request(prompt), SearchIntent.EXPLICIT)
+                self.assertEqual(
+                    derive_search_query(prompt, SearchIntent.EXPLICIT, previous_request=prev),
+                    "python 3.13",
+                )
+            with self.subTest(prompt=prompt, previous="current"):
+                prev = "what is the weather in tokyo today?"
+                self.assertIs(classify_search_request(prompt), SearchIntent.EXPLICIT)
+                self.assertEqual(
+                    derive_search_query(prompt, SearchIntent.EXPLICIT, previous_request=prev),
+                    "weather in tokyo",
+                )
+            with self.subTest(prompt=prompt, previous="plain_question"):
+                prev = "what is the moon mario meme?"
+                self.assertIs(classify_search_request(prompt), SearchIntent.EXPLICIT)
+                self.assertEqual(
+                    derive_search_query(prompt, SearchIntent.EXPLICIT, previous_request=prev),
+                    "what is the moon mario meme",
+                )
+                self.assertEqual(
+                    derive_search_query(prompt, SearchIntent.NONE, previous_request=prev),
+                    "what is the moon mario meme",
+                )
+            with self.subTest(prompt=prompt, previous="none_statement"):
+                prev = "that moon mario meme"
+                self.assertEqual(
+                    derive_search_query(prompt, SearchIntent.EXPLICIT, previous_request=prev),
+                    "that moon mario meme",
+                )
+            for prev in (None, "hello there", "hello everyone", "how are you today?"):
+                with self.subTest(prompt=prompt, previous=prev):
+                    self.assertIs(classify_search_request(prompt), SearchIntent.EXPLICIT)
+                    self.assertEqual(
+                        derive_search_query(prompt, SearchIntent.EXPLICIT, previous_request=prev),
+                        "",
+                    )
+                    self.assertEqual(derive_search_query(prompt, SearchIntent.NONE), "")
+
+        # Repeat forms that still name a subject after stripping the opener and trailing "again" search it.
+        for prompt, expected_query in (
+            ("try searching python releases again", "python releases"),
+            ("try searching python releases again, please", "python releases"),
+            ("try searching the internet for python releases again", "python releases"),
+            ("try to search for python releases again", "python releases"),
+            ("search for python releases again", "python releases"),
+            ("search for python releases again pls", "python releases"),
+            ("search for python releases again thanks", "python releases"),
+            ('try searching "The Matrix" again', "The Matrix"),
+        ):
+            with self.subTest(prompt=prompt, kind="subject_remains"):
+                self.assertIs(classify_search_request(prompt), SearchIntent.EXPLICIT)
+                self.assertEqual(derive_search_query(prompt, SearchIntent.EXPLICIT), expected_query)
+
+        # Spoilers inside a repeat form never leak into the query.
+        self.assertEqual(derive_search_query("try searching ||hidden|| again", SearchIntent.EXPLICIT), "")
+
+    def test_decision_query_cleanup_strips_openers_tokens_spoilers_and_caps_length(self):
+        long_subject = "x" * (MAX_QUERY_CHARS + 15)
+        for prompt, expected in (
+            ("<@99> Can you please tell me who won the super bowl?\nsecond line", "who won the super bowl"),
+            ("<@99> Please check library hours ||secret|| <:wave:1>?\nsecond line", "library hours"),
+            ("Compare Python releases ||hidden subject|| <:wave:1>", "Python releases"),
+            ("can you google the moon mario meme?", "the moon mario meme"),
+            ("please google: python 3.13", "python 3.13"),
+            ("try searching python releases", "python releases"),
+            ("try searching the internet for python releases", "python releases"),
+            ("try to search for python releases", "python releases"),
+            ("Google released a new phone", "Google released a new phone"),
+            ("google maps keeps crashing", "google maps keeps crashing"),
+            ("Please check " + long_subject + "?", long_subject[:MAX_QUERY_CHARS]),
+            ("Please check", ""),
+            ("Can you tell me?", ""),
+            ("Try searching the internet", ""),
+            ("Try searching the internet again", ""),
+            ("try searching again, please", ""),
+            ("search again pls", ""),
+            ("search again plz", ""),
+            ("search again thanks", ""),
+            ("search it again lol", ""),
+            ("search again bro", ""),
+            ("search it up", ""),
+            ("search that up", ""),
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(derive_search_query(prompt, SearchIntent.NONE), expected)
 
     def test_current_information_rejects_server_self_references(self):
         for prompt in (
