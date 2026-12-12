@@ -241,20 +241,24 @@ def _utf8_len(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
+def _escape_json_angles(serialized: str) -> str:
+    return serialized.replace("<", r"\u003c").replace(">", r"\u003e")
+
+
 def serialize_search_hits(hits: Sequence[SearchHit]) -> str:
-    """Serialize packed hits into the compact UTF-8 tool-result JSON string."""
+    """Serialize packed hits as compact UTF-8 JSON safe for the evidence block."""
     payload = {
         "results": [{"title": hit.title, "snippet": hit.snippet} for hit in hits],
     }
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return _escape_json_angles(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
 
 def _inner_json_string_bytes(text: str) -> int:
-    return _utf8_len(json.dumps(text, ensure_ascii=False)) - 2
+    return _utf8_len(_escape_json_angles(json.dumps(text, ensure_ascii=False))) - 2
 
 
 def _outer_json_string_bytes(text: str) -> int:
-    inner = json.dumps(text, ensure_ascii=False)[1:-1]
+    inner = _escape_json_angles(json.dumps(text, ensure_ascii=False))[1:-1]
     return _utf8_len(json.dumps(inner, ensure_ascii=False)) - 2
 
 

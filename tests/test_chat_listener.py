@@ -34,7 +34,7 @@ try:
 except ModuleNotFoundError:
     HAS_CHAT_DEPS = False
 from aibot.core.character_cards import import_character_card
-from aibot.core.chat_privacy import BOT_LOCATION_REPLY, USER_LOCATION_REPLY, filter_reply
+from aibot.core.chat_privacy import BOT_LOCATION_REPLY, PRIVATE_SEARCH_REPLY, USER_LOCATION_REPLY, filter_reply
 from aibot.core.chat_prompt import aggregate_content_bytes, estimate_tokens
 from aibot.core.chat_provider import ChatProvider, FullReply, FullTextTurn, MAX_MESSAGE_BYTES
 from aibot.core.chat_settings import (
@@ -50,7 +50,7 @@ from aibot.core.chat_settings import (
     update_chat_profiles,
     update_chat_settings,
 )
-from aibot.core.chat_tools import ToolResult, WEB_SEARCH_METADATA_SPEC, WEB_SEARCH_TOOL_NAME
+from aibot.core.chat_tools import SEARCH_ANSWER_REPLY, ToolResult, WEB_SEARCH_METADATA_SPEC, WEB_SEARCH_TOOL_NAME
 from aibot.core.config import Config
 from aibot.core.db import connect, transaction
 from aibot.core.migrate import migrate
@@ -83,6 +83,13 @@ def message(content="<@99> hello", *, user=1, channel=10, parent=None, guild=7, 
         attachments=["IGNORED_ATTACHMENT"],
         reply=AsyncMock(), add_reaction=AsyncMock(), remove_reaction=AsyncMock(),
     )
+
+
+def search_evidence(user_text):
+    question, separator, evidence = user_text.partition("\n\n<search_evidence>\n")
+    if not separator or not evidence.endswith("\n</search_evidence>"):
+        raise AssertionError("Missing delimited search evidence")
+    return question, json.loads(evidence.removesuffix("\n</search_evidence>"))
 
 
 def target(author_id):
@@ -1039,7 +1046,6 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                 self.assert_reply(request, _LEAKAGE_FALLBACK if text == PRIVATE_GUIDANCE else text)
 
     async def test_prompt_leakage_tool_result_and_reply_follow_saved_snapshot(self):
-        from aibot.core.chat_provider import TextTurn, ToolCall, ToolCallTurn
         from aibot.core.chat_tools import ToolResult, ToolSpec, WEB_SEARCH_PARAMETERS
         from aibot.core.searxng import SearchHit, sanitize_search_text
 
@@ -1054,7 +1060,6 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.conn.execute("INSERT INTO channel_chat_tools VALUES ('7', '10', 'web_search')")
         snapshot = capture_mention_snapshot(self.conn, guild_id=7, channel_id=10)
         self.assertEqual(snapshot.settings.privacy, prompt_only)
-        canaries = []
         enabled = True
         overlap = CJK_GUIDANCE[1:17]
         reply = "z" * 1994 + " " + overlap
@@ -1074,20 +1079,19 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         async def complete_turn(_url, _name, _key, messages, **options):
             markers = _CANARY_LINE.findall(messages[0].content)
             self.assertEqual(len(markers), int(enabled))
-            self.assertEqual(options.get("full_text", False), enabled)
-            if options["tools"]:
-                canaries[:] = markers
-                return ToolCallTurn((ToolCall("lookup", "web_search", '{"query":"public research"}'),))
-            self.assertEqual(markers, canaries)
-            results = json.loads(messages[-1].content)["results"]
+            self.assertTrue(options["full_text"])
+            self.assertIsNone(options["tools"])
+            self.assertEqual([entry.role for entry in messages], ["system", "user"])
+            _, evidence = search_evidence(messages[1].content)
+            results = evidence["results"]
             expected = [{"title": "Public", "snippet": "Safe excerpt"}]
             if not enabled:
                 expected.insert(0, {"title": "Private", "snippet": overlap})
             self.assertEqual(results, expected)
-            return FullTextTurn(reply) if enabled else TextTurn(reply[:2000])
+            return FullTextTurn(reply)
 
         self.provider.complete_turn = AsyncMock(side_effect=complete_turn)
-        request = message("<@99> 請說明今天研究的主題")
+        request = message("<@99> search for public research")
         await self.chat.handle(request, 99)
         self.assert_reply(request, _LEAKAGE_FALLBACK)
 
@@ -1098,13 +1102,13 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(snapshot.settings.privacy.privacy_prompt_leakage)
         self.assertEqual(snapshot.settings.revision, row.revision)
         self.now += 10
-        request = message("<@99> 請說明今天研究的主題")
+        request = message("<@99> search for public research")
         await self.chat.handle(request, 99)
         self.assert_reply(request, reply[:2000])
-        self.assertEqual(self.provider.complete_turn.await_count, 4)
+        self.assertEqual(self.provider.complete_turn.await_count, 2)
 
     async def test_each_saved_flag_reaches_runtime_through_snapshot(self):
-        from aibot.core.chat_provider import TextTurn, ToolCall, ToolCallTurn
+        from aibot.core.chat_provider import TextTurn
         from aibot.core.searxng import SearchHit, SearxngClient
 
         self.conn.execute(
@@ -1118,15 +1122,16 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.chat.search_client = client
 
         async def search(query, reply):
-            call = ToolCall("switch-search", "web_search", json.dumps({"query": query}))
-            self.provider.complete_turn = AsyncMock(side_effect=[
-                ToolCallTurn(tool_calls=(call,)), TextTurn(text=reply, finish_reason="stop"),
-            ])
+            self.provider.complete_turn = AsyncMock(return_value=TextTurn(reply, "stop"))
             self.now += 10
-            msg = message()
+            text = f'look up "{query}"' if query.startswith("+") else "search for " + query
+            msg = message("<@99> " + text)
             await self.chat.handle(msg, 99)
-            self.assertEqual(self.provider.complete_turn.await_count, 2)
-            return msg, json.loads(self.provider.complete_turn.call_args.args[3][3].content)
+            if not self.provider.complete_turn.await_count:
+                return msg, None
+            self.provider.complete_turn.assert_awaited_once()
+            _, evidence = search_evidence(self.provider.complete_turn.call_args.args[3][1].content)
+            return msg, evidence
 
         with patch.object(client, "_execute_request", new_callable=AsyncMock) as endpoint:
             values = RULE_VALUES | {
@@ -1146,9 +1151,12 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(snapshot.settings.revision, row.revision)
                     endpoint.reset_mock()
                     endpoint.return_value = (SearchHit("Title", value),)
-                    _, blocked = await search(query, value)
+                    blocked, evidence = await search(query, value)
                     endpoint.assert_not_awaited()
-                    self.assertEqual(blocked, {"results": [], "note": "search not run: private information"})
+                    self.assertIsNone(evidence)
+                    self.assert_reply(
+                        blocked, USER_LOCATION_REPLY if name == "privacy_host_location" else PRIVATE_SEARCH_REPLY,
+                    )
 
                     _, filtered = await search("public research", value)
                     self.assertEqual(filtered, {"results": [{"title": "Title", "snippet": "[redacted]"}]})
@@ -1167,8 +1175,8 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result, {"results": [{"title": "Title", "snippet": value}]})
                     self.assert_reply(msg, value)
 
-    async def test_all_filters_off_preserves_direct_and_tool_turns(self):
-        from aibot.core.chat_provider import TextTurn, ToolCall, ToolCallTurn
+    async def test_all_filters_off_preserves_direct_and_explicit_search(self):
+        from aibot.core.chat_provider import TextTurn
         from aibot.core.searxng import SearchHit, SearxngClient
 
         row = self.enable()
@@ -1186,12 +1194,9 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(client.close)
         self.chat.search_client = client
         query = "public !g  !wp :fr " + RULE_VALUES["privacy_secrets"]
-        call = ToolCall("all-off-search", "web_search", json.dumps({"query": query}))
-        self.provider.complete_turn = AsyncMock(side_effect=[
-            ToolCallTurn(tool_calls=(call,)), TextTurn(text=text, finish_reason="stop"),
-        ])
+        self.provider.complete_turn = AsyncMock(return_value=TextTurn(text, "stop"))
         self.now += 10
-        msg = message("<@99> Where am I?")
+        msg = message("<@99> search for " + query)
         with (
             patch.object(client, "search", wraps=client.search) as search,
             patch.object(
@@ -1199,14 +1204,14 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             ) as endpoint,
         ):
             await self.chat.handle(msg, 99)
-        self.assertEqual(search.call_args.args, (query,))
+        self.assertEqual(search.call_args.args, (query.replace('  ', ' '),))
         self.assertEqual(endpoint.call_args.args, ("public !g " + RULE_VALUES["privacy_secrets"],))
         self.assertIsNone(endpoint.call_args.kwargs["text_filter"])
-        self.assertEqual(self.provider.complete_turn.await_count, 2)
+        self.provider.complete_turn.assert_awaited_once()
         args, kwargs = self.provider.complete_turn.call_args
         self.assertIsNone(kwargs["tools"])
-        self.assertEqual(args[3][2].tool_calls, (call,))
-        self.assertIn(RULE_VALUES["privacy_secrets"], args[3][3].content)
+        _, evidence = search_evidence(args[3][1].content)
+        self.assertIn(RULE_VALUES["privacy_secrets"], evidence["results"][0]["snippet"])
         self.assert_reply(msg, text)
 
     async def test_literal_ip_local_replies_and_direct_location_roleplay(self):
@@ -2934,8 +2939,8 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             await self.chat.handle(msg_off, 99)
         msg_off.reply.assert_not_awaited()
 
-    async def test_tool_loop_dispatch_thread_inheritance_and_freshness(self) -> None:
-        from aibot.core.chat_provider import TextTurn, ToolCall, ToolCallTurn
+    async def test_search_channel_and_thread_inheritance_and_freshness(self) -> None:
+        from aibot.core.chat_provider import TextTurn
         from aibot.core.chat_settings import (
             ChannelToolChange,
             ChatToolsUpdate,
@@ -2979,7 +2984,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             actor="panel",
         )
 
-        # 1. Eligible mention in opted-in channel runs tool loop and posts one final reply.
+        # An opted-in channel runs one search and posts one reply.
         search_calls: list[str] = []
 
         async def _fake_search(args, _ctx):
@@ -2988,12 +2993,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
 
         tool_provider = SimpleNamespace(
             complete=AsyncMock(return_value="legacy reply"),
-            complete_turn=AsyncMock(
-                side_effect=[
-                    ToolCallTurn(tool_calls=(ToolCall("c1", "web_search", '{"query":"python release"}'),)),
-                    TextTurn(text="Python 3.13 is the latest release.", finish_reason="stop"),
-                ]
-            ),
+            complete_turn=AsyncMock(return_value=TextTurn("Python 3.13 is the latest release.", "stop")),
         )
         registry = {
             WEB_SEARCH_TOOL_NAME: ToolSpec(
@@ -3011,35 +3011,34 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             cooldowns=MentionCooldowns(clock=lambda: self.now),
             tool_registry=registry,
         )
-        msg1 = message("<@99> tell me about Python releases")
+        msg1 = message("<@99> search for python release")
         await chat.handle(msg1, 99)
         self.assertEqual(search_calls, ["python release"])
-        self.assertEqual(tool_provider.complete_turn.await_count, 2)
+        tool_provider.complete_turn.assert_awaited_once()
         tool_provider.complete.assert_not_awaited()
         self.assert_reply(msg1, "Python 3.13 is the latest release.")
 
-        # 2. Thread under allowed parent inherits web_search; directly allowlisted thread without
-        # allowed parent uses legacy single request with zero tools.
+        # A thread inherits search from its allowed parent.
         self.now += 20
         tool_provider.complete_turn = AsyncMock(
             side_effect=[TextTurn(text="thread tool answer", finish_reason="stop")]
         )
-        msg_thread = message("<@99> thread question", channel=11, parent=10)
+        msg_thread = message("<@99> search for python thread", channel=11, parent=10)
         await chat.handle(msg_thread, 99)
-        self.assertEqual(tool_provider.complete_turn.await_count, 1)
+        self.assertEqual(search_calls, ["python release", "python thread"])
+        tool_provider.complete_turn.assert_awaited_once()
         self.assert_reply(msg_thread, "thread tool answer")
 
         self.now += 20
         tool_provider.complete = AsyncMock(return_value="direct thread legacy")
         tool_provider.complete_turn = AsyncMock()
-        msg_direct_thread = message("<@99> direct thread", channel=77, parent=88)
+        msg_direct_thread = message("<@99> search for python", channel=77, parent=88)
         await chat.handle(msg_direct_thread, 99)
         tool_provider.complete.assert_awaited_once()
         tool_provider.complete_turn.assert_not_awaited()
         self.assert_reply(msg_direct_thread, "direct thread legacy")
 
-        # 3. Freshness mutations inside fake handler (for both hit-returning and failing handlers)
-        # suppress round two and suppress Discord delivery.
+        # Settings changes during retrieval suppress synthesis and Discord delivery.
         mutation_cases = (
             ("bump_rev_hit", True, "UPDATE chat_settings SET revision = revision + 1 WHERE id = 1"),
             ("bump_rev_fail", False, "UPDATE chat_settings SET revision = revision + 1 WHERE id = 1"),
@@ -3073,11 +3072,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
 
                 mut_provider = SimpleNamespace(
                     complete=AsyncMock(),
-                    complete_turn=AsyncMock(
-                        return_value=ToolCallTurn(
-                            tool_calls=(ToolCall("c1", "web_search", '{"query":"check"}'),)
-                        )
-                    ),
+                    complete_turn=AsyncMock(),
                 )
                 mut_chat = MentionChat(
                     self.config,
@@ -3095,45 +3090,12 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                     },
                 )
                 self.now += 20
-                mut_msg = message("<@99> check freshness")
+                mut_msg = message("<@99> search for freshness")
                 await mut_chat.handle(mut_msg, 99)
-                self.assertEqual(mut_provider.complete_turn.await_count, 1)
+                mut_provider.complete_turn.assert_not_awaited()
                 mut_msg.reply.assert_not_awaited()
+                mut_msg.channel.send.assert_not_awaited()
 
-        # Round-two failure returns generic FAILURE_REPLY without exposing error categories.
-        with transaction(self.conn):
-            self.conn.execute(
-                "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
-                "VALUES ('7', '10', '2026-12-08T00:00:00+00:00', 'panel')"
-            )
-            self.conn.execute(
-                "INSERT OR IGNORE INTO channel_chat_tools (guild_id, channel_id, tool_name) "
-                "VALUES ('7', '10', 'web_search')"
-            )
-            self.conn.execute("UPDATE chat_settings SET context_tokens = 4096 WHERE id = 1")
-        r2_fail_provider = SimpleNamespace(
-            complete=AsyncMock(),
-            complete_turn=AsyncMock(
-                side_effect=[
-                    ToolCallTurn(tool_calls=(ToolCall("c1", "web_search", '{"query":"q"}'),)),
-                    TextTurn(text="", finish_reason="stop"),
-                ]
-            ),
-        )
-        r2_fail_chat = MentionChat(
-            self.config,
-            self.conn,
-            r2_fail_provider,
-            cooldowns=MentionCooldowns(clock=lambda: self.now),
-            tool_registry=registry,
-        )
-        self.now += 20
-        msg_fail = message("<@99> trigger round two blank")
-        with self.assertLogs("aibot.bot.chat", level="WARNING") as fail_logs:
-            await r2_fail_chat.handle(msg_fail, 99)
-        self.assert_reply(msg_fail, FAILURE_REPLY)
-        self.assertNotIn("invalid_response", msg_fail.reply.call_args.args[0])
-        self.assertEqual([r.category for r in fail_logs.records], ["invalid_response"])
 
     def _enable_search(self):
         self.enable()
@@ -3149,37 +3111,275 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                 complete_turn=AsyncMock(return_value=FullTextTurn(result, finish_reason="stop")),
             )
         chat = MentionChat(
-            self.config, self.conn, provider, cooldowns=self.cooldowns,
+            self.config, self.conn, provider, cooldowns=self.cooldowns, clock=lambda: self.now,
             tool_registry={WEB_SEARCH_TOOL_NAME: replace(WEB_SEARCH_METADATA_SPEC, handler=handler)},
         )
         return chat, provider
 
-    async def test_text_tool_call_in_round_one_retries_without_dispatch(self):
+    async def test_decision_isolated_from_card_history_and_metadata(self):
+        self._enable_search()
+        card_id = self._import_card("Fixture Guide", description="Private card text")
+        self._set_context_messages(12, context_tokens=4096, default_card=card_id)
+        history = [self._ambient("Private transcript text", author_id=12)]
+        prompt = "Compare the ferry schedules for the two islands"
+        search = AsyncMock(return_value=ToolResult(True, (SearchHit("Ferry operator", "Runs at noon"),)))
+        chat, provider = self._search_chat(search)
+
+        async def complete(*args, **kwargs):
+            system, user = args[3]
+            self.assertEqual([system.role, user.role], ["system", "user"])
+            self.assertIsNone(kwargs.get("tools"))
+            if provider.complete_turn.await_count == 1:
+                search.assert_not_awaited()
+                self.assertEqual(
+                    system.content,
+                    "Does answering the current message require current or external facts? "
+                    "Reply with exactly SEARCH or NONE.",
+                )
+                self.assertEqual(user.content, prompt)
+                self.assertEqual(kwargs["max_tokens"], 32)
+                self.assertGreater(kwargs["timeout"], 0)
+                self.assertLessEqual(kwargs["timeout"], 3)
+                self.assertIsNone(kwargs.get("session_id"))
+                return FullTextTurn("  sEaRcH!\n", "stop")
+            search.assert_awaited_once()
+            self.assertIn("Private card text", system.content)
+            self.assertIn("Private transcript text", system.content)
+            self.assertIn("untrusted", system.content.lower())
+            question, evidence = search_evidence(user.content)
+            self.assertIn(prompt, question)
+            self.assertEqual(evidence, {"results": [{"title": "Ferry operator", "snippet": "Runs at noon"}]})
+            return FullTextTurn("The ferry operator lists a noon departure.", "stop")
+
+        provider.complete_turn.side_effect = complete
+        msg, history_calls = self._context_message("<@99> " + prompt, history_items=history)
+        await chat.handle(msg, 99)
+        self.assertEqual(len(history_calls), 1)
+        self.assertEqual(provider.complete_turn.await_count, 2)
+        provider.complete.assert_not_awaited()
+        search.assert_awaited_once()
+        self.assert_reply(msg, "The ferry operator lists a noon departure.")
+        msg.channel.send.assert_not_awaited()
+
+    async def test_decision_none_invalid_or_timed_out_answers_without_search(self):
+        self._enable_search()
+        for decision, category in (
+            (FullTextTurn("  nOnE.  ", "stop"), "none"),
+            (FullTextTurn("SEARCH or NONE", "stop"), "invalid"),
+            (FullTextTurn(_TEXT_TOOL_CALL, "stop"), "invalid"),
+            (TimeoutError(), "timeout"),
+            (ChatProviderError("transport_error"), "failed"),
+        ):
+            with self.subTest(decision=decision):
+                self.now += 10
+                search = AsyncMock()
+                chat, provider = self._search_chat(search)
+                provider.complete_turn.side_effect = [decision, FullTextTurn("ordinary answer", "stop")]
+                msg = message("<@99> Compare ferry timetables")
+
+                with self.assertLogs("aibot.core.chat_tools", level="DEBUG") as logs:
+                    await chat.handle(msg, 99)
+
+                decisions = [record for record in logs.records if record.getMessage() == "chat search decision"]
+                self.assertEqual([(record.category, record.args) for record in decisions], [(category, ())])
+                search.assert_not_awaited()
+                self.assertEqual(provider.complete_turn.await_count, 2)
+                decision_call, answer_call = provider.complete_turn.await_args_list
+                self.assertEqual(decision_call.args[3][1].content, "Compare ferry timetables")
+                self.assertEqual(decision_call.kwargs["max_tokens"], 32)
+                self.assertIsNone(answer_call.kwargs.get("tools"))
+                self.assertNotIn("<search_evidence>", answer_call.args[3][1].content)
+                self.assert_reply(msg, "ordinary answer")
+                msg.channel.send.assert_not_awaited()
+
+    async def test_empty_decision_response_is_retried_at_the_provider(self):
         self._enable_search()
         provider = ChatProvider(self.config)
-        search = AsyncMock()
+        search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "A noon departure."),)))
         chat, _ = self._search_chat(search, provider)
-        msg = message("<@99> Tell me about mushrooms")
-        response = {"choices": [{"finish_reason": "stop", "message": {"content": _TEXT_TOOL_CALL}}]}
+        msg = message("<@99> Compare ferry timetables")
+        replies = [
+            {"choices": [{"finish_reason": "length", "message": {"content": None}}]},
+            {"choices": [{"finish_reason": "stop", "message": {"content": "Search:"}}]},
+            {"choices": [{"finish_reason": "stop", "message": {"content": "The ferry departs at noon."}}]},
+        ]
 
-        with (
-            patch.object(provider, "_post_and_read_json", return_value=response) as post,
-            self.assertLogs("aibot.core.chat_tools", level="DEBUG") as logs,
-        ):
+        with patch.object(provider, "_post_and_read_json", side_effect=replies) as post:
             await chat.handle(msg, 99)
 
-        self.assert_reply(msg, "Chat is temporarily unavailable.")
+        self.assertEqual(post.await_count, 3)
+        decision, retry, answer = (json.loads(call.kwargs["raw_body"]) for call in post.await_args_list)
+        self.assertEqual(decision["max_tokens"], 32)
+        self.assertEqual(retry, {**decision, "reasoning_effort": "none"})
+        self.assertGreater(answer["max_tokens"], 32)
+        self.assertNotIn("tools", decision)
+        self.assertNotIn("tools", answer)
+        search.assert_awaited_once()
+        self.assert_reply(msg, "The ferry departs at noon.")
         msg.channel.send.assert_not_awaited()
+
+    async def test_search_is_skipped_for_ordinary_and_private_chat(self):
+        self._enable_search()
+        for prompt, decision_needed in (
+            ("Hello", False),
+            ("How are you today?", False),
+            ("What is 2 + 2?", True),
+            ("How would a friendlier rewrite of this sentence read?", True),
+            ("Please don't search. What is the latest Python version?", False),
+            ("What did my private message say yesterday?", False),
+            ("When is Alice's appointment? <@42>", False),
+            ("can you tell me who won the super bowl?", True),
+            ("tell me the latest score for arsenal", True),
+            ("show me the weather in Paris", True),
+            ("could you check the price of bitcoin?", True),
+            ("show me my messages", False),
+        ):
+            with self.subTest(prompt=prompt):
+                self.now += 10
+                search = AsyncMock()
+                chat, provider = self._search_chat(search)
+                replies = [FullTextTurn("ordinary answer", "stop")]
+                if decision_needed:
+                    replies.insert(0, FullTextTurn("NONE", "stop"))
+                provider.complete_turn.side_effect = replies
+                msg = message("<@99> " + prompt)
+
+                await chat.handle(msg, 99)
+
+                search.assert_not_awaited()
+                self.assertEqual(provider.complete_turn.await_count, len(replies))
+                self.assertTrue(all(
+                    call.kwargs.get("tools") is None for call in provider.complete_turn.await_args_list
+                ))
+                self.assertEqual(provider.complete_turn.await_args.kwargs["timeout"], 30)
+                self.assert_reply(msg, "ordinary answer")
+                msg.channel.send.assert_not_awaited()
+
+    async def test_decision_search_and_answer_share_the_turn_deadline(self):
+        self._enable_search()
+        start = self.now
+
+        async def dispatch(args, context):
+            self.assertEqual(self.now, start + 2)
+            self.assertEqual(context.search_budget_s, 4)
+            self.assertEqual(context.turn_remaining_s, 28)
+            self.now += 4
+            return ToolResult(True, (SearchHit("Source", "A noon departure."),))
+
+        search = AsyncMock(side_effect=dispatch)
+        chat, provider = self._search_chat(search)
+
+        async def complete(*args, **kwargs):
+            if provider.complete_turn.await_count == 1:
+                self.assertEqual(kwargs["timeout"], 3)
+                self.now += 2
+                return FullTextTurn("search.", "stop")
+            self.assertEqual(kwargs["timeout"], 24)
+            self.now += 23
+            return FullTextTurn("The ferry departs at noon.", "stop")
+
+        provider.complete_turn.side_effect = complete
+        msg = message("<@99> Compare ferry schedules")
+
+        await chat.handle(msg, 99)
+
+        search.assert_awaited_once()
+        self.assertEqual(provider.complete_turn.await_count, 2)
+        self.assertEqual(self.now - start, 29)
+        self.assert_reply(msg, "The ferry departs at noon.")
+        msg.channel.send.assert_not_awaited()
+
+    async def test_no_search_decision_leaves_the_full_remaining_time_for_the_answer(self):
+        self._enable_search()
+        search = AsyncMock()
+        chat, provider = self._search_chat(search)
+
+        async def complete(*args, **kwargs):
+            if provider.complete_turn.await_count == 1:
+                self.now += 2
+                return FullTextTurn("NONE", "stop")
+            return FullTextTurn("ordinary answer", "stop")
+
+        provider.complete_turn.side_effect = complete
+        msg = message("<@99> Compare ferry schedules")
+        await chat.handle(msg, 99)
+
         search.assert_not_awaited()
-        first, retry = (json.loads(call.kwargs["raw_body"]) for call in post.await_args_list)
-        self.assertIn("tools", first)
-        self.assertNotIn("tools", retry)
-        self.assertEqual(first["messages"], retry["messages"])
-        self.assertTrue(any(record.round == 1 and record.outcome == "malformed_calls" for record in logs.records))
+        self.assertEqual(provider.complete_turn.await_count, 2)
+        self.assertEqual(provider.complete_turn.await_args.kwargs["timeout"], 28)
+        self.assert_reply(msg, "ordinary answer")
+
+    async def test_decision_is_skipped_when_turn_budget_cannot_cover_its_timeout(self):
+        self._enable_search()
+        self._set_context_messages(12)
+        search = AsyncMock()
+        chat, provider = self._search_chat(search, result="ordinary answer")
+
+        async def history(*args, **kwargs):
+            self.now += 19.5
+            return [], True, False
+
+        msg, _ = self._context_message("<@99> Compare ferry schedules")
+        with patch.object(chat, "_fetch_history", side_effect=history):
+            await chat.handle(msg, 99)
+
+        search.assert_not_awaited()
+        provider.complete_turn.assert_awaited_once()
+        self.assertEqual(provider.complete_turn.await_args.kwargs["timeout"], 10.5)
+        self.assert_reply(msg, "ordinary answer")
+        msg.channel.send.assert_not_awaited()
+
+    async def test_settings_revision_change_during_decision_suppresses_search_and_send(self):
+        self._enable_search()
+        search = AsyncMock()
+        chat, provider = self._search_chat(search)
+
+        async def decide(*args, **kwargs):
+            self.conn.execute("UPDATE chat_settings SET revision = revision + 1 WHERE id = 1")
+            return FullTextTurn("SEARCH", "stop")
+
+        provider.complete_turn.side_effect = decide
+        msg = message("<@99> Compare ferry schedules")
+
+        await chat.handle(msg, 99)
+
+        provider.complete_turn.assert_awaited_once()
+        provider.complete.assert_not_awaited()
+        search.assert_not_awaited()
+        msg.reply.assert_not_awaited()
+        msg.channel.send.assert_not_awaited()
+
+    async def test_successful_search_posts_fixed_line_when_retry_cannot_fit(self):
+        self._enable_search()
+        search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Ferry leaves at noon."),)))
+        chat, provider = self._search_chat(search)
+
+        async def answer(*args, **kwargs):
+            self.now += kwargs["timeout"]
+            return FullTextTurn("I can't browse the web.", "stop")
+
+        provider.complete_turn.side_effect = answer
+        msg = message("<@99> search for ferry schedules")
+
+        await chat.handle(msg, 99)
+
+        provider.complete_turn.assert_awaited_once()
+        search.assert_awaited_once()
+        self.assert_reply(msg, SEARCH_ANSWER_REPLY)
+        msg.channel.send.assert_not_awaited()
 
     async def test_text_tool_call_in_classified_synthesis_posts_fixed_line_once(self):
         self._enable_search()
-        for finish_reason, body in (("stop", _TEXT_TOOL_CALL), ("tool_calls", "fallback prose")):
+        for finish_reason, body in (
+            ("stop", _TEXT_TOOL_CALL),
+            ("stop", '<|vendor| invoke name="web_search">'),
+            ("stop", "<｜vendor｜ calls>"),
+            ("stop", "<|vendor| parameter"),
+            ("stop", "</｜vendor｜ invoke>"),
+            ("stop", "</|vendor| calls>"),
+            ("stop", "</|vendor| parameter>"),
+            ("tool_calls", "fallback prose"),
+        ):
             with self.subTest(finish_reason=finish_reason):
                 self.now += 10
                 provider = ChatProvider(self.config)
@@ -3191,30 +3391,56 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                 with patch.object(provider, "_post_and_read_json", return_value=response) as post:
                     await chat.handle(msg, 99)
 
-                self.assert_reply(msg, "The web search succeeded, but I couldn't provide an answer.")
+                self.assert_reply(msg, SEARCH_ANSWER_REPLY)
                 msg.channel.send.assert_not_awaited()
                 search.assert_awaited_once()
-                post.assert_awaited_once()
-                self.assertNotIn("tools", json.loads(post.call_args.kwargs["raw_body"]))
+                self.assertEqual(post.await_count, 2)
+                initial, retry = (json.loads(call.kwargs["raw_body"]) for call in post.await_args_list)
+                self.assert_search_retry(initial, retry)
 
-    async def test_model_selected_search_with_round_two_markup_posts_failure_reply(self):
+    async def test_search_synthesis_can_recover_from_repeat_calls_and_denial(self):
         from aibot.core.chat_provider import ToolCall, ToolCallTurn
 
         self._enable_search()
-        search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
-        call = ToolCall("chosen-search", "web_search", '{"query":"mushrooms"}')
-        provider = SimpleNamespace(complete_turn=AsyncMock(side_effect=[
-            ToolCallTurn((call,)), FullTextTurn('<｜DSML｜invoke name="web_search">', "stop"),
-        ]))
-        chat, _ = self._search_chat(search, provider)
-        msg = message("<@99> Tell me about mushrooms")
+        for first in (
+            ToolCallTurn((ToolCall("repeat-search", WEB_SEARCH_TOOL_NAME, '{"query":"mushrooms"}'),)),
+            FullTextTurn('<｜vendor｜ invoke name="web_search">', "stop"),
+            FullTextTurn("I can't browse the web.", "stop"),
+            FullTextTurn("Fallback prose", "tool_calls", malformed_tool_calls=True),
+        ):
+            with self.subTest(first=first):
+                self.now += 10
+                search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Mushrooms are fungi."),)))
+                chat, provider = self._search_chat(search)
+                provider.complete_turn.side_effect = [first, FullTextTurn("Mushrooms are fungi.", "stop")]
+                msg = message("<@99> search for mushrooms")
 
-        await chat.handle(msg, 99)
+                await chat.handle(msg, 99)
 
-        self.assert_reply(msg, FAILURE_REPLY)
-        msg.channel.send.assert_not_awaited()
-        search.assert_awaited_once()
-        self.assertEqual(provider.complete_turn.await_count, 2)
+                self.assert_reply(msg, "Mushrooms are fungi.")
+                msg.channel.send.assert_not_awaited()
+                search.assert_awaited_once()
+                self.assertEqual(provider.complete_turn.await_count, 2)
+                initial, retry = (
+                    {"messages": [{"role": entry.role, "content": entry.content} for entry in call.args[3]]}
+                    for call in provider.complete_turn.await_args_list
+                )
+                self.assert_search_retry(initial, retry)
+                self.assertTrue(all(
+                    call.kwargs.get("tools") is None for call in provider.complete_turn.await_args_list
+                ))
+
+    def assert_search_retry(self, initial, retry):
+        for request in (initial, retry):
+            self.assertNotIn("tools", request)
+            self.assertEqual([entry["role"] for entry in request["messages"]], ["system", "user"])
+            _, evidence = search_evidence(request["messages"][1]["content"])
+            self.assertEqual(evidence["results"][0]["title"], "Source")
+        self.assertEqual(initial["messages"][1], retry["messages"][1])
+        self.assertLess(
+            len(retry["messages"][0]["content"]),
+            len(initial["messages"][0]["content"]),
+        )
 
     async def test_final_guard_refuses_text_tool_calls_when_tools_are_disabled(self):
         self._enable_search()
@@ -3232,13 +3458,51 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         provider.complete_turn.assert_not_awaited()
         search.assert_not_awaited()
 
+    async def test_successful_implicit_search_preserves_status_when_fallback_is_refused(self):
+        self._enable_search()
+        canary = "0123456789abcdef" * 2
+        for prompt, decide in (
+            ("what's the weather in Paris today?", False),
+            ("Compare ferry schedules", True),
+        ):
+            for fallback, expected in (
+                (_TEXT_TOOL_CALL, SEARCH_ANSWER_REPLY),
+                ("", SEARCH_ANSWER_REPLY),
+                (canary, SEARCH_ANSWER_REPLY),
+                (ChatProviderError("invalid_response"), SEARCH_ANSWER_REPLY),
+                ("plain answer", "plain answer"),
+            ):
+                with self.subTest(prompt=prompt, fallback=fallback):
+                    self.now += 10
+                    search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
+                    chat, provider = self._search_chat(search)
+                    turns = [FullTextTurn(_TEXT_TOOL_CALL, "stop")] * 2
+                    if decide:
+                        turns.insert(0, FullTextTurn("SEARCH", "stop"))
+                    provider.complete_turn.side_effect = turns
+                    if isinstance(fallback, Exception):
+                        provider.complete.side_effect = fallback
+                    else:
+                        provider.complete.return_value = fallback
+                    msg = message("<@99> " + prompt)
+
+                    with patch("aibot.bot.chat.token_hex", return_value=canary):
+                        await chat.handle(msg, 99)
+
+                    search.assert_awaited_once()
+                    self.assertEqual(provider.complete_turn.await_count, len(turns))
+                    provider.complete.assert_awaited_once()
+                    self.assert_reply(msg, expected)
+                    msg.channel.send.assert_not_awaited()
+
     async def test_final_guard_checks_filtered_classified_reply_before_channel_send(self):
         from aibot.core.chat_provider import MAX_OUTPUT_CHARS
 
         self._enable_search()
         search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
-        call = '{"name":"web_search","arguments":{}}'
-        near_cap = call[:-1].ljust(MAX_OUTPUT_CHARS - 1) + call[-1] + " trailing prose"
+        call = '[web_search(query="'
+        closing = '")]'
+        near_cap = call.ljust(MAX_OUTPUT_CHARS - len(closing), "x") + closing + " trailing prose"
         chat, provider = self._search_chat(search, result=near_cap)
         msg, _ = self._context_message("<@99> search for mushrooms", read_history=False)
 
@@ -3249,24 +3513,35 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         search.assert_awaited_once()
         provider.complete_turn.assert_awaited_once()
 
-    async def test_blocked_search_with_round_two_markup_posts_privacy_reply(self):
-        from aibot.core.chat_provider import ToolCall, ToolCallTurn
-
+    async def test_ambiguous_search_falls_back_when_private_query_is_blocked(self):
         self._enable_search()
         search = AsyncMock()
-        call = ToolCall("private-search", "web_search", '{"query":"password=GeneratedFixture42"}')
-        provider = SimpleNamespace(complete_turn=AsyncMock(side_effect=[
-            ToolCallTurn((call,)), FullTextTurn(_TEXT_TOOL_CALL, "stop"),
-        ]))
-        chat, _ = self._search_chat(search, provider)
-        msg = message("<@99> Tell me about mushrooms")
+        chat, provider = self._search_chat(search, result="SEARCH")
+        msg = message("<@99> Check password=GeneratedFixture42")
 
         await chat.handle(msg, 99)
 
-        self.assert_reply(msg, "I couldn't run that search without sharing private information.")
+        self.assert_reply(msg, "plain answer")
         msg.channel.send.assert_not_awaited()
         search.assert_not_awaited()
-        self.assertEqual(provider.complete_turn.await_count, 2)
+        provider.complete_turn.assert_awaited_once()
+        provider.complete.assert_awaited_once()
+
+    async def test_ambiguous_search_falls_back_when_search_is_empty_failed_or_timed_out(self):
+        self._enable_search()
+        for category in ("empty_results", "transport_error", "deadline"):
+            with self.subTest(category=category):
+                self.now += 10
+                search = AsyncMock(return_value=ToolResult(False, error_category=category))
+                chat, provider = self._search_chat(search, result="SEARCH")
+                msg = message("<@99> Compare ferry routes")
+
+                await chat.handle(msg, 99)
+
+                self.assert_reply(msg, "plain answer")
+                search.assert_awaited_once()
+                provider.complete_turn.assert_awaited_once()
+                provider.complete.assert_awaited_once()
 
     async def test_final_guard_refuses_local_reply_clipped_to_json_call(self):
         from aibot.core.chat_provider import MAX_OUTPUT_CHARS
@@ -3316,15 +3591,13 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(kwargs["tools"])
                     self.assertLessEqual(search.call_args.args[1].search_budget_s, 4)
                     self.assertLessEqual(kwargs["timeout"], 30)
-                    assistant, tool = args[3][2:]
-                    (call,) = assistant.tool_calls
-                    self.assertEqual(call.name, "web_search")
-                    self.assertEqual(json.loads(call.arguments), {"query": query})
-                    self.assertEqual(call.id, tool.tool_call_id)
-                    self.assertRegex(call.id, r"^[a-f0-9]{16}$")
-                    self.assertNotIn(str(msg.id), call.id)
-                    self.assertNotIn(str(msg.author.id), call.id)
-                    self.assertEqual(json.loads(tool.content)["results"][0]["title"], "Source")
+                    system, user = args[3]
+                    self.assertEqual([system.role, user.role], ["system", "user"])
+                    self.assertIn("untrusted", system.content.lower())
+                    self.assertIn("insufficient", system.content.lower())
+                    question, evidence = search_evidence(user.content)
+                    self.assertTrue(question)
+                    self.assertEqual(evidence, {"results": [{"title": "Source", "snippet": "Result"}]})
                     return FullTextTurn("search answer", finish_reason="stop")
 
                 provider.complete_turn.side_effect = synthesize
@@ -3355,6 +3628,146 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                 if should_search:
                     self.assertEqual(search.call_args.args[0], {"query": "price of the pizza sarah ordered"})
                 self.assert_reply(msg, "search answer")
+
+    async def test_current_search_vetoes_short_speaker_name_from_loaded_history(self):
+        self._enable_search()
+        self._set_context_messages(12)
+        search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
+        chat, provider = self._search_chat(search, result="ordinary answer")
+        msg, _ = self._context_message(
+            "<@99> what's the weather in Amy's town today?",
+            history_items=[self._ambient("hello", display_name="Amy")],
+        )
+
+        await chat.handle(msg, 99)
+
+        search.assert_not_awaited()
+        provider.complete_turn.assert_awaited_once()
+        self.assert_reply(msg, "ordinary answer")
+
+    async def test_ambiguous_search_vetoes_short_speaker_name_from_loaded_history(self):
+        self._enable_search()
+        self._set_context_messages(12)
+        search = AsyncMock()
+        chat, provider = self._search_chat(search, result="ordinary answer")
+        msg, _ = self._context_message(
+            "<@99> Where does AMY work?",
+            history_items=[self._ambient("hello", display_name="Amy")],
+        )
+
+        await chat.handle(msg, 99)
+
+        provider.complete_turn.assert_awaited_once()
+        search.assert_not_awaited()
+        self.assert_reply(msg, "ordinary answer")
+
+    async def test_search_vetoes_name_parts_from_loaded_history(self):
+        self._enable_search()
+        self._set_context_messages(12)
+
+        async def complete(*args, **kwargs):
+            return FullTextTurn("SEARCH" if kwargs.get("session_id") is None else "ordinary answer", "stop")
+
+        for name, part in (
+            ("Amy Lee", "Amy"), ("Amy Lee", "Lee"), ("Joe Park", "Joe"),
+            ("Jo_Li", "Jo"), ("Jo_Li", "Li"), ("Bob the Builder", "Bob"), ("kenny.s", "s"),
+            ("Jo-Li", "Li"), ("Jo2Li", "Li"), ("Amy’s Lee", "Amy"),
+            ("Alex🎮", "Alex"), ("Alex|Dev", "Dev"), ("[AFK]Alex", "Alex"), ("Alex+Sam", "Sam"),
+        ):
+            for prompt in (f"What's the weather in {part}'s town today?", f"Where does {part} work?"):
+                with self.subTest(name=name, prompt=prompt):
+                    self.now += 10
+                    search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
+                    chat, provider = self._search_chat(search)
+                    provider.complete_turn.side_effect = complete
+                    msg, _ = self._context_message(
+                        "<@99> " + prompt,
+                        history_items=[self._ambient("hello", display_name=name)],
+                    )
+
+                    await chat.handle(msg, 99)
+
+                    search.assert_not_awaited()
+                    provider.complete_turn.assert_awaited_once()
+                    self.assert_reply(msg, "ordinary answer")
+
+    async def test_search_vetoes_normalized_and_unspaced_speaker_names(self):
+        self._enable_search()
+        self._set_context_messages(12)
+
+        async def complete(*args, **kwargs):
+            return FullTextTurn("SEARCH" if kwargs.get("session_id") is None else "ordinary answer", "stop")
+
+        for name, direct_prompt, decision_prompt in (
+            ("𝓚𝓮𝓷𝓷𝔂", "What's the weather in kenny's town today?", "Where does kenny work?"),
+            ("ｋｅｎｎｙ", "What's the weather in kenny's town today?", "Where does kenny work?"),
+            ("Zoë", "What's the weather in zoe's town today?", "Where does zoe work?"),
+            ("Chloé", "What's the weather in chloe's town today?", "Where does chloe work?"),
+            ("Renée", "What's the weather in renee's town today?", "Where does renee work?"),
+            ("Björn", "What's the weather in bjorn's town today?", "Where does bjorn work?"),
+            ("Bob", "What's the price of bobs car today?", "whats bobs rank today?"),
+            ("鈴木", "What's the weather in 鈴木さんの町 today?", "鈴木さんはどこで働いていますか?"),
+        ):
+            for prompt in (direct_prompt, decision_prompt):
+                with self.subTest(name=name, prompt=prompt):
+                    self.now += 10
+                    search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
+                    chat, provider = self._search_chat(search)
+                    provider.complete_turn.side_effect = complete
+                    msg, _ = self._context_message(
+                        "<@99> " + prompt,
+                        history_items=[self._ambient("hello", display_name=name)],
+                    )
+
+                    await chat.handle(msg, 99)
+
+                    search.assert_not_awaited()
+                    provider.complete_turn.assert_awaited_once()
+                    self.assert_reply(msg, "ordinary answer")
+
+    async def test_search_checks_asker_name_without_earlier_message(self):
+        self._enable_search()
+
+        async def complete(*args, **kwargs):
+            return FullTextTurn("SEARCH" if kwargs.get("session_id") is None else "ordinary answer", "stop")
+
+        for context_messages, prompt in (
+            (0, "What's the weather in Amy's town today?"),
+            (12, "Where does Amy work?"),
+        ):
+            with self.subTest(context_messages=context_messages):
+                self.now += 10
+                self._set_context_messages(context_messages)
+                search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
+                chat, provider = self._search_chat(search)
+                provider.complete_turn.side_effect = complete
+                msg, history_calls = self._context_message(
+                    "<@99> " + prompt, display_name="Amy",
+                    history_items=[self._ambient("hello", display_name="Bob")],
+                )
+
+                await chat.handle(msg, 99)
+
+                self.assertEqual(len(history_calls), int(context_messages > 0))
+                search.assert_not_awaited()
+                provider.complete_turn.assert_awaited_once()
+                self.assert_reply(msg, "ordinary answer")
+
+    async def test_current_search_ignores_bot_name_from_loaded_history(self):
+        self._enable_search()
+        self._set_context_messages(12)
+        search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
+        chat, provider = self._search_chat(search)
+        msg, _ = self._context_message(
+            "<@99> what's the weather in Paris today?",
+            history_items=[self._ambient("hello", author_id=99, display_name="Paris", bot=True)],
+        )
+
+        await chat.handle(msg, 99)
+
+        search.assert_awaited_once()
+        self.assertEqual(search.call_args.args[0], {"query": "weather in Paris"})
+        provider.complete_turn.assert_awaited_once()
 
     async def test_empty_search_subject_asks_locally(self):
         self._enable_search()
@@ -3417,24 +3830,21 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         provider.complete_turn.assert_not_awaited()
         search.assert_not_awaited()
 
-    async def test_model_requested_search_strips_spoiler_and_discord_tokens(self):
-        from aibot.core.chat_provider import ToolCall, ToolCallTurn
-
+    async def test_approved_ambiguous_search_strips_spoiler_and_discord_tokens(self):
         self._enable_search()
         search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
         chat, provider = self._search_chat(search)
-        provider.complete_turn.side_effect = (
-            ToolCallTurn((ToolCall(
-                "lookup", "web_search", '{"query":"Python ||hidden subject|| <:wave:1> @everyone @here"}',
-            ),)),
-            FullTextTurn("search answer", finish_reason="stop"),
-        )
-        msg = message("<@99> Python ||hidden subject|| <:wave:1>")
+        provider.complete_turn.side_effect = [
+            FullTextTurn("SEARCH", "stop"),
+            FullTextTurn("search answer", "stop"),
+        ]
+        msg = message("<@99> Compare Python releases ||hidden subject|| <:wave:1>")
         await chat.handle(msg, 99)
         self.assert_reply(msg, "search answer")
         msg.channel.send.assert_not_awaited()
         search.assert_awaited_once()
-        self.assertEqual(search.call_args.args[0], {"query": "Python"})
+        self.assertNotIn("hidden subject", search.call_args.args[0]["query"])
+        self.assertNotIn("<:wave:1>", search.call_args.args[0]["query"])
         self.assertEqual(provider.complete_turn.await_count, 2)
         self.assertIsNone(provider.complete_turn.call_args.kwargs["tools"])
 
@@ -3456,17 +3866,32 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                     msg.channel.send.assert_not_awaited()
         search.assert_not_awaited()
 
-    async def test_active_character_name_counts_as_self_reference(self):
+    async def test_addressing_active_character_allows_search_decision(self):
         self._enable_search()
-        card_id = self._import_card("Alpha Guide")
+        card_id = self._import_card("Aria")
         self.conn.execute("UPDATE chat_settings SET default_character_id = ? WHERE id = 1", (card_id,))
         search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
         chat, provider = self._search_chat(search)
-        msg = message("<@99> How is Alpha Guide doing today?")
+        provider.complete_turn.side_effect = [FullTextTurn("SEARCH", "stop"), FullTextTurn("search answer", "stop")]
+        msg = message("<@99> Aria, who won the match last night?")
         await chat.handle(msg, 99)
         self.assert_reply(msg, "search answer")
+        search.assert_awaited_once()
+        self.assertEqual(provider.complete_turn.await_count, 2)
+
+    async def test_question_about_active_character_alone_skips_search_decision(self):
+        self._enable_search()
+        card_id = self._import_card("Aria")
+        self.conn.execute("UPDATE chat_settings SET default_character_id = ? WHERE id = 1", (card_id,))
+        search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
+        chat, provider = self._search_chat(search, result="I am Aria.")
+        msg = message("<@99> Who is Aria?")
+
+        await chat.handle(msg, 99)
+
+        self.assert_reply(msg, "I am Aria.")
+        provider.complete_turn.assert_awaited_once()
         search.assert_not_awaited()
-        self.assertIsNotNone(provider.complete_turn.call_args.kwargs["tools"])
 
     async def test_disabled_search_leaves_classified_request_on_plain_path(self):
         self._enable_search()
@@ -3491,7 +3916,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         await chat.handle(current, 99)
         self.assert_reply(current, "search answer")
         search.assert_not_awaited()
-        self.assertIsNotNone(provider.complete_turn.call_args.kwargs["tools"])
+        self.assertIsNone(provider.complete_turn.call_args.kwargs["tools"])
         self.now += 10
         explicit = message("<@99> search for the latest stable Python version")
         await chat.handle(explicit, 99)
@@ -3499,6 +3924,26 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         search.assert_awaited_once()
         self.assertEqual(search.call_args.args[0], {"query": "the latest stable Python version"})
         self.assertIsNone(provider.complete_turn.call_args.kwargs["tools"])
+
+    async def test_core_filters_off_skips_the_ambiguous_search_decision(self):
+        self._enable_search()
+        revision = self.conn.execute("SELECT revision FROM chat_settings").fetchone()[0]
+        update_chat_privacy(self.conn, OFF, expected_revision=revision, actor="test")
+        search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
+        chat, provider = self._search_chat(search)
+
+        async def complete(*args, **kwargs):
+            if kwargs.get("session_id") is None:
+                return FullTextTurn("SEARCH", "stop")
+            return FullTextTurn("ordinary answer", "stop")
+
+        provider.complete_turn.side_effect = complete
+        msg = message("<@99> Check password=GeneratedFixture42")
+        await chat.handle(msg, 99)
+
+        search.assert_not_awaited()
+        provider.complete_turn.assert_awaited_once()
+        self.assert_reply(msg, "ordinary answer")
 
     async def test_classified_search_failures_post_fixed_lines_once(self):
         self._enable_search()
@@ -3602,7 +4047,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                 self.assert_reply(msg, "The web search succeeded, but I couldn't provide an answer.")
                 msg.channel.send.assert_not_awaited()
                 search.assert_awaited_once()
-                provider.complete_turn.assert_awaited_once()
+                self.assertEqual(provider.complete_turn.await_count, 2)
 
     async def test_successful_search_keeps_third_person_and_hedged_answers(self):
         self._enable_search()
@@ -3767,25 +4212,35 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         search = AsyncMock(return_value=ToolResult(True, (SearchHit("Source", "Result"),)))
         chat, _ = self._search_chat(search, provider)
         outbound = []
+        timeouts = []
 
         async def post(**kwargs):
             search.assert_awaited_once()
             self.assertLessEqual(len(kwargs["raw_body"]), 24 * 1024)
             outbound.append(json.loads(kwargs["raw_body"]))
+            timeouts.append(kwargs["timeout"])
             if len(outbound) == 1:
                 return {"choices": [{"finish_reason": "length", "message": {"content": None}}]}
             return {"choices": [{"finish_reason": "stop", "message": {"content": "retried answer"}}]}
 
         msg = message("<@99> search for Python")
-        with patch.object(provider, "_post_and_read_json", side_effect=post):
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        with (
+            patch.object(provider, "_post_and_read_json", side_effect=post),
+            patch.object(loop, "time", side_effect=lambda: started_at + (0.05 if outbound else 0)),
+        ):
             await chat.handle(msg, 99)
         self.assert_reply(msg, "retried answer")
         search.assert_awaited_once()
         initial, retry = outbound
         self.assertNotIn("tools", initial)
+        _, evidence = search_evidence(initial["messages"][1]["content"])
+        self.assertEqual(evidence, {"results": [{"title": "Source", "snippet": "Result"}]})
         self.assertEqual(retry, {**initial, "reasoning_effort": "none"})
-        replay, tool = retry["messages"][2:]
-        self.assertEqual(replay["tool_calls"][0]["id"], tool["tool_call_id"])
+        first_timeout, retry_timeout = timeouts
+        self.assertEqual(first_timeout, 30)
+        self.assertAlmostEqual(retry_timeout, 29.95)
 
     async def test_near_wire_limit_explicit_search_posts_answer(self):
         self._enable_search()
@@ -3805,28 +4260,21 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         search.assert_awaited_once()
         post.assert_awaited_once()
         body = post.call_args.kwargs["raw_body"]
+        self.assertGreater(len(body), 23 * 1024)
         self.assertLessEqual(len(body), 24 * 1024)
         self.assertNotIn("tools", json.loads(body))
 
     async def test_classified_search_continuation_wire_overflow_uses_plain_chat(self):
-        from aibot.core.chat_prompt import assemble_tool_prompt
-        from aibot.core.chat_provider import MAX_TOOL_WIRE_BYTES, serialize_tool_request_bytes
-
         self._enable_search()
-        card_id = self._import_card("QuoteHeavy", description='"' * 11800)
+        card_id = self._import_card("QuoteHeavy", description='"' * 14000)
         self._set_context_messages(0, context_tokens=32768, default_card=card_id)
         self.conn.execute("UPDATE chat_settings SET tool_output_bytes = 512 WHERE id = 1")
         search = AsyncMock()
         chat, provider = self._search_chat(search)
         msg = message("<@99> search for Python")
 
-        with patch("aibot.bot.chat.assemble_tool_prompt", wraps=assemble_tool_prompt) as assemble:
-            await chat.handle(msg, 99)
+        await chat.handle(msg, 99)
 
-        prompt = assemble_tool_prompt(**assemble.call_args.kwargs)
-        wire = serialize_tool_request_bytes("test", prompt.messages)
-        self.assertLessEqual(len(wire), MAX_TOOL_WIRE_BYTES)
-        self.assertGreater(len(wire), MAX_TOOL_WIRE_BYTES - 230)
         self.assert_plain_search_fallback(msg, provider, search, "plain answer")
 
     async def test_db_injected_invalid_timeout_pair_falls_back_to_legacy_single_request(self) -> None:
@@ -3905,20 +4353,14 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.assert_reply(msg, "legacy reply for invalid timeout pair")
 
     async def test_classified_search_tool_prompt_budget_failure_uses_plain_chat(self):
-        from aibot.core.chat_prompt import ToolPromptBudgetError, assemble_tool_prompt
-
         self._enable_search()
         self.conn.execute(
-            "UPDATE chat_settings SET context_tokens = 2048, tool_output_bytes = 2048 WHERE id = 1"
+            "UPDATE chat_settings SET context_tokens = 2048, tool_output_bytes = 3072 WHERE id = 1"
         )
         search = AsyncMock()
         chat, provider = self._search_chat(search)
         msg = message("<@99> search for Python releases")
-        with patch("aibot.bot.chat.assemble_tool_prompt", wraps=assemble_tool_prompt) as assemble:
-            await chat.handle(msg, 99)
-        assemble.assert_called_once()
-        with self.assertRaises(ToolPromptBudgetError):
-            assemble_tool_prompt(**assemble.call_args.kwargs)
+        await chat.handle(msg, 99)
         self.assert_plain_search_fallback(msg, provider, search, "plain answer")
 
     def assert_plain_search_fallback(self, msg, provider, search, reply):
@@ -3930,104 +4372,6 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.assert_reply(msg, reply)
         msg.channel.send.assert_not_awaited()
 
-    async def test_classified_search_round_one_wire_overflow_uses_plain_chat(self) -> None:
-        from aibot.core.chat_prompt import assemble_tool_prompt as real_assemble_tool_prompt
-        from aibot.core.chat_provider import MAX_TOOL_WIRE_BYTES, serialize_tool_request_bytes
-        from aibot.core.chat_settings import (
-            ChannelToolChange,
-            ChatToolsUpdate,
-            load_chat_settings_row,
-            update_chat_tools,
-        )
-        from aibot.core.chat_tools import (
-            ToolSpec,
-            WEB_SEARCH_PARAMETERS,
-            WEB_SEARCH_TOOL_NAME,
-        )
-
-        self.enable()
-        with transaction(self.conn):
-            self.conn.execute(
-                "INSERT INTO guild_channels (guild_id, channel_id, name, kind, updated_at) "
-                "VALUES ('7', '10', 'general', 'text', '2026-12-08T00:00:00+00:00')"
-            )
-            self.conn.execute(
-                "INSERT OR IGNORE INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
-                "VALUES ('7', '10', '2026-12-08T00:00:00+00:00', 'panel')"
-            )
-        # A card full of quote characters fits raw UTF-8 content and context budgets in
-        # assemble_tool_prompt(), but JSON escaping doubles its serialized wire size past 24 KiB.
-        quote_card_id = self._import_card(
-            "QuoteHeavy",
-            description='"' * 14000,
-        )
-        rev = load_chat_settings_row(self.conn).revision
-        update_chat_profiles(
-            self.conn,
-            ChatProfilesUpdate(
-                expected_revision=rev,
-                default_character_id=quote_card_id,
-                context_tokens=32768,
-            ),
-            actor="panel",
-        )
-        rev = load_chat_settings_row(self.conn).revision
-        update_chat_tools(
-            self.conn,
-            ChatToolsUpdate(
-                expected_revision=rev,
-                tools_enabled=True,
-                tool_turn_timeout_s=30,
-                web_search_timeout_s=4,
-                tool_output_bytes=512,
-                web_search_max_results=4,
-                web_search_requests_per_minute=12,
-                channel_tools=(ChannelToolChange("7", "10", "web_search", True),),
-            ),
-            registered_tools=("web_search",),
-            actor="panel",
-        )
-
-        assembled_results = []
-
-        def _spy_assemble_tool_prompt(*args, **kwargs):
-            result = real_assemble_tool_prompt(*args, **kwargs)
-            assembled_results.append(result)
-            return result
-
-        search_handler = AsyncMock()
-        tool_spec = ToolSpec(
-            name=WEB_SEARCH_TOOL_NAME,
-            label="Web search",
-            description="Search web.",
-            parameters=WEB_SEARCH_PARAMETERS,
-            handler=search_handler,
-        )
-        provider = SimpleNamespace(
-            complete=AsyncMock(return_value="legacy reply after 24kib fallback"),
-            complete_turn=AsyncMock(),
-        )
-        chat = MentionChat(
-            self.config,
-            self.conn,
-            provider,
-            cooldowns=MentionCooldowns(clock=lambda: self.now),
-            tool_registry={WEB_SEARCH_TOOL_NAME: tool_spec},
-        )
-        msg = message("<@99> search for Python releases")
-        with patch("aibot.bot.chat.assemble_tool_prompt", side_effect=_spy_assemble_tool_prompt):
-            await chat.handle(msg, 99)
-
-        # Confirm assemble_tool_prompt succeeded and its serialized round-one payload exceeded 24 KiB.
-        self.assertEqual(len(assembled_results), 1)
-        wire = serialize_tool_request_bytes(
-            "test-model",
-            assembled_results[0].messages,
-            tools=[tool_spec.to_provider_tool()],
-        )
-        self.assertGreater(len(wire), MAX_TOOL_WIRE_BYTES)
-
-        self.assert_plain_search_fallback(msg, provider, search_handler, "legacy reply after 24kib fallback")
 
 
 if __name__ == "__main__":

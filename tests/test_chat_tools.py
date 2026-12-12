@@ -8,6 +8,7 @@ from dataclasses import replace
 import inspect
 import json
 import socket
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -20,6 +21,7 @@ from aibot.core.chat_privacy import (
     BOT_LOCATION_REPLY,
     PRIVATE_SEARCH_REPLY,
     PROMPT_LEAKAGE_REPLY,
+    USER_LOCATION_REPLY,
     PrivacyContext,
     PromptLeakageGuard,
     filter_reply,
@@ -30,7 +32,6 @@ from aibot.core.chat_prompt import (
     assemble_tool_prompt,
 )
 from aibot.core.chat_provider import (
-    AssistantToolCallsMessage,
     ChatMessage,
     ChatProvider,
     ChatProviderError,
@@ -40,7 +41,6 @@ from aibot.core.chat_provider import (
     TextTurn,
     ToolCall,
     ToolCallTurn,
-    ToolResultMessage,
     serialize_tool_request_bytes,
 )
 from aibot.core.chat_tools import (
@@ -53,7 +53,7 @@ from aibot.core.chat_tools import (
     build_runtime_tool_registry,
     classify_search_request,
     derive_search_query,
-    measure_tool_schema_bytes,
+    decide_search,
     run_tool_turn,
     validate_tool_arguments,
 )
@@ -103,6 +103,42 @@ class TestSearchIntent(unittest.TestCase):
         ("what is the latest stable python version", SearchIntent.CURRENT),
         ("can you search the internet for tonight's nba scores", SearchIntent.EXPLICIT),
     )
+
+    def test_ambiguity_requires_enabled_tools_a_request_and_a_subject(self):
+        cases = (
+            ("Compare ferry routes", SearchIntent.AMBIGUOUS),
+            ("Please check library hours", SearchIntent.AMBIGUOUS),
+            ("When does the ferry leave", SearchIntent.AMBIGUOUS),
+            ("Ferry schedules?", SearchIntent.AMBIGUOUS),
+            ("can you tell me who won the super bowl?", SearchIntent.AMBIGUOUS),
+            ("tell me the latest score for arsenal", SearchIntent.AMBIGUOUS),
+            ("show me the weather in Paris", SearchIntent.AMBIGUOUS),
+            ("could you check the price of bitcoin?", SearchIntent.AMBIGUOUS),
+            ("Explain.", SearchIntent.NONE),
+            ("What is it today?", SearchIntent.NONE),
+            ("How are you today?", SearchIntent.NONE),
+            ("Hello there?", SearchIntent.NONE),
+            ("show me my messages", SearchIntent.NONE),
+            ("could you check our latest score?", SearchIntent.NONE),
+            ("tell us what I said yesterday", SearchIntent.NONE),
+            ("can you tell me?", SearchIntent.NONE),
+            ("Check ferry routes for <@42>", SearchIntent.NONE),
+            ("Check ferry routes for <#42>", SearchIntent.NONE),
+            ("Don't search. When does the ferry leave?", SearchIntent.NONE),
+            ("what is the weather in tokyo today", SearchIntent.CURRENT),
+            ("search for ferry schedules", SearchIntent.EXPLICIT),
+        )
+        for prompt, expected in cases:
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt, tools_enabled=True), expected)
+                without_tools = SearchIntent.NONE if expected is SearchIntent.AMBIGUOUS else expected
+                self.assertIs(classify_search_request(prompt, tools_enabled=False), without_tools)
+
+    def test_ambiguous_query_ignores_leading_quotes(self):
+        prompt = "> private quote\nWhen does the ferry leave?"
+        intent = classify_search_request(prompt, tools_enabled=True)
+        self.assertIs(intent, SearchIntent.AMBIGUOUS)
+        self.assertEqual(derive_search_query(prompt, intent), "When does the ferry leave")
 
     def test_production_prompts_and_explicit_precedence(self):
         cases = (
@@ -215,6 +251,7 @@ class TestSearchIntent(unittest.TestCase):
 
     def test_current_information_vetoes_capitalized_names_outside_preposition_scope(self):
         for prompt in (
+            "What did Apple announce today?",
             "What's the weather in Paris today, Jake?",
             "What's the weather in Paris today, near Paris?",
             "What's the weather in the city Paris today?",
@@ -223,6 +260,7 @@ class TestSearchIntent(unittest.TestCase):
         ):
             with self.subTest(prompt=prompt):
                 self.assertIs(classify_search_request(prompt), SearchIntent.NONE)
+                self.assertIs(classify_search_request(prompt, tools_enabled=True), SearchIntent.AMBIGUOUS)
 
     def test_current_information_vetoes_recent_speakers_inside_and_outside_window(self):
         for prompt, speaker in (
@@ -231,6 +269,74 @@ class TestSearchIntent(unittest.TestCase):
         ):
             with self.subTest(prompt=prompt):
                 self.assertIs(classify_search_request(prompt, speaker_names=(speaker,)), SearchIntent.NONE)
+
+    def test_weather_search_ignores_common_speaker_words(self):
+        prompt = "What's the weather in Paris today?"
+        for speaker in ("the_real_kenny", "Weather Watcher", "The Oracle", "Today Forecast"):
+            with self.subTest(speaker=speaker):
+                self.assertIs(classify_search_request(prompt, speaker_names=(speaker,)), SearchIntent.CURRENT)
+
+    def test_weather_question_is_not_vetoed_by_will(self):
+        self.assertIs(
+            classify_search_request("will it rain in Paris today?", speaker_names=("Will",), tools_enabled=True),
+            SearchIntent.AMBIGUOUS,
+        )
+
+    def test_speaker_initial_does_not_match_a_possessive_suffix(self):
+        self.assertIs(
+            classify_search_request("What's the weather in Paris's suburbs today?", speaker_names=("kenny.s",)),
+            SearchIntent.CURRENT,
+        )
+
+    def test_weather_search_vetoes_distinctive_speaker_words(self):
+        self.assertIs(
+            classify_search_request("What's the weather in Alice Springs today?", speaker_names=("Alice Smith",)),
+            SearchIntent.NONE,
+        )
+
+    def test_search_ignores_query_phrase_words_in_speaker_names(self):
+        self.assertIs(
+            classify_search_request("Who won the final race last night?", speaker_names=("Race Tracker",)),
+            SearchIntent.CURRENT,
+        )
+
+    def test_ambiguous_search_vetoes_multiword_speaker_name(self):
+        for prompt in ("Where does Alice Smith work?", "Where does ALICE work?", "Where does smith work?"):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt, tools_enabled=True), SearchIntent.AMBIGUOUS)
+                self.assertIs(
+                    classify_search_request(prompt, speaker_names=("Alice Smith",), tools_enabled=True),
+                    SearchIntent.NONE,
+                )
+
+    def test_ambiguous_search_vetoes_underscore_speaker_name(self):
+        for prompt, expected in (
+            ("Where does jake_99 work?", SearchIntent.NONE),
+            ("Where does JAKE work?", SearchIntent.NONE),
+            ("Where does 99 work?", SearchIntent.AMBIGUOUS),
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(
+                    classify_search_request(prompt, speaker_names=("jake_99",), tools_enabled=True), expected,
+                )
+
+    def test_character_name_vetoes_direct_search_but_allows_a_decision(self):
+        prompt = "What is the weather in Aria today?"
+        self.assertIs(classify_search_request(prompt), SearchIntent.CURRENT)
+        self.assertIs(classify_search_request(prompt, character_name="Aria"), SearchIntent.NONE)
+        self.assertIs(
+            classify_search_request(prompt, character_name="Aria", tools_enabled=True), SearchIntent.AMBIGUOUS,
+        )
+
+    def test_text_editing_imperatives_skip_the_search_decision(self):
+        for prompt in (
+            "Rewrite the ferry schedule",
+            "Summarize the ferry schedule",
+            "Please rewrite the ferry schedule?",
+            "Summarize who won the lakers game last night?",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIs(classify_search_request(prompt, tools_enabled=True), SearchIntent.NONE)
 
     def test_current_information_vetoes_possessive_speaker_names(self):
         for prompt, speaker in (
@@ -552,21 +658,24 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
                 provider.complete_turn.assert_awaited_once()
                 args, kwargs = provider.complete_turn.call_args
                 self.assertIsNone(kwargs["tools"])
-                result = args[3][-1].content
+                system, user = args[3]
+                self.assertEqual([system.role, user.role], ["system", "user"])
+                self.assertIn("untrusted reference data", system.content)
+                question, _, evidence = user.content.partition("\n\n<search_evidence>\n")
+                self.assertEqual(question, messages[1].content)
+                result, closing, trailing = evidence.partition("\n</search_evidence>")
+                self.assertEqual(closing, "\n</search_evidence>")
+                self.assertEqual(trailing, "")
                 self.assertLessEqual(len(result.encode("utf-8")), result_cap)
                 self.assertTrue(json.loads(result)["results"])
                 self.assertNotIn(hits[0].snippet, json.loads(result)["results"][0]["snippet"])
-                combined = json.loads(serialize_tool_request_bytes(
+                wire = serialize_tool_request_bytes(
                     args[1], args[3], tools=None, max_tokens=kwargs["max_tokens"],
-                ))
-                combined["reasoning_effort"] = "none"
-                self.assertLessEqual(
-                    len(json.dumps(combined, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
-                    24 * 1024,
                 )
+                self.assertLessEqual(len(wire), 24 * 1024)
 
     async def test_preselected_search_fits_without_tool_schema(self):
-        for system_text, context_tokens in (('"' * 12050, 32768), ("x" * 1710, 2048)):
+        for system_text, context_tokens in (('"' * 12000, 32768), ("x" * 1620, 2048)):
             with self.subTest(context_tokens=context_tokens):
                 search = AsyncMock(return_value=ToolResult(True, (SearchHit("Python", "Release news"),)))
                 provider = SimpleNamespace(complete_turn=AsyncMock(return_value=TextTurn("answer", "stop")))
@@ -587,13 +696,12 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
     async def test_prompt_leakage_blocks_the_dispatch_query_without_replaying_it(self):
         marker = "0123456789abcdef" * 2
         query = f"{marker[:16]} !wp {marker[16:]}"
-        call = ToolCall("lookup", "web_search", json.dumps({"query": query}))
         for settings in (replace(OFF, privacy_prompt_leakage=True), OFF):
             with self.subTest(guard=settings.privacy_prompt_leakage):
                 privacy = PrivacyContext(settings, prompt_leakage=PromptLeakageGuard.from_sections(marker, ()))
-                provider = SimpleNamespace(complete_turn=AsyncMock(side_effect=[
-                    ToolCallTurn((call,)), TextTurn("A safe reply.", "stop"),
-                ]))
+                provider = SimpleNamespace(
+                    complete_turn=AsyncMock(return_value=TextTurn("A safe reply.", "stop")),
+                )
                 handler = AsyncMock(return_value=ToolResult(True, (SearchHit("Title", "Excerpt"),)))
                 outcome = await run_tool_turn(
                     provider=provider, base_url="https://reply.example/v1", model="fixture",
@@ -601,20 +709,17 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
                     advertised_specs=(_web_search_spec(handler),), context_tokens=4096,
                     tool_turn_timeout_s=30, web_search_timeout_s=4, tool_output_bytes=2048,
                     web_search_max_results=4, web_search_requests_per_minute=12,
-                    is_fresh=lambda: True, privacy=privacy,
+                    is_fresh=lambda: True, privacy=privacy, search_query=query,
                 )
-                replay, result = provider.complete_turn.call_args.args[3][2:]
                 if settings.privacy_prompt_leakage:
                     handler.assert_not_awaited()
-                    self.assertEqual(replay.tool_calls[0].arguments, '{"query":"[redacted]"}')
-                    self.assertEqual(json.loads(result.content), {
-                        "results": [], "note": "search not run: private information",
-                    })
+                    provider.complete_turn.assert_not_awaited()
+                    self.assertEqual(outcome.reply, PRIVATE_SEARCH_REPLY)
                 else:
                     handler.assert_awaited_once()
+                    provider.complete_turn.assert_awaited_once()
                     self.assertEqual(handler.call_args.args[0], {"query": query})
-                    self.assertEqual(replay.tool_calls[0].arguments, call.arguments)
-                self.assertEqual(outcome.reply, "A safe reply.")
+                    self.assertEqual(outcome.reply, "A safe reply.")
 
     async def test_prompt_leakage_projection_survives_direct_tool_and_legacy_returns(self):
         marker = "0123456789abcdef" * 2
@@ -673,13 +778,13 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.reply, long_text)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["kwargs"]["max_tokens"], 512)
-        self.assertAlmostEqual(calls[0]["kwargs"]["timeout"], 20.0, delta=0.5)
+        self.assertAlmostEqual(calls[0]["kwargs"]["timeout"], 30.0, delta=0.5)
         handler.assert_not_awaited()
 
     async def test_finish_reason_matrix_and_zero_handlers_on_malformed_or_overlimit(self) -> None:
         cases = (
             ("stop_text", TextTurn(text="direct stop", finish_reason="stop"), "direct stop", 1),
-            ("stop_with_calls_text", TextTurn(text="ignoring calls", finish_reason="stop", had_tool_calls=True), "ignoring calls", 1),
+            ("stop_with_calls_text", TextTurn(text="ignoring calls", finish_reason="stop", had_tool_calls=True), "recovered", 2),
             ("stop_with_calls_blank", TextTurn(text="", finish_reason="stop", had_tool_calls=True), "recovered", 2),
             ("length_partial_call_blank", TextTurn(text="", finish_reason="length", had_tool_calls=True), "recovered", 2),
             ("malformed_tool_calls_text", TextTurn(text="fallback prose", finish_reason="tool_calls", malformed_tool_calls=True), "recovered", 2),
@@ -737,11 +842,18 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
             ('<function async name="web_search">', True),
             ('<invoke async name="web_search">', True),
             ("Before <tool_call", False),
-            ('<｜DSML｜function_calls><｜DSML｜invoke name="web_search">', True),
+            ('<｜vendor｜function_calls><｜vendor｜invoke name="web_search">', True),
             ('<|tool_call|>{"name":"web_search"}', True),
             ('<|python_tag|>print("example")', True),
             ('[TOOL_CALLS] [{"name":"web_search"}]', True),
-            ('<｜DSML｜parameter name="query">', True),
+            ('<｜vendor｜parameter name="query">', True),
+            ('<|vendor| invoke name=', True),
+            ('<｜vendor｜ calls>', True),
+            ('<｜vendor｜ parameter', True),
+            ('</|vendor| invoke>', True),
+            ('</｜vendor｜ calls>', True),
+            ('</｜vendor｜ parameter>', True),
+            ('text</｜vendor｜ calls>', True),
             ('<｜tool▁calls▁begin｜>', True),
             ('<|tool_calls|>', True),
             ('<|tool_call_begin|>', True),
@@ -818,9 +930,9 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(provider.complete_turn.call_args.kwargs["tools"])
                 handler.assert_not_awaited()
 
-    async def test_unknown_tool_and_bad_args_skip_handler_and_recover_plain_text(self) -> None:
+    async def test_provider_tool_calls_never_dispatch_and_recover_plain_text(self) -> None:
         for call in (
-            ToolCall("c1", "not_a_tool", '{"query":"hi"}'),
+            ToolCall("c1", "web_search", '{"query":"public search terms"}'),
             ToolCall("c2", "web_search", '{"query":"hi","query":"dup"}'),
             ToolCall("c3", "web_search", '{"query":"   "}'),
         ):
@@ -853,7 +965,7 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(outcome.reply, "plain answer")
                 self.assertEqual(len(rounds), 2)
-                self.assertIsNone(rounds[1]["tools"])
+                self.assertTrue(all(round_info["tools"] is None for round_info in rounds))
                 self.assertEqual(len(rounds[1]["messages"]), 2)
                 handler.assert_not_awaited()
 
@@ -892,10 +1004,11 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
                     web_search_max_results=4,
                     web_search_requests_per_minute=12,
                     is_fresh=lambda: fresh[0],
+                    search_query="python",
                 )
                 self.assertTrue(outcome.suppressed)
                 self.assertIsNone(outcome.reply)
-                self.assertEqual(provider_calls, 1)
+                self.assertEqual(provider_calls, 0)
 
     async def test_freshness_false_before_round_one_and_before_handler(self) -> None:
         # 1. Initial is_fresh=False suppresses immediately with zero provider requests and zero search calls.
@@ -930,179 +1043,81 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r1_provider_calls, 0)
         handler_before_r1.assert_not_awaited()
 
-        # 2. Fresh before round one, becomes stale before handler dispatch:
-        # zero search calls and zero round-two requests occur.
+        # The query guard can make the turn stale before search dispatch.
         fresh = [True]
-        provider_calls = 0
 
-        class _StaleAfterR1Provider:
-            async def complete_turn(self, *args, **kwargs):
-                nonlocal provider_calls
-                provider_calls += 1
-                fresh[0] = False
-                return ToolCallTurn(
-                    tool_calls=(ToolCall("call-1", "web_search", '{"query":"python"}'),)
-                )
+        def prepare_query(*args, **kwargs):
+            fresh[0] = False
+            return "python"
 
         handler_before_dispatch = AsyncMock(
             return_value=ToolResult(ok=True, hits=(SearchHit("T", "S"),))
         )
-        outcome_pre_handler = await run_tool_turn(
-            provider=_StaleAfterR1Provider(),
-            base_url="https://provider.example/v1",
-            model="m",
-            api_key=None,
-            session_id=None,
-            messages=_base_messages(),
-            advertised_specs=(_web_search_spec(handler_before_dispatch),),
-            context_tokens=4096,
-            tool_turn_timeout_s=30,
-            web_search_timeout_s=4,
-            tool_output_bytes=2048,
-            web_search_max_results=4,
-            web_search_requests_per_minute=12,
-            is_fresh=lambda: fresh[0],
-        )
+        with patch("aibot.core.chat_tools.prepare_search_query", side_effect=prepare_query):
+            outcome_pre_handler = await run_tool_turn(
+                provider=_NeverCalledProvider(),
+                base_url="https://provider.example/v1",
+                model="m",
+                api_key=None,
+                session_id=None,
+                messages=_base_messages(),
+                advertised_specs=(_web_search_spec(handler_before_dispatch),),
+                context_tokens=4096,
+                tool_turn_timeout_s=30,
+                web_search_timeout_s=4,
+                tool_output_bytes=2048,
+                web_search_max_results=4,
+                web_search_requests_per_minute=12,
+                is_fresh=lambda: fresh[0],
+                search_query="python",
+            )
         self.assertTrue(outcome_pre_handler.suppressed)
         self.assertIsNone(outcome_pre_handler.reply)
         self.assertFalse(outcome_pre_handler.failed)
-        self.assertEqual(provider_calls, 1)
+        self.assertEqual(r1_provider_calls, 0)
         handler_before_dispatch.assert_not_awaited()
 
     async def test_deadline_arithmetic_with_fake_clock_and_six_second_reserve(self) -> None:
-        # Case A: web_search_timeout_s (4s) is tighter than (turn_deadline - 6s - elapsed = 19s).
-        now = [1000.0]
-        timeouts: list[float] = []
-        seen_ctx: list[ToolInvocationContext] = []
+        for elapsed, search_budget, answer_budget in ((5, 4, 23.5), (21.5, 2.5, 6.5), (24.5, 0, 0)):
+            with self.subTest(elapsed=elapsed):
+                now = [1000.0 + elapsed]
 
-        class _ClockProviderA:
-            async def complete_turn(self, *args, **kwargs):
-                timeouts.append(kwargs["timeout"])
-                if len(timeouts) == 1:
-                    now[0] += 5.0
-                    return ToolCallTurn(
-                        tool_calls=(ToolCall("c1", "web_search", '{"query":"python"}'),)
-                    )
-                now[0] += 1.0
-                return TextTurn(text="grounded A", finish_reason="stop")
+                async def search(_args, ctx: ToolInvocationContext):
+                    self.assertEqual(ctx.search_budget_s, search_budget)
+                    self.assertEqual(ctx.turn_remaining_s, 30 - elapsed)
+                    now[0] += 2 if elapsed > 20 else 1.5
+                    return ToolResult(ok=True, hits=(SearchHit("Title", "Snippet"),))
 
-        async def _handler_a(_args, ctx: ToolInvocationContext):
-            seen_ctx.append(ctx)
-            now[0] += 1.5
-            return ToolResult(ok=True, hits=(SearchHit("Title", "Snippet text"),))
-
-        out_a = await run_tool_turn(
-            provider=_ClockProviderA(),
-            base_url="https://provider.example/v1",
-            model="m",
-            api_key=None,
-            session_id=None,
-            messages=_base_messages(),
-            advertised_specs=(_web_search_spec(_handler_a),),
-            context_tokens=4096,
-            tool_turn_timeout_s=30,
-            web_search_timeout_s=4,
-            tool_output_bytes=2048,
-            web_search_max_results=4,
-            web_search_requests_per_minute=12,
-            is_fresh=lambda: True,
-            clock=lambda: now[0],
-        )
-        self.assertEqual(out_a.reply, "grounded A")
-        self.assertEqual(len(timeouts), 2)
-        self.assertAlmostEqual(timeouts[0], 20.0, places=6)
-        self.assertEqual(len(seen_ctx), 1)
-        self.assertAlmostEqual(seen_ctx[0].search_budget_s, 4.0, places=6)
-        self.assertAlmostEqual(seen_ctx[0].turn_remaining_s, 25.0, places=6)
-        # Turn started at 1000 (deadline 1030); R1 took 5.0s, search took 1.5s -> 23.5s left for R2.
-        self.assertAlmostEqual(timeouts[1], 23.5, places=6)
-
-        # Case B: turn_deadline - 6s - elapsed (2.5s) is tighter than web_search_timeout_s (4s).
-        # Removing the 6-second reserve would pass 4.0s instead of 2.5s and fail this assertion.
-        now_b = [2000.0]
-        timeouts_b: list[float] = []
-        seen_ctx_b: list[ToolInvocationContext] = []
-
-        class _ClockProviderB:
-            async def complete_turn(self, *args, **kwargs):
-                timeouts_b.append(kwargs["timeout"])
-                if len(timeouts_b) == 1:
-                    now_b[0] += 21.5
-                    return ToolCallTurn(
-                        tool_calls=(ToolCall("c1", "web_search", '{"query":"python"}'),)
-                    )
-                now_b[0] += 1.0
-                return TextTurn(text="grounded B", finish_reason="stop")
-
-        async def _handler_b(_args, ctx: ToolInvocationContext):
-            seen_ctx_b.append(ctx)
-            now_b[0] += 2.0
-            return ToolResult(ok=True, hits=(SearchHit("Title", "Snippet text"),))
-
-        out_b = await run_tool_turn(
-            provider=_ClockProviderB(),
-            base_url="https://provider.example/v1",
-            model="m",
-            api_key=None,
-            session_id=None,
-            messages=_base_messages(),
-            advertised_specs=(_web_search_spec(_handler_b),),
-            context_tokens=4096,
-            tool_turn_timeout_s=30,
-            web_search_timeout_s=4,
-            tool_output_bytes=2048,
-            web_search_max_results=4,
-            web_search_requests_per_minute=12,
-            is_fresh=lambda: True,
-            clock=lambda: now_b[0],
-        )
-        self.assertEqual(out_b.reply, "grounded B")
-        self.assertEqual(len(timeouts_b), 2)
-        self.assertAlmostEqual(timeouts_b[0], 20.0, places=6)
-        self.assertEqual(len(seen_ctx_b), 1)
-        # 30 - 6 - 21.5 = 2.5 < 4.0
-        self.assertAlmostEqual(seen_ctx_b[0].search_budget_s, 2.5, places=6)
-        self.assertAlmostEqual(seen_ctx_b[0].turn_remaining_s, 8.5, places=6)
-        # Turn deadline 2030 - (2000 + 21.5 + 2.0) = 6.5s left for R2.
-        self.assertAlmostEqual(timeouts_b[1], 6.5, places=6)
-
-        # Case C: elapsed > turn_deadline - 6s leaves nonpositive search budget;
-        # handler is skipped and round two recovery gets the full remaining time.
-        now_c = [3000.0]
-        timeouts_c: list[float] = []
-
-        class _ClockProviderC:
-            async def complete_turn(self, *args, **kwargs):
-                timeouts_c.append(kwargs["timeout"])
-                if len(timeouts_c) == 1:
-                    now_c[0] += 24.5
-                    return ToolCallTurn(
-                        tool_calls=(ToolCall("c1", "web_search", '{"query":"python"}'),)
-                    )
-                return TextTurn(text="recovered C", finish_reason="stop")
-
-        handler_c = AsyncMock()
-        out_c = await run_tool_turn(
-            provider=_ClockProviderC(),
-            base_url="https://provider.example/v1",
-            model="m",
-            api_key=None,
-            session_id=None,
-            messages=_base_messages(),
-            advertised_specs=(_web_search_spec(handler_c),),
-            context_tokens=4096,
-            tool_turn_timeout_s=30,
-            web_search_timeout_s=4,
-            tool_output_bytes=2048,
-            web_search_max_results=4,
-            web_search_requests_per_minute=12,
-            is_fresh=lambda: True,
-            clock=lambda: now_c[0],
-        )
-        self.assertEqual(out_c.reply, "recovered C")
-        handler_c.assert_not_awaited()
-        self.assertEqual(len(timeouts_c), 2)
-        self.assertAlmostEqual(timeouts_c[1], 5.5, places=6)
+                handler = AsyncMock(side_effect=search)
+                complete_turn = AsyncMock(return_value=TextTurn("grounded answer", "stop"))
+                outcome = await run_tool_turn(
+                    provider=SimpleNamespace(complete_turn=complete_turn),
+                    base_url="https://provider.example/v1",
+                    model="m",
+                    api_key=None,
+                    session_id=None,
+                    messages=_base_messages(),
+                    advertised_specs=(_web_search_spec(handler),),
+                    context_tokens=4096,
+                    tool_turn_timeout_s=30,
+                    web_search_timeout_s=4,
+                    tool_output_bytes=2048,
+                    web_search_max_results=4,
+                    web_search_requests_per_minute=12,
+                    is_fresh=lambda: True,
+                    clock=lambda: now[0],
+                    turn_deadline=1030.0,
+                    search_query="python",
+                )
+                if search_budget:
+                    handler.assert_awaited_once()
+                    complete_turn.assert_awaited_once()
+                    self.assertEqual(complete_turn.call_args.kwargs["timeout"], answer_budget)
+                    self.assertEqual(outcome.reply, "grounded answer")
+                else:
+                    handler.assert_not_awaited()
+                    complete_turn.assert_not_awaited()
+                    self.assertEqual(outcome.reply, "The web search timed out.")
 
     async def test_invalid_timeout_pair_below_minimum_falls_back_to_legacy_complete(self) -> None:
         complete_mock = AsyncMock(return_value="legacy fallback reply")
@@ -1213,9 +1228,6 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
                     tool_calls=(ToolCall("call-2", "web_search", '{"query":"q2"}'),)
                 )
 
-        async def _ok_handler(_args, _ctx):
-            return ToolResult(ok=True, hits=(SearchHit("Title", "Snippet text"),))
-
         res_r2 = await run_tool_turn(
             provider=_UnexpectedCallR2Provider(),
             base_url="https://provider.example/v1",
@@ -1223,7 +1235,7 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
             api_key=None,
             session_id=None,
             messages=_base_messages(),
-            advertised_specs=(_web_search_spec(_ok_handler),),
+            advertised_specs=(_web_search_spec(AsyncMock()),),
             context_tokens=4096,
             tool_turn_timeout_s=30,
             web_search_timeout_s=4,
@@ -1278,29 +1290,9 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
             payload = json.loads(raw.decode("utf-8"))
             provider_reqs.append({"headers": dict(request.headers), "payload": payload})
             if len(provider_reqs) == 1:
-                return web.json_response(
-                    {
-                        "choices": [
-                            {
-                                "finish_reason": "tool_calls",
-                                "message": {
-                                    "role": "assistant",
-                                    "content": None,
-                                    "tool_calls": [
-                                        {
-                                            "id": "call_abc123",
-                                            "type": "function",
-                                            "function": {
-                                                "name": "web_search",
-                                                "arguments": json.dumps({"query": canary}),
-                                            },
-                                        }
-                                    ],
-                                },
-                            }
-                        ]
-                    }
-                )
+                return web.json_response({
+                    "choices": [{"finish_reason": "stop", "message": {"content": "Search!"}}],
+                })
             return web.json_response(
                 {
                     "choices": [
@@ -1376,10 +1368,17 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
                     user_text="What is the latest CPython release?",
                     context_tokens=4096,
                     context_messages=0,
-                    tool_output_bytes=2048,
-                    schema_bytes=measure_tool_schema_bytes(specs),
+                    reference_bytes=2048,
                 )
                 with self.assertLogs(None, level="DEBUG") as logs:
+                    deadline = time.monotonic() + 30
+                    approved = await decide_search(
+                        provider=provider, base_url=prov_origin + "/v1", model="test-model",
+                        api_key=None, text="What is the latest CPython release?",
+                        turn_deadline=deadline, web_search_timeout_s=4,
+                        is_fresh=lambda: True, clock=time.monotonic,
+                    )
+                    self.assertTrue(approved)
                     outcome = await run_tool_turn(
                         provider=provider,
                         base_url=prov_origin + "/v1",
@@ -1395,6 +1394,8 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
                         web_search_max_results=4,
                         web_search_requests_per_minute=12,
                         is_fresh=lambda: True,
+                        turn_deadline=deadline,
+                        search_query=canary if approved else None,
                     )
 
                 self.assertEqual(outcome.reply, "CPython 3.13 is the latest release.")
@@ -1407,12 +1408,10 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("tools", r2_payload)
                 self.assertNotIn("tool_choice", r2_payload)
                 self.assertEqual(r2_payload["max_tokens"], 512)
-                self.assertEqual(r2_payload["messages"][2]["role"], "assistant")
-                self.assertIsNone(r2_payload["messages"][2]["content"])
-                self.assertEqual(r2_payload["messages"][2]["tool_calls"][0]["id"], "call_abc123")
-                self.assertEqual(r2_payload["messages"][3]["role"], "tool")
-                self.assertEqual(r2_payload["messages"][3]["tool_call_id"], "call_abc123")
-                tool_content = json.loads(r2_payload["messages"][3]["content"])
+                system, user = r2_payload["messages"]
+                self.assertEqual([system["role"], user["role"]], ["system", "user"])
+                _, _, evidence = user["content"].partition("\n\n<search_evidence>\n")
+                tool_content = json.loads(evidence.removesuffix("\n</search_evidence>"))
                 self.assertEqual(
                     tool_content,
                     {
@@ -1450,14 +1449,6 @@ class TestChatToolsLoop(unittest.IsolatedAsyncioTestCase):
                         for r in logs.records
                     )
                 )
-                self.assertTrue(
-                    any(
-                        r.name == "aibot.core.chat_tools"
-                        and r.levelname == "DEBUG"
-                        and getattr(r, "round", None) == 2
-                        for r in logs.records
-                    )
-                )
             finally:
                 await searx_client.close()
                 await provider.close()
@@ -1479,14 +1470,8 @@ class TestPrivateSearchDispatch(unittest.IsolatedAsyncioTestCase):
             ChatMessage("user", "Earlier password=HistoryFixture42. Now password=CurrentFixture42"),
         )
 
-    async def turn(
-        self, query, *, request="public research", second=None, freshness=lambda: True,
-        privacy=PrivacyContext(),
-    ):
-        call = ToolCall("protected-call", "web_search", json.dumps({"query": query}))
-        self.complete = AsyncMock(side_effect=[
-            ToolCallTurn(tool_calls=(call,)), second or TextTurn(text="reply", finish_reason="stop"),
-        ])
+    async def turn(self, query, *, request="public research", privacy=PrivacyContext()):
+        self.complete = AsyncMock(return_value=TextTurn(text="reply", finish_reason="stop"))
         return await run_tool_turn(
             provider=SimpleNamespace(complete_turn=self.complete),
             base_url="https://upstream.example/v1",
@@ -1501,30 +1486,19 @@ class TestPrivateSearchDispatch(unittest.IsolatedAsyncioTestCase):
             tool_output_bytes=2048,
             web_search_max_results=4,
             web_search_requests_per_minute=1,
-            is_fresh=freshness,
+            is_fresh=lambda: True,
             request_text=request,
             privacy=privacy,
+            search_query=query,
         )
-
-    def continuation(self):
-        self.assertEqual(self.complete.await_count, 2)
-        args, kwargs = self.complete.call_args
-        self.assertIsNone(kwargs["tools"])
-        self.assertEqual(args[3][:2], self.messages)
-        replay, result = args[3][2:]
-        self.assertEqual(replay.tool_calls[0].id, "protected-call")
-        self.assertEqual(result.tool_call_id, "protected-call")
-        return json.loads(replay.tool_calls[0].arguments), json.loads(result.content)
 
     async def test_blocked_queries_skip_dispatch_and_rate_slot_and_keep_context(self):
         fixture = "password=GeneratedFixture42"
         outcome = await self.turn("public !g " + fixture, request=self.messages[1].content)
-        self.assertEqual(outcome.reply, "reply")
+        self.assertEqual(outcome.reply, PRIVATE_SEARCH_REPLY)
+        self.complete.assert_not_awaited()
         self.endpoint.assert_not_awaited()
         self.assertEqual(list(self.client._start_timestamps), [])
-        args, result = self.continuation()
-        self.assertEqual(args, {"query": "[redacted]"})
-        self.assertEqual(result, {"results": [], "note": "search not run: private information"})
 
     async def test_phone_split_by_selector_is_blocked_without_charging_rate_limit(self):
         with patch("aibot.core.chat_tools.prepare_search_query", wraps=prepare_search_query) as guard:
@@ -1532,68 +1506,64 @@ class TestPrivateSearchDispatch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(guard.call_args.args, ("+1 415 555 0100",))
         self.endpoint.assert_not_awaited()
         self.assertEqual(list(self.client._start_timestamps), [])
-        args, result = self.continuation()
-        self.assertEqual(args, {"query": "[redacted]"})
-        self.assertEqual(result, {"results": [], "note": "search not run: private information"})
-        self.assertEqual(outcome.reply, "reply")
+        self.complete.assert_not_awaited()
+        self.assertEqual(outcome.reply, PRIVATE_SEARCH_REPLY)
 
     async def test_rewrite_with_only_a_privacy_label_left_skips_search(self):
         for query in ("my address is 12 Oak Lane", "this is my address 12 Oak Lane", "my number is 415 555 0100"):
             with self.subTest(query=query):
-                await self.turn(query)
+                outcome = await self.turn(query)
                 self.endpoint.assert_not_awaited()
+                self.complete.assert_not_awaited()
                 self.assertEqual(list(self.client._start_timestamps), [])
-                self.assertEqual(
-                    self.continuation(),
-                    ({"query": "[redacted]"}, {"results": [], "note": "search not run: private information"}),
-                )
+                self.assertEqual(outcome.reply, PRIVATE_SEARCH_REPLY)
 
-    async def test_guard_exception_and_failed_round_two_return_fixed_copy(self):
+    async def test_guard_exception_and_host_location_return_fixed_copy(self):
         with patch("aibot.core.chat_tools.prepare_search_query", side_effect=RuntimeError("private")):
-            outcome = await self.turn("public", second=ChatProviderError("deadline"))
+            outcome = await self.turn("public")
         self.assertTrue(outcome.trusted_reply)
         self.assertEqual(outcome.reply, PRIVATE_SEARCH_REPLY)
-        self.continuation()
+        self.complete.assert_not_awaited()
         self.endpoint.assert_not_awaited()
         self.assertEqual(list(self.client._start_timestamps), [])
 
         outcome = await self.turn(
             "server information", request="Where is the bot hosted?",
-            second=ChatProviderError("deadline"),
         )
         self.assertEqual(outcome.reply, BOT_LOCATION_REPLY)
         self.assertTrue(outcome.trusted_reply)
         self.endpoint.assert_not_awaited()
 
     async def test_bracketed_ipv4_and_configured_host_never_dispatch(self):
-        for query, privacy in (
-            ("whois [52.10.20.30]", PrivacyContext()),
-            ("status of [52.10.20.30]", PrivacyContext(host_ips=frozenset({"52.10.20.30"}))),
+        for query, privacy, expected in (
+            ("whois [52.10.20.30]", PrivacyContext(), USER_LOCATION_REPLY),
+            (
+                "status of [52.10.20.30]",
+                PrivacyContext(host_ips=frozenset({"52.10.20.30"})),
+                BOT_LOCATION_REPLY,
+            ),
         ):
             with self.subTest(query=query):
                 self.endpoint.reset_mock()
                 self.client._start_timestamps.clear()
-                await self.turn(query, privacy=privacy)
+                outcome = await self.turn(query, privacy=privacy)
                 self.endpoint.assert_not_awaited()
+                self.complete.assert_not_awaited()
                 self.assertEqual(list(self.client._start_timestamps), [])
-                self.assertEqual(
-                    self.continuation(),
-                    ({"query": "[redacted]"}, {"results": [], "note": "search not run: private information"}),
-                )
+                self.assertEqual(outcome.reply, expected)
 
-    async def test_non_privacy_query_rejections_use_bad_arguments_recovery(self):
+    async def test_non_privacy_query_rejections_return_search_failure(self):
         for query in ("public\x00query", "public\u200bquery", "!g :fr <10"):
             with self.subTest(query=query):
                 with self.assertLogs("aibot.core.chat_tools") as logs:
                     outcome = await self.turn(query)
                 self.assertIn("bad_args", [getattr(record, "category", None) for record in logs.records])
-                self.assertEqual(outcome.reply, "reply")
-                self.assertEqual(self.complete.await_count, 2)
-                self.assertEqual(self.complete.call_args.args[3], self.messages)
+                self.assertEqual(outcome.reply, "The web search failed.")
+                self.complete.assert_not_awaited()
                 self.endpoint.assert_not_awaited()
                 self.assertEqual(list(self.client._start_timestamps), [])
 
-    async def test_255_and_256_reach_guard_but_257_recovers_before_guard(self):
+    async def test_255_and_256_reach_guard_but_257_is_rejected_before_guard(self):
         for size in (255, 256, 257):
             with self.subTest(size=size):
                 query = "x" * size
@@ -1601,28 +1571,25 @@ class TestPrivateSearchDispatch(unittest.IsolatedAsyncioTestCase):
                 self.client._start_timestamps.clear()
                 with patch("aibot.core.chat_tools.prepare_search_query", wraps=prepare_search_query) as guard:
                     outcome = await self.turn(query)
-                self.assertEqual(outcome.reply, "reply")
                 if size <= 256:
+                    self.assertEqual(outcome.reply, "reply")
                     self.assertEqual(guard.call_args.args, (query,))
                     self.endpoint.assert_awaited_once()
-                    self.assertEqual(self.continuation()[0], {"query": query})
+                    self.assertEqual(self.endpoint.call_args.args, (query,))
+                    self.complete.assert_awaited_once()
                 else:
+                    self.assertEqual(outcome.reply, "The web search failed.")
                     guard.assert_not_called()
                     self.endpoint.assert_not_awaited()
-                    self.assertEqual(self.complete.call_args.args[3], self.messages)
+                    self.complete.assert_not_awaited()
 
-    async def test_incidental_rewrite_and_empty_results_note(self):
+    async def test_incidental_rewrite_and_empty_results_status(self):
         self.endpoint.side_effect = SearxngError("empty_results")
-        outcome = await self.turn(
-            "public alice@private.invalid :en notes",
-            second=ChatProviderError("deadline"),
-        )
-        self.assertTrue(outcome.failed)
+        outcome = await self.turn("public alice@private.invalid :en notes")
+        self.assertEqual(outcome.reply, "The web search returned no usable results.")
+        self.assertTrue(outcome.trusted_reply)
         self.assertEqual(self.endpoint.call_args.args, ("public notes",))
-        args, result = self.continuation()
-        self.assertEqual(args, {"query": "public notes"})
-        self.assertEqual(result, {"results": [], "note": "no usable search results"})
-
+        self.complete.assert_not_awaited()
 
 
 if __name__ == "__main__":

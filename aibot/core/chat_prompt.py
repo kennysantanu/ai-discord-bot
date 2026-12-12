@@ -683,26 +683,6 @@ def compute_tool_reserve_tokens(
     return max(schema_tokens, call_tokens + result_tokens)
 
 
-def remaining_result_bytes_for_context(
-    *,
-    context_tokens: int,
-    base_messages_tokens: int,
-    actual_call_metadata_bytes: int,
-) -> int:
-    """Calculate maximum UTF-8 bytes available for the tool result string under ``context_tokens``."""
-    call_tokens = TOOL_MESSAGE_FRAMING_TOKENS + estimate_json_tokens(actual_call_metadata_bytes)
-    remaining_tokens = (
-        context_tokens
-        - INPUT_TOKEN_RESERVE
-        - base_messages_tokens
-        - call_tokens
-        - TOOL_MESSAGE_FRAMING_TOKENS
-    )
-    if remaining_tokens <= 0:
-        return 0
-    return 2 * remaining_tokens
-
-
 def _system_byte_limit(
     user_bytes: int,
     context_tokens: int,
@@ -1788,6 +1768,7 @@ def assemble_tool_prompt(
     schema_bytes: int = 0,
     call_metadata_bytes: int = TOOL_CALL_METADATA_RESERVE_BYTES,
     prompt_canary: str | None = None,
+    reference_bytes: int | None = None,
 ) -> AssembledPrompt:
     """Assemble a bounded two-message tool-enabled prompt for stock, card, or transcript turns.
 
@@ -1809,13 +1790,16 @@ def assemble_tool_prompt(
     capped_user = stripped_user[:MAX_INPUT_CHARS]
     user_truncated = len(stripped_user) > MAX_INPUT_CHARS
 
-    extra_token_reserve = compute_tool_reserve_tokens(
-        tool_output_bytes=tool_output_bytes,
-        schema_bytes=schema_bytes,
-        call_metadata_bytes=call_metadata_bytes,
-    )
-    # Leave wire headroom inside 24 KiB for JSON request framing plus schema or continuation.
-    wire_overhead_bytes = max(schema_bytes + 256, tool_output_bytes + call_metadata_bytes + 384)
+    if reference_bytes is None:
+        extra_token_reserve = compute_tool_reserve_tokens(
+            tool_output_bytes=tool_output_bytes,
+            schema_bytes=schema_bytes,
+            call_metadata_bytes=call_metadata_bytes,
+        )
+        wire_overhead_bytes = max(schema_bytes + 256, tool_output_bytes + call_metadata_bytes + 384)
+    else:
+        extra_token_reserve = estimate_json_tokens(reference_bytes) + int(reference_bytes > 0)
+        wire_overhead_bytes = 256 + reference_bytes
     max_content_bytes = MAX_MESSAGE_BYTES - wire_overhead_bytes
     if max_content_bytes <= 0:
         raise ToolPromptBudgetError("Tool reserve leaves no wire space for prompt content.")
@@ -1825,16 +1809,19 @@ def assemble_tool_prompt(
     names = MacroNames(char=char_name, user=user_name)
 
     if profile.is_builtin and validated_context_messages == 0:
-        mandatory_available = _with_prompt_canary(TOOL_STOCK_INSTRUCTION, prompt_canary)
+        instruction = TOOL_STOCK_INSTRUCTION if reference_bytes is None else SYSTEM_INSTRUCTION
+        mandatory_available = _with_prompt_canary(instruction, prompt_canary)
         mandatory_unavailable = mandatory_available
         mandatory_reserve = mandatory_available
         user_prefix = ""
     elif validated_context_messages > 0:
         mandatory_available = _build_mandatory_system_text(
-            char_name, instruction=TOOL_CONTEXT_AVAILABLE_INSTRUCTION, prompt_canary=prompt_canary,
+            char_name, prompt_canary=prompt_canary,
+            instruction=(TOOL_CONTEXT_AVAILABLE_INSTRUCTION if reference_bytes is None else CONTEXT_AVAILABLE_INSTRUCTION),
         )
         mandatory_unavailable = _build_mandatory_system_text(
-            char_name, instruction=TOOL_CONTEXT_UNAVAILABLE_INSTRUCTION, prompt_canary=prompt_canary,
+            char_name, prompt_canary=prompt_canary,
+            instruction=(TOOL_CONTEXT_UNAVAILABLE_INSTRUCTION if reference_bytes is None else CONTEXT_UNAVAILABLE_INSTRUCTION),
         )
         mandatory_reserve = (
             mandatory_available
@@ -1844,7 +1831,8 @@ def assemble_tool_prompt(
         user_prefix = f"{user_name}: "
     else:
         mandatory_available = _build_mandatory_system_text(
-            char_name, instruction=TOOL_CARD_INSTRUCTION, prompt_canary=prompt_canary,
+            char_name, prompt_canary=prompt_canary,
+            instruction=TOOL_CARD_INSTRUCTION if reference_bytes is None else CARD_APPLICATION_INSTRUCTION,
         )
         mandatory_unavailable = mandatory_available
         mandatory_reserve = mandatory_available

@@ -30,6 +30,7 @@ from aibot.core.chat_prompt import (
 )
 from aibot.core.chat_privacy import (
     FAILURE_REPLY,
+    PROMPT_LEAKAGE_REPLY,
     PrivacyContext,
     PromptLeakageGuard,
     filter_reply,
@@ -44,6 +45,7 @@ from aibot.core.chat_provider import (
 )
 from aibot.core.chat_settings import (
     ChatSettingsRow,
+    MAX_TOOL_TURN_TIMEOUT_S,
     capture_mention_snapshot,
     check_tool_turn_freshness,
     get_chat_settings_revision,
@@ -51,6 +53,7 @@ from aibot.core.chat_settings import (
 )
 from aibot.core.chat_tools import (
     SEARCH_ANSWER_REPLY,
+    SEARCH_REFERENCE_OVERHEAD_BYTES,
     SEARCH_STATUS_REPLIES,
     SEARCH_SUBJECT_REPLY,
     TOOL_MAX_CALLS,
@@ -59,11 +62,11 @@ from aibot.core.chat_tools import (
     ToolSpec,
     build_runtime_tool_registry,
     classify_search_request,
+    decide_search,
     derive_search_query,
     has_valid_tool_timeout_budget,
     is_text_tool_call,
     measure_search_continuation_wire_bytes,
-    measure_tool_schema_bytes,
     run_tool_turn,
     strip_search_discord_tokens,
     strip_search_spoilers,
@@ -617,6 +620,7 @@ class MentionChat:
         if use_inflight_guard:
             self._inflight_keys.add(inflight_key)
 
+        turn_started = self.clock()
         typing_task = None
         try:
             if not self._current_and_eligible(message, row.revision):
@@ -633,7 +637,7 @@ class MentionChat:
             reply = row.fallback_reply
             trusted_reply = True
             read_history_denied = False
-            preselected_search = False
+            search_succeeded = False
             tool_turn_freshness: Callable[[], bool] | None = None
             mentioned_users = frozenset(
                 member.id for member in (getattr(message, "mentions", ()) or ())
@@ -675,12 +679,15 @@ class MentionChat:
                 )
                 character_name = profile.card.name if profile.card is not None else None
                 search_request = mention.sub("", content, count=1).strip()
-                intent = classify_search_request(search_request, character_name=character_name)
+                search_enabled = any(spec.name == WEB_SEARCH_TOOL_NAME for spec in available_specs)
+                intent = classify_search_request(
+                    search_request, character_name=character_name, tools_enabled=search_enabled,
+                )
                 if intent is SearchIntent.EXPLICIT:
                     search_query = derive_search_query(text, intent) or None
                 if (
                     intent is SearchIntent.EXPLICIT and search_query is None
-                    and any(spec.name == WEB_SEARCH_TOOL_NAME for spec in available_specs)
+                    and search_enabled
                 ):
                     local_reply = SEARCH_SUBJECT_REPLY
                 else:
@@ -730,39 +737,18 @@ class MentionChat:
                         if not self._current_and_eligible(message, row.revision):
                             return
 
+                if intent in (SearchIntent.CURRENT, SearchIntent.AMBIGUOUS):
+                    speaker_names = {record.speaker for record in history_records if record.source == "member"}
+                    if author_name:
+                        speaker_names.add(author_name)
+                    intent = classify_search_request(
+                        search_request, character_name=character_name, tools_enabled=search_enabled,
+                        speaker_names=speaker_names,
+                    )
                 if intent is SearchIntent.CURRENT and row.privacy.core_filters_enabled:
-                    if history_records:
-                        intent = classify_search_request(
-                            search_request, character_name=character_name,
-                            speaker_names=tuple(record.speaker for record in history_records),
-                        )
-                    if intent is SearchIntent.CURRENT:
-                        search_query = derive_search_query(text, intent) or None
+                    search_query = derive_search_query(text, intent) or None
 
                 try:
-                    canary = token_hex(16) if row.privacy.privacy_prompt_leakage else None
-                    assembled_tool = None
-                    search_text = strip_search_spoilers(text)
-                    preselected_query = search_query if any(
-                        spec.name == WEB_SEARCH_TOOL_NAME for spec in available_specs
-                    ) else None
-                    if available_specs and search_text.strip():
-                        schema_bytes = 0 if preselected_query is not None else measure_tool_schema_bytes(available_specs)
-                        try:
-                            assembled_tool = assemble_tool_prompt(
-                                profile=prompt_profile,
-                                user_text=text,
-                                author_name=author_name,
-                                context_tokens=row.context_tokens,
-                                context_messages=row.context_messages,
-                                history_records=history_records,
-                                tool_output_bytes=row.tool_output_bytes,
-                                schema_bytes=schema_bytes,
-                                prompt_canary=canary,
-                            )
-                        except ToolPromptBudgetError:
-                            assembled_tool = None
-
                     settings = load_runtime_chat_settings(
                         self.conn, key_file=self.config.chat_key_file
                     )
@@ -773,17 +759,71 @@ class MentionChat:
                     ):
                         return
 
-                    if assembled_tool is not None and available_specs:
+                    turn_deadline = turn_started + (
+                        row.tool_turn_timeout_s if available_specs else MAX_TOOL_TURN_TIMEOUT_S
+                    )
+                    advertised_names = tuple(spec.name for spec in available_specs)
+
+                    def _is_tool_fresh() -> bool:
+                        return check_tool_turn_freshness(
+                            self.conn,
+                            expected_revision=row.revision,
+                            guild_id=guild_id,
+                            channel_id=channel_id,
+                            parent_id=parent_id,
+                            required_tools=advertised_names,
+                        )
+
+                    if intent is SearchIntent.AMBIGUOUS and row.privacy.core_filters_enabled:
+                        tool_turn_freshness = _is_tool_fresh
+                        # Accept wasted calls on prompt size failures. The turn deadline bounds them.
+                        if await decide_search(
+                            provider=self.provider,
+                            base_url=settings.base_url,
+                            model=settings.model,
+                            api_key=settings.api_key,
+                            text=search_request,
+                            turn_deadline=turn_deadline,
+                            web_search_timeout_s=row.web_search_timeout_s,
+                            is_fresh=_is_tool_fresh,
+                            clock=self.clock,
+                        ):
+                            search_query = derive_search_query(text, intent) or None
+                        if not _is_tool_fresh():
+                            return
+
+                    canary = token_hex(16) if row.privacy.privacy_prompt_leakage else None
+                    assembled_tool = None
+                    search_text = strip_search_spoilers(text)
+                    preselected_query = search_query if search_enabled else None
+                    if available_specs and search_text.strip():
+                        try:
+                            assembled_tool = assemble_tool_prompt(
+                                profile=prompt_profile,
+                                user_text=text,
+                                author_name=author_name,
+                                context_tokens=row.context_tokens,
+                                context_messages=row.context_messages,
+                                history_records=history_records,
+                                prompt_canary=canary,
+                                reference_bytes=(
+                                    row.tool_output_bytes + SEARCH_REFERENCE_OVERHEAD_BYTES
+                                    if preselected_query is not None else 0
+                                ),
+                            )
+                        except ToolPromptBudgetError:
+                            assembled_tool = None
+
+                    if assembled_tool is not None:
                         try:
                             if preselected_query is not None:
                                 wire_bytes = measure_search_continuation_wire_bytes(
-                                    settings.model, assembled_tool.messages, preselected_query,
+                                    settings.model, assembled_tool.messages,
                                 )
                             else:
                                 wire_bytes = len(serialize_tool_request_bytes(
                                     settings.model,
                                     assembled_tool.messages,
-                                    tools=[spec.to_provider_tool() for spec in available_specs],
                                     max_tokens=DEFAULT_MAX_TOKENS,
                                     max_tool_calls=TOOL_MAX_CALLS,
                                 ))
@@ -794,7 +834,8 @@ class MentionChat:
 
                     session_id = build_mention_session_id(guild_id, channel_id, author.id)
 
-                    if assembled_tool is not None and available_specs:
+                    use_plain_answer = assembled_tool is None
+                    if assembled_tool is not None:
                         if canary is not None:
                             privacy = replace(privacy, prompt_leakage=PromptLeakageGuard.from_sections(
                                 canary, assembled_tool.protected_sections,
@@ -816,20 +857,7 @@ class MentionChat:
                                         "reason": "history_budget",
                                     },
                                 )
-                        advertised_names = tuple(spec.name for spec in available_specs)
-
-                        def _is_tool_fresh() -> bool:
-                            return check_tool_turn_freshness(
-                                self.conn,
-                                expected_revision=row.revision,
-                                guild_id=guild_id,
-                                channel_id=channel_id,
-                                parent_id=parent_id,
-                                required_tools=advertised_names,
-                            )
-
                         tool_turn_freshness = _is_tool_fresh
-                        preselected_search = preselected_query is not None
                         outcome = await run_tool_turn(
                             provider=self.provider,
                             base_url=settings.base_url,
@@ -848,11 +876,18 @@ class MentionChat:
                             clock=self.clock,
                             request_text=strip_search_discord_tokens(search_text),
                             privacy=privacy,
-                            search_query=search_query,
+                            search_query=preselected_query,
+                            turn_deadline=turn_deadline,
                         )
                         if outcome.suppressed:
                             return
-                        if outcome.failed or outcome.reply is None:
+                        search_succeeded = outcome.search_succeeded
+                        if outcome.is_search_status and intent is not SearchIntent.EXPLICIT:
+                            if not _is_tool_fresh():
+                                return
+                            # The fallback may answer from memory after the evidence answer fails.
+                            use_plain_answer = True
+                        elif outcome.failed or outcome.reply is None:
                             logger.warning(
                                 "chat request failed",
                                 extra={"category": outcome.failure_category or "request_failed"},
@@ -861,7 +896,7 @@ class MentionChat:
                         else:
                             reply = outcome.reply
                             trusted_reply = outcome.trusted_reply
-                    else:
+                    if use_plain_answer:
                         assembled = assemble_prompt(
                             profile=prompt_profile,
                             user_text=text,
@@ -916,20 +951,27 @@ class MentionChat:
                             },
                         )
                         projection = {"full_text": True} if canary is not None else {}
-                        response = await self.provider.complete(
-                            settings.base_url,
-                            settings.model,
-                            settings.api_key,
-                            list(assembled.messages),
-                            session_id=session_id,
-                            **projection,
-                        )
+                        remaining = turn_deadline - self.clock()
+                        if remaining <= 0:
+                            raise ChatProviderError("deadline")
+                        async with asyncio.timeout(remaining):
+                            response = await self.provider.complete(
+                                settings.base_url,
+                                settings.model,
+                                settings.api_key,
+                                list(assembled.messages),
+                                session_id=session_id,
+                                **projection,
+                            )
                         reply = response.text if isinstance(response, FullReply) else response
                         trusted_reply = False
                 except asyncio.CancelledError:
                     raise
                 except ChatProviderError as exc:
                     logger.warning("chat request failed", extra={"category": exc.category})
+                    reply = FAILURE_REPLY
+                except TimeoutError:
+                    logger.warning("chat request failed", extra={"category": "deadline"})
                     reply = FAILURE_REPLY
                 except Exception:
                     logger.warning("chat request failed", extra={"category": "request_failed"})
@@ -938,7 +980,11 @@ class MentionChat:
             try:
                 reply = filter_reply(reply, ctx=privacy, trusted=trusted_reply)
                 if is_text_tool_call(reply):
-                    reply = SEARCH_ANSWER_REPLY if preselected_search else FAILURE_REPLY
+                    reply = FAILURE_REPLY
+                if search_succeeded and (
+                    reply == FAILURE_REPLY or (use_plain_answer and reply == PROMPT_LEAKAGE_REPLY)
+                ):
+                    reply = SEARCH_ANSWER_REPLY
                 if typing_task is not None:
                     typing_task.cancel()
                     await asyncio.gather(typing_task, return_exceptions=True)
