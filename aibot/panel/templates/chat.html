@@ -322,7 +322,7 @@
             required
             aria-describedby="tool-turn-timeout-help"
           >
-          <p id="tool-turn-timeout-help" class="help">Accepted combinations: 17 to 30 s with a 3 s search timeout, or 18 to 30 s with a 4 s search timeout (default {{ tools.default_turn_timeout_s }} s). Derived first-round cap: <strong data-tools-derived-timeout>{{ tools.first_round_timeout_s }} s</strong> (turn − search − 6 s, minimum 8 s).</p>
+          <p id="tool-turn-timeout-help" class="help">Use 17 to 30 s with a 3 s search timeout, or 18 to 30 s with a 4 s search timeout (default {{ tools.default_turn_timeout_s }} s). Settings must leave at least 8 s after reserving time for search and 6 s for the answer. The current settings leave <strong data-tools-derived-timeout>{{ tools.first_round_timeout_s }} s</strong>. When the bot asks the model whether to search, that decision has a 3 s limit.</p>
         </div>
 
         <div class="field">
@@ -332,7 +332,7 @@
             <option value="{{ secs }}"{% if chat.web_search_timeout_s == secs %} selected{% endif %}>{{ secs }} s</option>
             {% endfor %}
           </select>
-          <p id="web-search-timeout-help" class="help">Search phase budget: 3 or 4 seconds (default {{ tools.default_search_timeout_s }} s). Preserves a 6-second reserve for round two.</p>
+          <p id="web-search-timeout-help" class="help">Search can take up to 3 or 4 seconds (default {{ tools.default_search_timeout_s }} s). It leaves at least 6 seconds for the answer.</p>
         </div>
 
         <div class="field">

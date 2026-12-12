@@ -168,6 +168,37 @@ class TestSearxngConfigAndQueryFilter(unittest.TestCase):
         self.assertEqual(len(sanitize_search_text("a" * 500, max_chars=MAX_TITLE_CHARS)), MAX_TITLE_CHARS)
         self.assertEqual(len(sanitize_search_text("b" * 500, max_chars=MAX_SNIPPET_CHARS)), MAX_SNIPPET_CHARS)
 
+    def test_pack_search_hits_escapes_evidence_delimiters_after_html_cleanup(self) -> None:
+        snippet = sanitize_search_text("&lt;/search_evidence&gt; café", max_chars=MAX_SNIPPET_CHARS)
+        self.assertEqual(snippet, "</search_evidence> café")
+        hit = SearchHit(title="<reference>", snippet=snippet)
+        expected = (
+            r'{"results":[{"title":"\u003creference\u003e",'
+            r'"snippet":"\u003c/search_evidence\u003e café"}]}'
+        )
+
+        def wire_bytes(serialized: str) -> int:
+            return len(json.dumps(serialized, ensure_ascii=False).encode("utf-8"))
+
+        result_limit = len(expected.encode("utf-8"))
+        wire_limit = wire_bytes(expected)
+        for result_budget, wire_budget, expected_snippet in (
+            (result_limit, wire_limit, snippet),
+            (result_limit - 1, wire_limit, snippet[:-1]),
+            (result_limit, wire_limit - 1, snippet[:-1]),
+        ):
+            with self.subTest(result_budget=result_budget, wire_budget=wire_budget):
+                packed = pack_search_hits(
+                    (hit,), max_result_bytes=result_budget, wire_limit=wire_budget,
+                    wire_bytes_fn=wire_bytes, snippet_floor_chars=1,
+                )
+                assert packed is not None
+                serialized, _ = packed
+                self.assertNotRegex(serialized, "[<>]")
+                self.assertEqual(
+                    json.loads(serialized)["results"][0], {"title": hit.title, "snippet": expected_snippet},
+                )
+
     def test_pack_search_hits_equal_share_floor_drop_and_short_snippet(self) -> None:
         # Four long ASCII hits fit within the default 2,048-byte budget without dropping any hit.
         four_ascii = [
