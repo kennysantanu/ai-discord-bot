@@ -34,7 +34,6 @@ COLOR_GRID = "#2A2D37"
 COLOR_TEXT_PRIMARY = "#F2F3F5"
 COLOR_TEXT_SECONDARY = "#D0D4DC"
 COLOR_TEXT_MUTED = "#949BA4"
-COLOR_TEXT_FOOTER = "#72767D"
 COLOR_GOLD = "#C8A44B"
 COLOR_BLURPLE = "#5865F2"
 COLOR_BLURPLE_LIGHT = "#7983F5"
@@ -478,7 +477,6 @@ def render_profile_card(
     font_mode_value = _load_font("regular", 24)
     font_account = _load_font("regular", 22)
     font_label = _load_font("regular", 18)
-    font_footer = _load_font("regular", 18)
 
     # Resolve header strings safely (never "None")
     cleaned_name = _clean_single_line(data.player_name)
@@ -736,15 +734,6 @@ def render_profile_card(
             fill=COLOR_TEXT_SECONDARY,
             anchor="rm",
         )
-
-    # Footer
-    draw.text(
-        (CARD_WIDTH / 2, 1018),
-        "deadlock-api.com",
-        font=font_footer,
-        fill=COLOR_TEXT_FOOTER,
-        anchor="mm",
-    )
 
     out = io.BytesIO()
     canvas.convert("RGB").save(out, format="PNG", optimize=True)

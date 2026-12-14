@@ -295,6 +295,14 @@ class ProfileCardRendererTests(unittest.TestCase):
         self.assertIn("-", texts)
         self.assertNotIn("unknown", texts)
 
+    def test_does_not_render_footer_text(self) -> None:
+        png, drawn = _capture_drawn_texts(_full_fixture())
+        texts = [text for _, text in drawn]
+        self.assertNotIn("deadlock-api.com", texts)
+        self.assertFalse(hasattr(card_mod, "COLOR_TEXT_FOOTER"))
+        with Image.open(io.BytesIO(png)) as img:
+            self.assertEqual(img.size, (CARD_WIDTH, CARD_HEIGHT))
+
     def test_partial_ranked_coverage_renders_marker_under_ranked_record(self) -> None:
         base = _full_fixture()
         complete_data = ProfileCardData(**{**base.__dict__, "ranked_coverage": "complete"})
