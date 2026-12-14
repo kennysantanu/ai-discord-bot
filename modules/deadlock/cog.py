@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from collections import OrderedDict
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
 import datetime
 import difflib
 import email.utils
+import hashlib
 from html.parser import HTMLParser
+import io
+import json
 import logging
 import math
 import os
 import re
 import time
+from types import MappingProxyType
 from typing import Any, Awaitable, Callable, Sequence
 from urllib.parse import urlsplit
 
@@ -18,6 +24,8 @@ import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
+
+from modules.deadlock.card import ProfileCardData, render_profile_card
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +44,15 @@ CACHE_TTL_COUNTERS_S = 6 * 3600.0
 CACHE_TTL_PATCHES_S = 10 * 60.0
 CACHE_TTL_RANKED_SEASONS_S = 3600.0
 CACHE_TTL_RANK_DISTRIBUTION_S = 15 * 60.0
+CACHE_TTL_PROFILE_CARD_S = 5 * 60.0
+PROFILE_CARD_CACHE_MAX_ENTRIES = 64
+
+CARD_IMAGE_TIMEOUT_S = 4.0
+CARD_IMAGE_MAX_BYTES = 2 * 1024 * 1024
+
+_profile_card_cache: OrderedDict[tuple[int, int | None, str], tuple[float, bytes]] = OrderedDict()
+_profile_card_cache_lock = asyncio.Lock()
+_profile_card_inflight: dict[tuple[int, int | None, str], asyncio.Task[bytes]] = {}
 
 MIN_COUNTER_MATCHES = 50
 
@@ -586,6 +603,7 @@ class ProfileHistoryStats:
     ranked_coverage: str
     normal: tuple[int, int]
     street_brawl: tuple[int, int]
+    chart_points: tuple[tuple[int, int], ...] = ()
 
 
 def _extract_sub_rank_xp(rank_info: Any) -> tuple[int, ...] | None:
@@ -674,6 +692,7 @@ def aggregate_profile_history(
     brawl_wins = 0
     brawl_losses = 0
     oldest_ts: int | None = None
+    raw_chart_points: list[tuple[int, int, int]] = []
 
     valid_now = _is_finite_timestamp(now)
     rows = history if isinstance(history, Sequence) and not isinstance(history, (str, bytes)) else ()
@@ -741,6 +760,9 @@ def aggregate_profile_history(
                     ranked_wins += 1
                 else:
                     ranked_losses += 1
+                badge = row.get("ranked_display_badge")
+                if _is_int(badge) and badge > 0:
+                    raw_chart_points.append((start_time, match_id, badge))
         elif game_mode == GAME_MODE_STREET_BRAWL:
             if is_win:
                 brawl_wins += 1
@@ -754,11 +776,15 @@ def aggregate_profile_history(
     else:
         ranked_coverage = "complete"
 
+    raw_chart_points.sort(key=lambda item: (item[0], item[1]))
+    chart_points = tuple((ts, badge) for ts, _, badge in raw_chart_points)
+
     return ProfileHistoryStats(
         ranked=(ranked_wins, ranked_losses),
         ranked_coverage=ranked_coverage,
         normal=(normal_wins, normal_losses),
         street_brawl=(brawl_wins, brawl_losses),
+        chart_points=chart_points,
     )
 
 
@@ -882,6 +908,61 @@ def _format_match_outcome(row: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _validate_image_fetch_url(
+    url: str | None,
+    *,
+    allowed_hosts: frozenset[str] | None = None,
+    allow_steam_avatar: bool = False,
+) -> str | None:
+    if not url:
+        return None
+    safe_url = _allowed_image_url(url, allowed_hosts)
+    if safe_url is None:
+        return None
+    if allow_steam_avatar:
+        host = (urlsplit(safe_url).hostname or "").casefold()
+        if not (host == "steamstatic.com" or host.endswith(_STEAM_AVATAR_HOST_SUFFIX)):
+            return None
+    return safe_url
+
+
+def _normalize_digest_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return [
+            [_normalize_digest_value(k), _normalize_digest_value(v)]
+            for k, v in sorted(
+                value.items(),
+                key=lambda item: (type(item[0]).__name__, str(item[0])),
+            )
+        ]
+    if isinstance(value, (tuple, list)):
+        return [_normalize_digest_value(v) for v in value]
+    return value
+
+
+def _profile_card_input_digest(
+    card_data: ProfileCardData,
+    *,
+    avatar_url: str | None,
+    emblem_url: str | None,
+) -> str:
+    payload = {
+        "card_data": {
+            f.name: _normalize_digest_value(getattr(card_data, f.name))
+            for f in fields(card_data)
+        },
+        "avatar_url": avatar_url,
+        "emblem_url": emblem_url,
+    }
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 class Deadlock(commands.Cog):
     """Deadlock player profiles, hero counters, and patch notes."""
 
@@ -893,6 +974,7 @@ class Deadlock(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.session: aiohttp.ClientSession | None = None
+        self._image_session: aiohttp.ClientSession | None = None
         self._cache: dict[str, tuple[float, Any]] = {}
         self._inflight: dict[str, asyncio.Task[Any]] = {}
 
@@ -902,6 +984,9 @@ class Deadlock(commands.Cog):
         if api_key:
             headers["X-API-KEY"] = api_key
         self.session = aiohttp.ClientSession(headers=headers)
+        self._image_session = aiohttp.ClientSession(
+            headers={"User-Agent": "aibot-deadlock-cog/1.0"}
+        )
 
     async def cog_unload(self) -> None:
         tasks = list(self._inflight.values())
@@ -914,6 +999,8 @@ class Deadlock(commands.Cog):
 
         if self.session is not None and not self.session.closed:
             await self.session.close()
+        if self._image_session is not None and not self._image_session.closed:
+            await self._image_session.close()
 
     async def cog_app_command_error(
         self,
@@ -1186,6 +1273,167 @@ class Deadlock(commands.Cog):
         except DeadlockNotFoundError:
             return []
 
+    async def _fetch_image_bytes(
+        self,
+        url: str | None,
+        *,
+        allowed_hosts: frozenset[str] | None = None,
+        allow_steam_avatar: bool = False,
+    ) -> bytes | None:
+        safe_url = _validate_image_fetch_url(
+            url,
+            allowed_hosts=allowed_hosts,
+            allow_steam_avatar=allow_steam_avatar,
+        )
+        if safe_url is None:
+            return None
+
+        session = getattr(self, "_image_session", None)
+        if session is None or session.closed:
+            return None
+
+        req_timeout = aiohttp.ClientTimeout(total=CARD_IMAGE_TIMEOUT_S)
+        try:
+            async with session.get(
+                safe_url,
+                timeout=req_timeout,
+                allow_redirects=False,
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                raw_len = resp.headers.get("Content-Length")
+                if raw_len is not None:
+                    try:
+                        if int(raw_len) > CARD_IMAGE_MAX_BYTES:
+                            return None
+                    except ValueError:
+                        pass
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.content.iter_chunked(65536):
+                    total += len(chunk)
+                    if total > CARD_IMAGE_MAX_BYTES:
+                        return None
+                    chunks.append(chunk)
+                return b"".join(chunks) if chunks else None
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
+
+    async def _get_profile_card_png(
+        self,
+        *,
+        account_id: int,
+        season_id: int | None,
+        card_data: ProfileCardData,
+        avatar_url: str | None,
+        emblem_url: str | None,
+    ) -> bytes:
+        digest = _profile_card_input_digest(
+            card_data,
+            avatar_url=avatar_url,
+            emblem_url=emblem_url,
+        )
+        cache_key = (account_id, season_id, digest)
+
+        async with _profile_card_cache_lock:
+            now_mono = time.monotonic()
+            cached = _profile_card_cache.get(cache_key)
+            if cached is not None:
+                if cached[0] > now_mono:
+                    _profile_card_cache.move_to_end(cache_key)
+                    return cached[1]
+                _profile_card_cache.pop(cache_key, None)
+
+            task = _profile_card_inflight.get(cache_key)
+            if task is None or task.done():
+                async def _render_once() -> bytes:
+                    try:
+                        avatar_bytes, emblem_bytes = await asyncio.gather(
+                            self._fetch_image_bytes(avatar_url, allow_steam_avatar=True),
+                            self._fetch_image_bytes(emblem_url, allowed_hosts=_RANK_IMAGE_HOSTS),
+                        )
+                        png = await asyncio.to_thread(
+                            render_profile_card,
+                            card_data,
+                            avatar_png=avatar_bytes,
+                            emblem_png=emblem_bytes,
+                        )
+
+                        session = getattr(self, "_image_session", None)
+                        has_image_session = session is not None and not session.closed
+                        avatar_download_failed = (
+                            has_image_session
+                            and _validate_image_fetch_url(avatar_url, allow_steam_avatar=True) is not None
+                            and avatar_bytes is None
+                        )
+                        emblem_download_failed = (
+                            has_image_session
+                            and _validate_image_fetch_url(emblem_url, allowed_hosts=_RANK_IMAGE_HOSTS) is not None
+                            and emblem_bytes is None
+                        )
+
+                        if not (avatar_download_failed or emblem_download_failed):
+                            async with _profile_card_cache_lock:
+                                expires_at = time.monotonic() + CACHE_TTL_PROFILE_CARD_S
+                                _profile_card_cache[cache_key] = (expires_at, png)
+                                _profile_card_cache.move_to_end(cache_key)
+                                while len(_profile_card_cache) > PROFILE_CARD_CACHE_MAX_ENTRIES:
+                                    _profile_card_cache.popitem(last=False)
+
+                        return png
+                    finally:
+                        if _profile_card_inflight.get(cache_key) is task:
+                            _profile_card_inflight.pop(cache_key, None)
+
+                def _cleanup_done(done_task: asyncio.Task[bytes]) -> None:
+                    if _profile_card_inflight.get(cache_key) is done_task:
+                        _profile_card_inflight.pop(cache_key, None)
+                    if not done_task.cancelled():
+                        done_task.exception()
+
+                task = asyncio.create_task(_render_once())
+                task.add_done_callback(_cleanup_done)
+                _profile_card_inflight[cache_key] = task
+
+        return await asyncio.shield(task)
+
+    async def _recover_ambiguous_profile_upload(
+        self,
+        interaction: discord.Interaction,
+        embed: discord.Embed,
+        account_id: int,
+    ) -> None:
+        try:
+            original = await interaction.original_response()
+        except (discord.DiscordException, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            logger.warning(
+                "deadlock_profile_card_upload_recovery_failed account_id=%s stage=fetch error_class=%s",
+                account_id,
+                type(exc).__name__,
+            )
+            return
+
+        if getattr(original, "embeds", None) or getattr(original, "attachments", None):
+            logger.warning(
+                "deadlock_profile_card_upload_already_delivered account_id=%s",
+                account_id,
+            )
+            return
+
+        embed.set_image(url=None)
+        try:
+            await interaction.edit_original_response(
+                embed=embed,
+                attachments=[],
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except (discord.DiscordException, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            logger.warning(
+                "deadlock_profile_card_upload_recovery_failed account_id=%s stage=edit error_class=%s",
+                account_id,
+                type(exc).__name__,
+            )
+
     @dl.command(name="profile", description="Look up a Deadlock player's rank and recent matches")
     @app_commands.describe(player="Steam name, 1-10 digit account ID, or 17-digit SteamID64")
     async def profile(
@@ -1379,21 +1627,32 @@ class Deadlock(commands.Cog):
 
         badge = rank_data.get("badge") if isinstance(rank_data, dict) else None
         badge_image: str | None = None
+        card_tier: int | None = None
+        card_subrank: int | None = None
+        card_rank_label = "Unranked"
         if _is_int(badge) and badge > 0:
             raw_tier = rank_data.get("rank") if isinstance(rank_data, dict) else None
             raw_subrank = rank_data.get("subrank") if isinstance(rank_data, dict) else None
             tier, subrank = resolve_badge_tier(badge, raw_tier, raw_subrank)
             tier_info = ranks_map.get(tier, {})
+            raw_tier_name = str(tier_info.get("name") or f"Tier {tier}")
             tier_name = sanitize_display_text(
-                str(tier_info.get("name") or f"Tier {tier}"),
+                raw_tier_name,
                 max_len=64,
             )
             roman = roman_subrank(subrank)
             rank_label = f"{tier_name} {roman}".strip()
             rank_text = f"**{rank_label}**"
             badge_image = rank_image_url(ranks_map, tier, subrank)
+            card_tier = tier
+            card_subrank = subrank
+            plain_tier_name = _plain_author_name(raw_tier_name) or f"Tier {tier}"
+            card_rank_label = f"{plain_tier_name} {roman}".strip()
         else:
             rank_text = "**Unranked**"
+            if _is_int(badge) and badge == 0:
+                card_tier = 0
+                card_subrank = 0
 
         sorted_history = sort_match_history(match_history)
         delta = _extract_ranked_delta(rank_data, sorted_history)
@@ -1512,6 +1771,95 @@ class Deadlock(commands.Cog):
             embed.add_field(name="Last 30 days", value=f"{matches_30d} matches", inline=False)
 
         _clamp_embed(embed)
+
+        if active_season is not None and history_stats.ranked_coverage != "unavailable":
+            card_ranked_wins, card_ranked_losses = history_stats.ranked
+            card_ranked_coverage: str | None = history_stats.ranked_coverage
+        else:
+            card_ranked_wins, card_ranked_losses = None, None
+            card_ranked_coverage = "unavailable"
+
+        card_tier_labels: dict[int, str] = {}
+        if isinstance(ranks_map, dict):
+            for rank_tier in sorted(t for t in ranks_map if _is_int(t)):
+                entry = ranks_map.get(rank_tier)
+                if not isinstance(entry, dict):
+                    continue
+                cleaned_tier_name = _plain_author_name(entry.get("name"))
+                if cleaned_tier_name:
+                    card_tier_labels[rank_tier] = cleaned_tier_name
+
+        card_data = ProfileCardData(
+            player_name=author_name,
+            account_id=account_id,
+            season_name=_plain_author_name(active_season.name) if active_season is not None else None,
+            tier=card_tier,
+            subrank=card_subrank,
+            rank_label=card_rank_label,
+            top_percent=top_pct,
+            ranked_wins=card_ranked_wins,
+            ranked_losses=card_ranked_losses,
+            ranked_coverage=card_ranked_coverage,
+            ranked_delta=delta if _is_int(delta) else None,
+            subrank_current_xp=progress[0] if progress is not None else None,
+            subrank_cap_xp=progress[1] if progress is not None else None,
+            normal_wins=history_stats.normal[0],
+            normal_losses=history_stats.normal[1],
+            street_brawl_wins=history_stats.street_brawl[0],
+            street_brawl_losses=history_stats.street_brawl[1],
+            chart_points=history_stats.chart_points,
+            tier_labels=MappingProxyType(card_tier_labels),
+        )
+
+        card_png: bytes | None = None
+        try:
+            card_png = await self._get_profile_card_png(
+                account_id=account_id,
+                season_id=active_season.interval if active_season is not None else None,
+                card_data=card_data,
+                avatar_url=avatar_url,
+                emblem_url=badge_image,
+            )
+        except Exception as exc:
+            logger.warning(
+                "deadlock_profile_card_failed account_id=%s error_class=%s",
+                account_id,
+                type(exc).__name__,
+            )
+
+        if card_png:
+            embed.set_image(url="attachment://profile.png")
+            try:
+                await interaction.followup.send(
+                    embed=embed,
+                    file=discord.File(io.BytesIO(card_png), filename="profile.png"),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            except discord.DiscordServerError as exc:
+                logger.warning(
+                    "deadlock_profile_card_upload_failed account_id=%s error_class=%s",
+                    account_id,
+                    type(exc).__name__,
+                )
+                await self._recover_ambiguous_profile_upload(interaction, embed, account_id)
+                return
+            except (discord.HTTPException, aiohttp.ClientConnectorError) as exc:
+                logger.warning(
+                    "deadlock_profile_card_upload_failed account_id=%s error_class=%s",
+                    account_id,
+                    type(exc).__name__,
+                )
+                embed.set_image(url=None)
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                logger.warning(
+                    "deadlock_profile_card_upload_failed account_id=%s error_class=%s",
+                    account_id,
+                    type(exc).__name__,
+                )
+                await self._recover_ambiguous_profile_upload(interaction, embed, account_id)
+                return
+
         await interaction.followup.send(
             embed=embed,
             allowed_mentions=discord.AllowedMentions.none(),
