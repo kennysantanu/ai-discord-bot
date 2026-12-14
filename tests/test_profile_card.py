@@ -247,7 +247,7 @@ class ProfileCardRendererTests(unittest.TestCase):
         self.assertNotIn("Oracle", custom_texts)
         self.assertNotIn("Phantom", custom_texts)
 
-        # Non-empty API map does not fall back to hard-coded names for unlisted tiers
+        # Non-empty API map caps at the highest named tier and leaves unlisted lines unlabeled
         partial_data = ProfileCardData(
             **{
                 **base.__dict__,
@@ -257,8 +257,7 @@ class ProfileCardRendererTests(unittest.TestCase):
         _, drawn_partial = _capture_drawn_texts(partial_data)
         partial_texts = [text for _, text in drawn_partial]
         self.assertIn("ApiEight", partial_texts)
-        self.assertIn("Tier 7", partial_texts)
-        self.assertIn("Tier 9", partial_texts)
+        self.assertFalse(any(text.startswith("Tier ") for text in partial_texts))
         self.assertNotIn("Archon", partial_texts)
         self.assertNotIn("Phantom", partial_texts)
 
@@ -269,6 +268,113 @@ class ProfileCardRendererTests(unittest.TestCase):
         self.assertIn("Archon", empty_texts)
         self.assertIn("Oracle", empty_texts)
         self.assertIn("Phantom", empty_texts)
+
+    def test_chart_caps_top_tier_axis_and_omits_unnamed_grid_labels(self) -> None:
+        base = _full_fixture()
+        base_ts = 1_793_908_800
+        # Chart box geometry when subrank progress is shown: chart_y=536, chart_h=220
+        plot_y0 = 536 + 20
+        plot_y1 = 536 + 220 - 34
+
+        def _capture_chart_draws(
+            data: ProfileCardData,
+        ) -> tuple[list[tuple[tuple[float, float], str]], list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
+            texts: list[tuple[tuple[float, float], str]] = []
+            grid_lines: list[list[tuple[float, float]]] = []
+            series_lines: list[list[tuple[float, float]]] = []
+            orig_text = ImageDraw.ImageDraw.text
+            orig_line = ImageDraw.ImageDraw.line
+
+            def _rec_text(self, xy, text, *args, **kwargs):
+                texts.append((xy, text))
+                return orig_text(self, xy, text, *args, **kwargs)
+
+            def _rec_line(self, xy, *args, **kwargs):
+                if kwargs.get("fill") == card_mod.COLOR_GRID:
+                    grid_lines.append(list(xy))
+                elif kwargs.get("fill") == card_mod.COLOR_BLURPLE:
+                    series_lines.append(list(xy))
+                return orig_line(self, xy, *args, **kwargs)
+
+            with (
+                mock.patch.object(ImageDraw.ImageDraw, "text", _rec_text),
+                mock.patch.object(ImageDraw.ImageDraw, "line", _rec_line),
+            ):
+                render_profile_card(data)
+            return texts, grid_lines, series_lines
+
+        # 1. Climbing into Eternus VI: axis shows Ascendant and Eternus, never Tier 12,
+        #    and all plotted points remain within the chart plot area.
+        climb_data = ProfileCardData(
+            **{
+                **base.__dict__,
+                "tier": 11,
+                "subrank": 6,
+                "rank_label": "Eternus VI",
+                "chart_points": (
+                    (base_ts, 102),
+                    (base_ts + 86_400, 111),
+                    (base_ts + 172_800, 114),
+                    (base_ts + 259_200, 116),
+                ),
+            }
+        )
+        climb_texts, climb_grid, climb_series = _capture_chart_draws(climb_data)
+        climb_labels = [text for _, text in climb_texts]
+        self.assertIn("Ascendant", climb_labels)
+        self.assertIn("Eternus", climb_labels)
+        self.assertFalse(any(text.startswith("Tier ") for text in climb_labels))
+        self.assertEqual(len(climb_grid), 2)
+        self.assertEqual(len(climb_series), 1)
+        ys = [py for _, py in climb_series[0]]
+        self.assertTrue(all(plot_y0 <= py <= plot_y1 for py in ys), msg=f"out of bounds: {ys}")
+        self.assertLess(ys[-1], ys[1])  # Eternus VI plots strictly above Eternus I
+
+        # 2. All points inside Eternus (I -> VI) and flat Eternus I both name Eternus without Tier 12
+        for pts in (
+            ((base_ts, 111), (base_ts + 86_400, 114), (base_ts + 172_800, 116)),
+            ((base_ts, 111), (base_ts + 86_400, 111)),
+            ((base_ts, 11), (base_ts + 86_400, 116)),
+        ):
+            top_data = ProfileCardData(**{**base.__dict__, "chart_points": pts})
+            top_texts, _, top_series = _capture_chart_draws(top_data)
+            top_labels = [text for _, text in top_texts]
+            self.assertIn("Eternus", top_labels, msg=f"pts={pts}")
+            self.assertFalse(any(text.startswith("Tier ") for text in top_labels), msg=f"pts={pts}")
+            self.assertEqual(len(top_series), 1)
+            for _, py in top_series[0]:
+                self.assertGreaterEqual(py, plot_y0)
+                self.assertLessEqual(py, plot_y1)
+
+        # 3. Gap in label map draws the unnamed grid line without inventing a label
+        gap_data = ProfileCardData(
+            **{
+                **base.__dict__,
+                "tier_labels": {7: "ApiSeven", 9: "ApiNine"},
+            }
+        )
+        gap_texts, gap_grid, _ = _capture_chart_draws(gap_data)
+        gap_labels = [text for _, text in gap_texts]
+        self.assertEqual(len(gap_grid), 3)  # tiers 7, 8, 9
+        self.assertIn("ApiSeven", gap_labels)
+        self.assertIn("ApiNine", gap_labels)
+        self.assertFalse(any(text.startswith("Tier ") for text in gap_labels))
+
+        # 4. Points strictly above max named tier still render without invented labels
+        above_data = ProfileCardData(
+            **{
+                **base.__dict__,
+                "tier_labels": {1: "ApiOne"},
+            }
+        )
+        above_texts, above_grid, above_series = _capture_chart_draws(above_data)
+        above_labels = [text for _, text in above_texts]
+        self.assertGreaterEqual(len(above_grid), 2)
+        self.assertFalse(any(text.startswith("Tier ") for text in above_labels))
+        self.assertEqual(len(above_series), 1)
+        for _, py in above_series[0]:
+            self.assertGreaterEqual(py, plot_y0)
+            self.assertLessEqual(py, plot_y1)
 
     def test_missing_subrank_progress_omits_section(self) -> None:
         base = _full_fixture()

@@ -486,6 +486,23 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(interaction.followup.embeds), 1)
         return interaction.followup.embeds[0]
 
+    async def _baseline_embed_without_card(
+        self,
+        rank_data=RANKED,
+        **kwargs,
+    ) -> dict[str, object]:
+        with mock.patch.object(
+            Deadlock,
+            "_get_profile_card_png",
+            new=mock.AsyncMock(return_value=None),
+        ):
+            baseline_interaction = await self._invoke_profile(rank_data, **kwargs)
+        self.assertEqual(len(baseline_interaction.followup.embeds), 1)
+        self.assertEqual(baseline_interaction.followup.files, [])
+        baseline_dict = baseline_interaction.followup.embeds[0].to_dict()
+        self.assertNotIn("image", baseline_dict)
+        return baseline_dict
+
     async def test_ranked_profile_sets_avatar_and_badge(self) -> None:
         embed = await self._run_profile(RANKED)
         self.assertEqual(embed.author.name, "Seven")
@@ -1706,10 +1723,16 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(interaction.followup.files, [])
         self.assertEqual(interaction.original_response_calls, 0)
         self.assertEqual(interaction.edited_original_responses, [])
+        expected_embed = await self._baseline_embed_without_card(
+            RANKED,
+            persona=secret_player,
+            query="408107262",
+        )
         embed = interaction.followup.embeds[0]
         self.assertIsNone(embed.image.url)
         self.assertNotIn("image", embed.to_dict())
         self.assertEqual(embed.author.name, secret_player)
+        self.assertEqual(embed.to_dict(), expected_embed)
 
         joined_logs = "\n".join(captured.output)
         self.assertIn("408107262", joined_logs)
@@ -1837,10 +1860,16 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(interaction.followup.files, [])
         self.assertEqual(interaction.original_response_calls, 0)
         self.assertEqual(interaction.edited_original_responses, [])
+        expected_embed = await self._baseline_embed_without_card(
+            RANKED,
+            persona=secret_player,
+            query="408107262",
+        )
         embed = interaction.followup.embeds[0]
         self.assertIsNone(embed.image.url)
         self.assertNotIn("image", embed.to_dict())
         self.assertEqual(embed.author.name, secret_player)
+        self.assertEqual(embed.to_dict(), expected_embed)
 
         joined_logs = "\n".join(captured.output)
         self.assertIn("408107262", joined_logs)
@@ -1993,12 +2022,18 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(interaction.edited_original_responses), 1)
                 edit_call = interaction.edited_original_responses[0]
                 self.assertEqual(edit_call["attachments"], [])
+                expected_embed = await self._baseline_embed_without_card(
+                    RANKED,
+                    persona=secret_player,
+                    query="408107262",
+                )
                 edited_embed = edit_call["embed"]
                 self.assertIsInstance(edited_embed, discord.Embed)
                 assert isinstance(edited_embed, discord.Embed)
                 self.assertIsNone(edited_embed.image.url)
                 self.assertNotIn("image", edited_embed.to_dict())
                 self.assertEqual(edited_embed.author.name, secret_player)
+                self.assertEqual(edited_embed.to_dict(), expected_embed)
 
                 joined_logs = "\n".join(captured.output)
                 self.assertIn("408107262", joined_logs)
@@ -2195,9 +2230,16 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(interaction.followup.files, [])
         self.assertEqual(interaction.original_response_calls, 0)
         self.assertEqual(interaction.edited_original_responses, [])
+        expected_embed = await self._baseline_embed_without_card(
+            RANKED,
+            persona=secret_player,
+            query="408107262",
+        )
         embed = interaction.followup.embeds[0]
         self.assertIsNone(embed.image.url)
+        self.assertNotIn("image", embed.to_dict())
         self.assertEqual(embed.author.name, secret_player)
+        self.assertEqual(embed.to_dict(), expected_embed)
 
         joined_logs = "\n".join(captured.output)
         self.assertIn("408107262", joined_logs)

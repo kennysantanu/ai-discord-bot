@@ -169,9 +169,9 @@ def _resolve_tier_labels(tier_labels: Mapping[int, str] | None) -> dict[int, str
     return dict(_TIER_NAMES)
 
 
-def _tier_boundary_label(tier: int, tier_labels: Mapping[int, str] | None = None) -> str:
+def _tier_boundary_label(tier: int, tier_labels: Mapping[int, str] | None = None) -> str | None:
     labels = tier_labels if tier_labels is not None else _TIER_NAMES
-    return labels.get(tier, f"Tier {tier}")
+    return labels.get(tier)
 
 
 def _decode_image(raw_bytes: bytes | None) -> Image.Image | None:
@@ -366,12 +366,31 @@ def _draw_chart(
     plot_w = plot_x1 - plot_x0
     plot_h = plot_y1 - plot_y0
 
+    resolved_tier_labels = _resolve_tier_labels(tier_labels)
+    max_named_tier = max(resolved_tier_labels)
+
     tier_values = [_badge_to_tier_index(badge) for _, badge in valid_points]
     min_val = min(tier_values)
     max_val = max(tier_values)
 
     tier_lo = max(0, math.floor(min_val))
-    tier_hi = max(tier_lo + 1, math.floor(max_val) + 1)
+    raw_tier_hi = max(tier_lo + 1, math.floor(max_val) + 1)
+    if tier_lo <= max_named_tier:
+        tier_hi = min(raw_tier_hi, max_named_tier)
+    else:
+        tier_hi = raw_tier_hi
+
+    if tier_hi == tier_lo and max_val <= float(tier_hi) and tier_lo > 0:
+        tier_lo -= 1
+
+    y_lo = float(tier_lo)
+    if max_val > float(tier_hi):
+        y_hi = max(max_val, float(tier_hi) + 5.0 / 6.0)
+    else:
+        y_hi = float(tier_hi)
+    if y_hi <= y_lo:
+        y_hi = y_lo + 1.0
+
     span_tiers = tier_hi - tier_lo
     step = math.ceil(span_tiers / 5) if span_tiers > 5 else 1
 
@@ -380,26 +399,29 @@ def _draw_chart(
         grid_tiers.append(tier_hi)
 
     def _map_y(val: float) -> float:
-        frac = (val - tier_lo) / (tier_hi - tier_lo)
+        frac = (val - y_lo) / (y_hi - y_lo)
         return plot_y1 - frac * plot_h
 
-    resolved_tier_labels = _resolve_tier_labels(tier_labels)
     for tier_boundary in grid_tiers:
         gy = _map_y(float(tier_boundary))
         draw.line([(plot_x0, gy), (plot_x1, gy)], fill=COLOR_GRID, width=1)
+        raw_label = _tier_boundary_label(tier_boundary, resolved_tier_labels)
+        if not raw_label:
+            continue
         label = _truncate_text(
             draw,
-            _tier_boundary_label(tier_boundary, resolved_tier_labels),
+            raw_label,
             axis_font,
             90,
         )
-        draw.text(
-            (plot_x0 - 10, gy),
-            label,
-            font=axis_font,
-            fill=COLOR_TEXT_MUTED,
-            anchor="rm",
-        )
+        if label:
+            draw.text(
+                (plot_x0 - 10, gy),
+                label,
+                font=axis_font,
+                fill=COLOR_TEXT_MUTED,
+                anchor="rm",
+            )
 
     min_t = valid_points[0][0]
     max_t = valid_points[-1][0]
