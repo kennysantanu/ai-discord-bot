@@ -534,6 +534,308 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(embed.thumbnail.url)
         self.assertIn("**Unranked**", embed.description)
 
+    async def test_zero_rank_with_unscored_last_match_falls_back_to_history_badge(self) -> None:
+        acolyte_url = "https://assets-bucket.deadlock-api.com/rank03_sub6_lg.png"
+        ranks_map = {
+            **RANKS,
+            3: {
+                "name": "Acolyte",
+                "images": {
+                    "large": "https://assets-bucket.deadlock-api.com/rank03_lg.png",
+                    "large_subrank6": acolyte_url,
+                },
+            },
+        }
+        distribution = [
+            {"badge": 31, "rank": 3, "subrank": 1, "players": 200},
+            {"badge": 36, "rank": 3, "subrank": 6, "players": 300},
+            {"badge": 81, "rank": 8, "subrank": 1, "players": 500},
+        ]
+        rank_data = {
+            "badge": 0,
+            "rank": 0,
+            "subrank": 0,
+            "last_match": {
+                "match_id": 154180479,
+                "start_time": FIXED_NOW - 50,
+            },
+        }
+        history = [
+            _make_match(
+                154180100,
+                start_time=FIXED_NOW - 500,
+                match_mode=MATCH_MODE_RANKED,
+                outcome=PLAYER_OUTCOME_WIN,
+                ranked_display_badge=35,
+            ),
+            _make_match(
+                154180200,
+                start_time=FIXED_NOW - 200,
+                match_mode=MATCH_MODE_RANKED,
+                outcome=PLAYER_OUTCOME_WIN,
+                ranked_display_badge=36,
+            ),
+            _make_match(
+                154180479,
+                start_time=FIXED_NOW - 50,
+                match_mode=MATCH_MODE_RANKED,
+                outcome=5,
+                ranked_display_badge=None,
+            ),
+        ]
+        captured_cards: list[deadlock_cog.ProfileCardData] = []
+        real_render = deadlock_cog.render_profile_card
+
+        def recording_render(data, *, avatar_png=None, emblem_png=None):
+            captured_cards.append(data)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render):
+            embed = await self._run_profile(
+                rank_data,
+                query="193776855",
+                history=history,
+                ranks_map=ranks_map,
+                distribution=distribution,
+                distribution_set=True,
+            )
+
+        self.assertIn("**Acolyte VI**", embed.description)
+        self.assertNotIn("**Unranked**", embed.description)
+        self.assertIn("Top 50% of recently ranked players", embed.description)
+        self.assertNotIn("Last ranked", embed.description)
+        self.assertEqual(embed.thumbnail.url, acolyte_url)
+        self.assertNotIn("Next subrank", [f.name for f in embed.fields])
+        self.assertEqual(len(captured_cards), 1)
+        card = captured_cards[0]
+        self.assertEqual(card.tier, 3)
+        self.assertEqual(card.subrank, 6)
+        self.assertEqual(card.rank_label, "Acolyte VI")
+        self.assertEqual(card.top_percent, 50)
+        self.assertIsNone(card.ranked_delta)
+        self.assertIsNone(card.subrank_current_xp)
+        self.assertIsNone(card.subrank_cap_xp)
+
+    async def test_zero_rank_with_no_scored_history_badge_stays_unranked(self) -> None:
+        rank_data = {
+            "badge": 0,
+            "rank": 0,
+            "subrank": 0,
+            "last_match": {
+                "match_id": 154180479,
+                "start_time": FIXED_NOW - 50,
+            },
+        }
+        history = [
+            _make_match(
+                154180479,
+                start_time=FIXED_NOW - 50,
+                match_mode=MATCH_MODE_RANKED,
+                outcome=5,
+                ranked_display_badge=None,
+            ),
+            _make_match(
+                154180300,
+                start_time=FIXED_NOW - 150,
+                match_mode=MATCH_MODE_UNRANKED,
+                outcome=PLAYER_OUTCOME_WIN,
+                ranked_display_badge=36,
+            ),
+        ]
+        captured_cards: list[deadlock_cog.ProfileCardData] = []
+        real_render = deadlock_cog.render_profile_card
+
+        def recording_render(data, *, avatar_png=None, emblem_png=None):
+            captured_cards.append(data)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render):
+            embed = await self._run_profile(rank_data, history=history)
+
+        self.assertIn("**Unranked**", embed.description)
+        self.assertNotIn("Top ", embed.description)
+        self.assertIsNone(embed.thumbnail.url)
+        self.assertEqual(len(captured_cards), 1)
+        self.assertEqual(captured_cards[0].tier, 0)
+        self.assertEqual(captured_cards[0].subrank, 0)
+        self.assertEqual(captured_cards[0].rank_label, "Unranked")
+
+    async def test_positive_endpoint_badge_is_not_overridden_by_history(self) -> None:
+        history = [
+            _make_match(
+                900,
+                start_time=FIXED_NOW - 10,
+                match_mode=MATCH_MODE_RANKED,
+                outcome=PLAYER_OUTCOME_WIN,
+                ranked_display_badge=36,
+            ),
+        ]
+        captured_cards: list[deadlock_cog.ProfileCardData] = []
+        real_render = deadlock_cog.render_profile_card
+
+        def recording_render(data, *, avatar_png=None, emblem_png=None):
+            captured_cards.append(data)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render):
+            embed = await self._run_profile(RANKED, history=history)
+
+        self.assertIn("**Oracle I**", embed.description)
+        self.assertIn("Top 24% of recently ranked players", embed.description)
+        self.assertEqual(embed.thumbnail.url, BADGE_URL)
+        self.assertEqual(len(captured_cards), 1)
+        self.assertEqual(captured_cards[0].tier, 8)
+        self.assertEqual(captured_cards[0].subrank, 1)
+        self.assertEqual(captured_cards[0].rank_label, "Oracle I")
+
+    async def test_zero_rank_with_failed_seasons_and_prior_season_badge_stays_unranked(self) -> None:
+        rank_data = {
+            "badge": 0,
+            "rank": 0,
+            "subrank": 0,
+            "last_match": None,
+        }
+        history = [
+            _make_match(
+                154180010,
+                start_time=SEASON_START - 500,
+                match_mode=MATCH_MODE_RANKED,
+                outcome=PLAYER_OUTCOME_WIN,
+                ranked_display_badge=81,
+            ),
+        ]
+        captured_cards: list[deadlock_cog.ProfileCardData] = []
+        real_render = deadlock_cog.render_profile_card
+
+        def recording_render(data, *, avatar_png=None, emblem_png=None):
+            captured_cards.append(data)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render):
+            embed = await self._run_profile(
+                rank_data,
+                history=history,
+                seasons_error=DeadlockAPIError("seasons unavailable"),
+            )
+
+        self.assertIn("**Unranked**", embed.description)
+        self.assertNotIn("Top ", embed.description)
+        self.assertIsNone(embed.thumbnail.url)
+        self.assertEqual(len(captured_cards), 1)
+        self.assertEqual(captured_cards[0].tier, 0)
+        self.assertEqual(captured_cards[0].subrank, 0)
+        self.assertEqual(captured_cards[0].rank_label, "Unranked")
+
+    async def test_zero_rank_ignores_street_brawl_row_with_ranked_mode_and_badge(self) -> None:
+        rank_data = {
+            "badge": 0,
+            "rank": 0,
+            "subrank": 0,
+            "last_match": {
+                "match_id": 154180500,
+                "start_time": FIXED_NOW - 50,
+            },
+        }
+        brawl_row = _make_match(
+            154180500,
+            start_time=FIXED_NOW - 50,
+            game_mode=GAME_MODE_STREET_BRAWL,
+            match_mode=MATCH_MODE_RANKED,
+            outcome=PLAYER_OUTCOME_WIN,
+            ranked_display_badge=116,
+        )
+        scored_normal_row = _make_match(
+            154180400,
+            start_time=FIXED_NOW - 200,
+            game_mode=GAME_MODE_NORMAL,
+            match_mode=MATCH_MODE_RANKED,
+            outcome=PLAYER_OUTCOME_WIN,
+            ranked_display_badge=81,
+        )
+        captured_cards: list[deadlock_cog.ProfileCardData] = []
+        real_render = deadlock_cog.render_profile_card
+
+        def recording_render(data, *, avatar_png=None, emblem_png=None):
+            captured_cards.append(data)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render):
+            unranked_embed = await self._run_profile(rank_data, history=[brawl_row])
+            ranked_embed = await self._run_profile(
+                rank_data,
+                history=[scored_normal_row, brawl_row],
+            )
+
+        self.assertIn("**Unranked**", unranked_embed.description)
+        self.assertNotIn("Top ", unranked_embed.description)
+        self.assertIsNone(unranked_embed.thumbnail.url)
+        self.assertEqual(len(captured_cards), 2)
+        self.assertEqual(captured_cards[0].tier, 0)
+        self.assertEqual(captured_cards[0].subrank, 0)
+        self.assertEqual(captured_cards[0].rank_label, "Unranked")
+
+        self.assertIn("**Oracle I**", ranked_embed.description)
+        self.assertNotIn("**Eternus VI**", ranked_embed.description)
+        self.assertEqual(ranked_embed.thumbnail.url, BADGE_URL)
+        self.assertEqual(captured_cards[1].tier, 8)
+        self.assertEqual(captured_cards[1].subrank, 1)
+        self.assertEqual(captured_cards[1].rank_label, "Oracle I")
+
+    async def test_zero_rank_ignores_unscored_ranked_row_carrying_badge(self) -> None:
+        rank_data = {
+            "badge": 0,
+            "rank": 0,
+            "subrank": 0,
+            "last_match": {
+                "match_id": 154180600,
+                "start_time": FIXED_NOW - 50,
+            },
+        }
+        unscored_row = _make_match(
+            154180600,
+            start_time=FIXED_NOW - 50,
+            game_mode=GAME_MODE_NORMAL,
+            match_mode=MATCH_MODE_RANKED,
+            outcome=5,
+            ranked_display_badge=116,
+        )
+        scored_row = _make_match(
+            154180550,
+            start_time=FIXED_NOW - 200,
+            game_mode=GAME_MODE_NORMAL,
+            match_mode=MATCH_MODE_RANKED,
+            outcome=PLAYER_OUTCOME_WIN,
+            ranked_display_badge=81,
+        )
+        captured_cards: list[deadlock_cog.ProfileCardData] = []
+        real_render = deadlock_cog.render_profile_card
+
+        def recording_render(data, *, avatar_png=None, emblem_png=None):
+            captured_cards.append(data)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render):
+            unranked_embed = await self._run_profile(rank_data, history=[unscored_row])
+            ranked_embed = await self._run_profile(
+                rank_data,
+                history=[scored_row, unscored_row],
+            )
+
+        self.assertIn("**Unranked**", unranked_embed.description)
+        self.assertNotIn("Top ", unranked_embed.description)
+        self.assertIsNone(unranked_embed.thumbnail.url)
+        self.assertEqual(len(captured_cards), 2)
+        self.assertEqual(captured_cards[0].tier, 0)
+        self.assertEqual(captured_cards[0].subrank, 0)
+        self.assertEqual(captured_cards[0].rank_label, "Unranked")
+
+        self.assertIn("**Oracle I**", ranked_embed.description)
+        self.assertNotIn("**Eternus VI**", ranked_embed.description)
+        self.assertEqual(ranked_embed.thumbnail.url, BADGE_URL)
+        self.assertEqual(captured_cards[1].tier, 8)
+        self.assertEqual(captured_cards[1].subrank, 1)
+        self.assertEqual(captured_cards[1].rank_label, "Oracle I")
+
     async def test_missing_avatar_keeps_plain_title(self) -> None:
         embed = await self._run_profile(RANKED, avatar=None)
         payload = embed.to_dict()

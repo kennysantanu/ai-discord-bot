@@ -1626,6 +1626,10 @@ class Deadlock(commands.Cog):
         }
 
         badge = rank_data.get("badge") if isinstance(rank_data, dict) else None
+        if not (_is_int(badge) and badge > 0):
+            fallback_badge = history_stats.chart_points[-1][1] if history_stats.chart_points else None
+            if fallback_badge is not None:
+                badge = fallback_badge
         badge_image: str | None = None
         card_tier: int | None = None
         card_subrank: int | None = None
