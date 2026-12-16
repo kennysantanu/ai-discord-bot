@@ -674,7 +674,7 @@ class DeadlockLastCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         self._assert_no_mentions(call["allowed_mentions"])
 
-    async def test_resolves_name_fetches_match_data_and_sends_card_with_caption(self) -> None:
+    async def test_resolves_name_fetches_match_data_and_sends_card_only(self) -> None:
         cog, get_json_calls, icon_calls = _make_cog()
         interaction = _FakeInteraction()
         captured_data: list[MatchCardData] = []
@@ -691,10 +691,7 @@ class DeadlockLastCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(interaction.followup.calls), 1)
         call = interaction.followup.calls[0]
 
-        self.assertEqual(
-            call["content"],
-            "Zoidus: Defeat \u00b7 1/13/7 \u00b7 25,882 souls \u00b7 33:08",
-        )
+        self.assertNotIn("content", call)
         self.assertNotIn("embed", call)
         self._assert_no_mentions(call["allowed_mentions"])
         uploaded = call["file"]

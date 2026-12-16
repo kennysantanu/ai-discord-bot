@@ -1013,34 +1013,6 @@ def _nonneg_int(value: Any) -> int | None:
     return value if _is_int(value) and value >= 0 else None
 
 
-def _format_last_match_caption(
-    *,
-    player_name: str,
-    victory: bool | None,
-    kills: int | None,
-    deaths: int | None,
-    assists: int | None,
-    net_worth: int | None,
-    duration_s: int | None,
-) -> str:
-    safe_player = sanitize_display_text(player_name, max_len=64) or "Player"
-    if victory is True:
-        outcome = "Victory"
-    elif victory is False:
-        outcome = "Defeat"
-    else:
-        outcome = "Match"
-    k = str(kills) if _nonneg_int(kills) is not None else "?"
-    d = str(deaths) if _nonneg_int(deaths) is not None else "?"
-    a = str(assists) if _nonneg_int(assists) is not None else "?"
-    souls = f"{net_worth:,} souls" if _nonneg_int(net_worth) is not None else "? souls"
-    dur = format_duration(duration_s) if _nonneg_int(duration_s) is not None else "?"
-    return _truncate(
-        f"{safe_player}: {outcome} \u00b7 {k}/{d}/{a} \u00b7 {souls} \u00b7 {dur}",
-        MESSAGE_CONTENT_LIMIT,
-    )
-
-
 # The API only defines Team0/Team1; this mapping follows the team colour order
 # in the generic data (team 1 amber = Hidden King, team 2 blue = Archmother).
 _PATRON_TEAM_LABELS: dict[int, str] = {
@@ -3214,15 +3186,6 @@ class Deadlock(commands.Cog):
             team1_icon_png=team1_icon_bytes,
         )
 
-        caption = _format_last_match_caption(
-            player_name=queried_player_name,
-            victory=victory,
-            kills=q_kills,
-            deaths=q_deaths,
-            assists=q_assists,
-            net_worth=q_souls,
-            duration_s=duration_s,
-        )
         fallback_embed = _build_last_match_fallback_embed(
             player_name=queried_player_name,
             hero_name=queried_hero_name,
@@ -3254,7 +3217,6 @@ class Deadlock(commands.Cog):
         if card_png:
             try:
                 await interaction.followup.send(
-                    content=caption,
                     file=discord.File(io.BytesIO(card_png), filename=f"match_{match_id}.png"),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
