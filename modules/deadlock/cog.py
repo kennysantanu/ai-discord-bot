@@ -27,10 +27,18 @@ from discord.ext import commands
 
 from modules.deadlock.card import ProfileCardData, RecentMatch, render_profile_card
 from modules.deadlock.voice import (
+    MAX_VOICE_SEARCH_WORDS,
+    VOICE_TRANSCRIPTS_PATH,
+    TooManySearchWordsError,
     build_voice_index,
     extract_hero_slugs,
+    find_clip,
     hero_slug_from_class_name,
+    load_transcript_index,
+    lookup_transcript,
+    parse_voice_search,
     pick_voice_clip,
+    replay_hint,
     voice_caption,
 )
 
@@ -85,6 +93,7 @@ EMBED_MAX_FIELDS = 25
 MESSAGE_CONTENT_LIMIT = 2000
 VOICE_CAPTION_HERO_LIMIT = 128
 VOICE_CAPTION_CLIP_LIMIT = 512
+VOICE_CAPTION_TEXT_LIMIT = 800
 
 _ROMAN_SUBRANKS = {
     1: "I",
@@ -1010,6 +1019,7 @@ class Deadlock(commands.Cog):
         self._cache: dict[str, tuple[float, Any]] = {}
         self._inflight: dict[str, asyncio.Task[Any]] = {}
         self._voice_index: dict[str, tuple[tuple[str, str], ...]] | None = None
+        self._voice_transcripts: dict[str, dict[str, str]] | None = None
 
     async def cog_load(self) -> None:
         headers: dict[str, str] = {"User-Agent": "aibot-deadlock-cog/1.0"}
@@ -1300,6 +1310,50 @@ class Deadlock(commands.Cog):
             self._inflight[key] = task
 
         return await asyncio.shield(task)
+
+    async def _get_voice_transcripts(self) -> dict[str, dict[str, str]]:
+        cached = getattr(self, "_voice_transcripts", None)
+        if cached is not None:
+            return cached
+
+        key = "voice-transcripts"
+        task = self._inflight.get(key)
+        if task is None:
+            async def _runner() -> dict[str, dict[str, str]]:
+                try:
+                    index = await asyncio.to_thread(
+                        load_transcript_index,
+                        VOICE_TRANSCRIPTS_PATH,
+                    )
+                    self._voice_transcripts = index
+                    return index
+                finally:
+                    self._inflight.pop(key, None)
+
+            task = asyncio.create_task(_runner())
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            self._inflight[key] = task
+
+        return await asyncio.shield(task)
+
+    @staticmethod
+    def _hero_display_name_for_slug(
+        heroes_list: Sequence[dict[str, Any]],
+        hero_slug: str,
+    ) -> str:
+        fallback_name: str | None = None
+        for item in heroes_list:
+            if not isinstance(item, dict):
+                continue
+            if hero_slug_from_class_name(item.get("class_name")) != hero_slug:
+                continue
+            name = item.get("name")
+            if isinstance(name, str) and name.strip():
+                if item.get("disabled") is not True:
+                    return name
+                if fallback_name is None:
+                    fallback_name = name
+        return fallback_name or hero_slug.replace("_", " ").title()
 
     async def _resolve_hero_query(
         self,
@@ -2269,59 +2323,112 @@ class Deadlock(commands.Cog):
     @dl.command(name="voice", description="Post a Deadlock hero voice line")
     @app_commands.describe(
         hero="Deadlock hero name",
-        search="Optional substring to match a clip name",
+        search="Words to match in the voice line text or clip name (up to 5 words)",
+        clip="Exact clip name to replay (up to 128 characters)",
     )
     async def voice(
         self,
         interaction: discord.Interaction,
-        hero: app_commands.Range[str, 1, 32],
-        search: app_commands.Range[str, 1, 32] | None = None,
+        hero: app_commands.Range[str, 1, 32] | None = None,
+        search: app_commands.Range[str, 1, 100] | None = None,
+        clip: app_commands.Range[str, 1, 128] | None = None,
     ) -> None:
         await interaction.response.defer(thinking=True)
 
-        query = hero.strip()
-        if not query:
-            await interaction.followup.send(
-                "Please provide a hero name, e.g. `/dl voice Haze`.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-
-        try:
-            resolved = await self._resolve_hero_query(interaction, query)
-            if resolved is None:
-                return
-            target_hero, heroes_list, _hero_names_by_id = resolved
-            voice_index = await self._get_voice_index(heroes_list)
-        except DeadlockAPIError as exc:
-            await interaction.followup.send(
-                exc.user_message,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-
-        hero_display = target_hero["name"]
-        safe_hero = sanitize_display_text(hero_display, max_len=VOICE_CAPTION_HERO_LIMIT)
-        slug = hero_slug_from_class_name(target_hero.get("class_name"))
-        clips = voice_index.get(slug) if slug is not None else None
-        if not clips:
-            await interaction.followup.send(
-                f"No voice lines available for {safe_hero}.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-
+        cleaned_hero = hero.strip() if isinstance(hero, str) and hero.strip() else None
         cleaned_search = search.strip() if isinstance(search, str) and search.strip() else None
-        picked = pick_voice_clip(clips, cleaned_search)
-        if picked is None:
-            safe_search = sanitize_display_text(cleaned_search or "", max_len=32)
-            await interaction.followup.send(
-                f'No voice line for {safe_hero} matches "{safe_search}".',
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
+        cleaned_clip = clip.strip() if isinstance(clip, str) and clip.strip() else None
 
-        clip_name, clip_url = picked
+        clip_text: str | None = None
+        if cleaned_clip is not None:
+            try:
+                heroes_list = await self._get_heroes()
+                voice_index, transcript_index = await asyncio.gather(
+                    self._get_voice_index(heroes_list),
+                    self._get_voice_transcripts(),
+                )
+            except DeadlockAPIError as exc:
+                await interaction.followup.send(
+                    exc.user_message,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+
+            found = find_clip(voice_index, cleaned_clip)
+            if found is None:
+                safe_clip_query = sanitize_display_text(cleaned_clip, max_len=128)
+                await interaction.followup.send(
+                    f'No voice line named "{safe_clip_query}".',
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+
+            hero_slug, clip_name, clip_url = found
+            hero_display = self._hero_display_name_for_slug(heroes_list, hero_slug)
+            safe_hero = sanitize_display_text(hero_display, max_len=VOICE_CAPTION_HERO_LIMIT)
+            clip_text = lookup_transcript(transcript_index.get(hero_slug), clip_name)
+        elif cleaned_hero is None:
+            if cleaned_search is None:
+                await interaction.followup.send(
+                    "Usage: `/dl voice <hero>`, `/dl voice <hero> <words>`, or `/dl voice clip:<name>`.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            else:
+                await interaction.followup.send(
+                    "Please provide a hero name to search, e.g. `/dl voice <hero> <words>`, or use `/dl voice clip:<name>`.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            return
+        else:
+            if cleaned_search is not None:
+                try:
+                    parse_voice_search(cleaned_search)
+                except TooManySearchWordsError:
+                    await interaction.followup.send(
+                        f"Search is limited to {MAX_VOICE_SEARCH_WORDS} words.",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    return
+
+            try:
+                resolved = await self._resolve_hero_query(interaction, cleaned_hero)
+                if resolved is None:
+                    return
+                target_hero, heroes_list, _hero_names_by_id = resolved
+                voice_index, transcript_index = await asyncio.gather(
+                    self._get_voice_index(heroes_list),
+                    self._get_voice_transcripts(),
+                )
+            except DeadlockAPIError as exc:
+                await interaction.followup.send(
+                    exc.user_message,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+
+            hero_display = target_hero["name"]
+            safe_hero = sanitize_display_text(hero_display, max_len=VOICE_CAPTION_HERO_LIMIT)
+            slug = hero_slug_from_class_name(target_hero.get("class_name"))
+            clips = voice_index.get(slug) if slug is not None else None
+            if not clips:
+                await interaction.followup.send(
+                    f"No voice lines available for {safe_hero}.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+
+            hero_transcripts = transcript_index.get(slug) if slug is not None else None
+            picked = pick_voice_clip(clips, cleaned_search, hero_transcripts)
+            if picked is None:
+                safe_search = sanitize_display_text(cleaned_search or "", max_len=100)
+                await interaction.followup.send(
+                    f'No voice line for {safe_hero} matches "{safe_search}".',
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+
+            clip_name, clip_url, clip_text = picked
+
         mp3 = await self._fetch_image_bytes(clip_url, allowed_hosts=_RANK_IMAGE_HOSTS)
         if not mp3:
             await interaction.followup.send(
@@ -2331,10 +2438,18 @@ class Deadlock(commands.Cog):
             return
 
         safe_clip = sanitize_display_text(clip_name, max_len=VOICE_CAPTION_CLIP_LIMIT)
-        caption = _truncate(voice_caption(safe_hero, safe_clip), MESSAGE_CONTENT_LIMIT)
+        safe_text = (
+            sanitize_display_text(clip_text, max_len=VOICE_CAPTION_TEXT_LIMIT)
+            if isinstance(clip_text, str) and clip_text.strip()
+            else None
+        )
+        replay = replay_hint(clip_name)
+        max_caption_len = MESSAGE_CONTENT_LIMIT - len(replay) - 1
+        caption = _truncate(voice_caption(safe_hero, safe_clip, safe_text), max_caption_len)
+        content = f"{caption}\n{replay}"
         safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", clip_name)[:120].strip("._") or "voice"
         await interaction.followup.send(
-            content=caption,
+            content=content,
             file=discord.File(io.BytesIO(mp3), filename=f"{safe_stem}.mp3"),
             allowed_mentions=discord.AllowedMentions.none(),
         )
