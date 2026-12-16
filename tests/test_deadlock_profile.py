@@ -18,6 +18,7 @@ from modules.deadlock.cog import (
     CACHE_TTL_RANK_DISTRIBUTION_S,
     CACHE_TTL_RANKED_SEASONS_S,
     CARD_IMAGE_MAX_BYTES,
+    CARD_IMAGE_TIMEOUT_S,
     EMBED_FIELD_NAME_LIMIT,
     EMBED_FIELD_VALUE_LIMIT,
     EMBED_TITLE_LIMIT,
@@ -38,6 +39,7 @@ from modules.deadlock.cog import (
     _plain_author_name,
     _steam_avatar_url,
     aggregate_profile_history,
+    hero_icon_url,
     rank_image_url,
     select_active_season,
     subrank_progress,
@@ -274,6 +276,24 @@ class RankImageUrlTests(unittest.TestCase):
         self.assertIsNone(rank_image_url(ranks, 8, None))
 
 
+class HeroIconUrlTests(unittest.TestCase):
+    def test_accepts_allowed_hero_icon_hosts(self) -> None:
+        icon = "https://assets-bucket.deadlock-api.com/assets-api-res/images/heroes/inferno_sm.png"
+        self.assertEqual(hero_icon_url({"id": 1, "images": {"icon_image_small": icon}}), icon)
+
+    def test_rejects_foreign_unsafe_or_missing_hero_icon_urls(self) -> None:
+        for hero in (
+            None,
+            {},
+            {"id": 1, "images": None},
+            {"id": 1, "images": {}},
+            {"id": 1, "images": {"icon_image_small": "https://evil.example/inferno_sm.png"}},
+            {"id": 1, "images": {"icon_image_small": "http://assets-bucket.deadlock-api.com/a.png"}},
+            {"id": 1, "images": {"icon_image_small": "https://user@assets-bucket.deadlock-api.com/a.png"}},
+        ):
+            self.assertIsNone(hero_icon_url(hero), msg=repr(hero))
+
+
 class SteamMetadataTests(unittest.IsolatedAsyncioTestCase):
     async def test_returns_persona_matches_and_avatar(self) -> None:
         cog = Deadlock.__new__(Deadlock)
@@ -422,8 +442,14 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         original_response_message: _FakeOriginalResponse | None = None,
         original_response_error: Exception | None = None,
         edit_original_response_error: Exception | None = None,
+        image_session: object = None,
+        session: object = None,
     ) -> _FakeInteraction:
         cog = Deadlock.__new__(Deadlock)
+        if image_session is not None:
+            cog._image_session = image_session
+        if session is not None:
+            cog.session = session
 
         async def player_rank(account_id):
             if rank_error is not None:
@@ -482,8 +508,14 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         return interaction
 
     async def _run_profile(self, rank_data, **kwargs):
-        interaction = await self._invoke_profile(rank_data, **kwargs)
+        with mock.patch.object(
+            Deadlock,
+            "_get_profile_card_png",
+            new=mock.AsyncMock(return_value=None),
+        ):
+            interaction = await self._invoke_profile(rank_data, **kwargs)
         self.assertEqual(len(interaction.followup.embeds), 1)
+        self.assertEqual(interaction.followup.files, [])
         return interaction.followup.embeds[0]
 
     async def _baseline_embed_without_card(
@@ -974,15 +1006,21 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
                 ranked_delta=120,
             ),
         ]
-        # Intentionally pass history out of order to verify newest-5 sorting
-        interaction = await self._invoke_profile(
-            rank_data,
-            persona="xX_Sniper_Xx",
-            avatar=AVATAR,
-            matches_30d=7,
-            history=list(reversed(history[2:])) + history[:2],
-        )
+        # Intentionally pass history out of order to verify newest-5 sorting on the fallback embed
+        with mock.patch.object(
+            Deadlock,
+            "_get_profile_card_png",
+            new=mock.AsyncMock(return_value=None),
+        ):
+            interaction = await self._invoke_profile(
+                rank_data,
+                persona="xX_Sniper_Xx",
+                avatar=AVATAR,
+                matches_30d=7,
+                history=list(reversed(history[2:])) + history[:2],
+            )
         self.assertEqual(len(interaction.followup.embeds), 1)
+        self.assertEqual(interaction.followup.files, [])
         embed = interaction.followup.embeds[0]
         payload = embed.to_dict()
 
@@ -1495,17 +1533,28 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(len(field["value"]), EMBED_FIELD_VALUE_LIMIT)
         self.assertLessEqual(len(embed), 6000)
 
-    async def test_profile_attaches_card_and_sets_attachment_url(self) -> None:
+    async def test_profile_sends_card_only_without_embed(self) -> None:
         interaction = await self._invoke_profile(RANKED)
-        self.assertEqual(len(interaction.followup.embeds), 1)
+        self.assertEqual(interaction.followup.embeds, [])
         self.assertEqual(len(interaction.followup.files), 1)
-        embed = interaction.followup.embeds[0]
         attached = interaction.followup.files[0]
-        self.assertEqual(embed.image.url, "attachment://profile.png")
         self.assertEqual(attached.filename, "profile.png")
         png_bytes = attached.fp.read()
         self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertGreater(len(png_bytes), 10_240)
+
+    async def test_profile_falls_back_to_embed_when_card_returns_none(self) -> None:
+        with mock.patch.object(
+            Deadlock,
+            "_get_profile_card_png",
+            new=mock.AsyncMock(return_value=None),
+        ):
+            interaction = await self._invoke_profile(RANKED)
+        self.assertEqual(len(interaction.followup.embeds), 1)
+        self.assertEqual(interaction.followup.files, [])
+        embed = interaction.followup.embeds[0]
+        self.assertIsNone(embed.image.url)
+        self.assertNotIn("image", embed.to_dict())
 
     async def test_profile_card_cache_calls_renderer_once_within_window(self) -> None:
         render_calls = 0
@@ -1525,8 +1574,8 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(render_calls, 1)
         for interaction in (first, second, third):
+            self.assertEqual(interaction.followup.embeds, [])
             self.assertEqual(len(interaction.followup.files), 1)
-            self.assertEqual(interaction.followup.embeds[0].image.url, "attachment://profile.png")
 
     async def test_profile_card_cache_evicts_lru_over_cap(self) -> None:
         render_calls = 0
@@ -1645,6 +1694,52 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
                 emblem_url="https://assets-bucket.deadlock-api.com/assets-api-res/images/ranks/rank8/badge_lg_subrank2.png",
             )
             self.assertEqual(direct_calls, 4)
+
+            # Change recent_matches only
+            match_a = deadlock_cog.RecentMatch("Seven", True, 10, 2, 8, 32_000, 1_800)
+            match_b = deadlock_cog.RecentMatch("Seven", False, 4, 6, 5, 24_000, 1_900)
+            with_match_a = deadlock_cog.ProfileCardData(
+                **{**base_data.__dict__, "recent_matches": (match_a,)}
+            )
+            with_match_b = deadlock_cog.ProfileCardData(
+                **{**base_data.__dict__, "recent_matches": (match_b,)}
+            )
+            self.assertNotEqual(
+                deadlock_cog._profile_card_input_digest(
+                    with_match_a, avatar_url=AVATAR, emblem_url=BADGE_URL
+                ),
+                deadlock_cog._profile_card_input_digest(
+                    with_match_b, avatar_url=AVATAR, emblem_url=BADGE_URL
+                ),
+            )
+            await cog._get_profile_card_png(
+                account_id=408107262,
+                season_id=2,
+                card_data=with_match_a,
+                avatar_url=AVATAR,
+                emblem_url=BADGE_URL,
+            )
+            self.assertEqual(direct_calls, 5)
+            await cog._get_profile_card_png(
+                account_id=408107262,
+                season_id=2,
+                card_data=with_match_b,
+                avatar_url=AVATAR,
+                emblem_url=BADGE_URL,
+            )
+            self.assertEqual(direct_calls, 6)
+
+            # Change matches_last_30d only
+            await cog._get_profile_card_png(
+                account_id=408107262,
+                season_id=2,
+                card_data=deadlock_cog.ProfileCardData(
+                    **{**with_match_b.__dict__, "matches_last_30d": 42}
+                ),
+                avatar_url=AVATAR,
+                emblem_url=BADGE_URL,
+            )
+            self.assertEqual(direct_calls, 7)
 
     async def test_profile_card_failed_image_download_is_not_cached(self) -> None:
         render_calls = 0
@@ -1959,11 +2054,17 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
     async def test_profile_upload_http_exception_falls_back_to_embed_without_file(self) -> None:
         secret_player = "SensitiveUploadPlayer"
         secret_detail = "secret-discord-upload-error-payload"
-        attempts: list[tuple[bool, str | None]] = []
+        attempts: list[tuple[bool, bool, str | None]] = []
 
         class _FailingUploadFollowup(_FakeFollowup):
             async def send(self, content=None, *, embed=None, file=None, allowed_mentions=None):
-                attempts.append((file is not None, embed.image.url if embed is not None else None))
+                attempts.append(
+                    (
+                        file is not None,
+                        embed is not None,
+                        embed.image.url if embed is not None else None,
+                    )
+                )
                 if file is not None:
                     raise discord.HTTPException(
                         types.SimpleNamespace(status=413, reason="Payload Too Large"),
@@ -2017,8 +2118,8 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             attempts,
             [
-                (True, "attachment://profile.png"),
-                (False, None),
+                (True, False, None),
+                (False, True, None),
             ],
         )
         self.assertEqual(len(interaction.followup.embeds), 1)
@@ -2055,13 +2156,11 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         for exc in failures:
             with self.subTest(error_class=type(exc).__name__):
                 deadlock_cog._profile_card_cache.clear()
-                attempts: list[tuple[bool, str | None]] = []
+                attempts: list[tuple[bool, bool]] = []
 
                 class _FailingUploadFollowup(_FakeFollowup):
                     async def send(self, content=None, *, embed=None, file=None, allowed_mentions=None):
-                        attempts.append(
-                            (file is not None, embed.image.url if embed is not None else None)
-                        )
+                        attempts.append((file is not None, embed is not None))
                         if file is not None:
                             raise exc
                         await super().send(
@@ -2112,7 +2211,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     attempts,
                     [
-                        (True, "attachment://profile.png"),
+                        (True, False),
                     ],
                 )
                 self.assertEqual(interaction.followup.embeds, [])
@@ -2127,13 +2226,19 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
     async def test_profile_upload_connector_error_falls_back_to_embed_without_file(self) -> None:
         secret_player = "SensitiveConnectorPlayer"
         secret_detail = "secret-connector-error-payload"
-        attempts: list[tuple[bool, str | None]] = []
+        attempts: list[tuple[bool, bool, str | None]] = []
         conn_key = ConnectionKey("discord.com", 443, True, True, None, None, None)
         exc = aiohttp.ClientConnectorError(conn_key, OSError(111, secret_detail))
 
         class _FailingUploadFollowup(_FakeFollowup):
             async def send(self, content=None, *, embed=None, file=None, allowed_mentions=None):
-                attempts.append((file is not None, embed.image.url if embed is not None else None))
+                attempts.append(
+                    (
+                        file is not None,
+                        embed is not None,
+                        embed.image.url if embed is not None else None,
+                    )
+                )
                 if file is not None:
                     raise exc
                 await super().send(
@@ -2154,8 +2259,8 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             attempts,
             [
-                (True, "attachment://profile.png"),
-                (False, None),
+                (True, False, None),
+                (False, True, None),
             ],
         )
         self.assertEqual(len(interaction.followup.embeds), 1)
@@ -2190,13 +2295,11 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         for exc in timeouts:
             with self.subTest(error_class=type(exc).__name__):
                 deadlock_cog._profile_card_cache.clear()
-                attempts: list[tuple[bool, str | None]] = []
+                attempts: list[tuple[bool, bool]] = []
 
                 class _FailingUploadFollowup(_FakeFollowup):
                     async def send(self, content=None, *, embed=None, file=None, allowed_mentions=None):
-                        attempts.append(
-                            (file is not None, embed.image.url if embed is not None else None)
-                        )
+                        attempts.append((file is not None, embed is not None))
                         if file is not None:
                             raise exc
                         await super().send(
@@ -2217,7 +2320,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     attempts,
                     [
-                        (True, "attachment://profile.png"),
+                        (True, False),
                     ],
                 )
                 self.assertEqual(interaction.followup.embeds, [])
@@ -2232,7 +2335,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
     async def test_profile_upload_discord_server_error_logs_without_resending(self) -> None:
         secret_player = "SensitiveServerErrorPlayer"
         secret_detail = "secret-discord-5xx-payload"
-        attempts: list[tuple[bool, str | None]] = []
+        attempts: list[tuple[bool, bool]] = []
         exc = discord.DiscordServerError(
             types.SimpleNamespace(status=503, reason="Service Unavailable"),
             secret_detail,
@@ -2240,7 +2343,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
 
         class _FailingUploadFollowup(_FakeFollowup):
             async def send(self, content=None, *, embed=None, file=None, allowed_mentions=None):
-                attempts.append((file is not None, embed.image.url if embed is not None else None))
+                attempts.append((file is not None, embed is not None))
                 if file is not None:
                     raise exc
                 await super().send(
@@ -2261,7 +2364,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             attempts,
             [
-                (True, "attachment://profile.png"),
+                (True, False),
             ],
         )
         self.assertEqual(interaction.followup.embeds, [])
@@ -2292,13 +2395,11 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         for exc in failures:
             with self.subTest(error_class=type(exc).__name__):
                 deadlock_cog._profile_card_cache.clear()
-                attempts: list[tuple[bool, str | None]] = []
+                attempts: list[tuple[bool, bool]] = []
 
                 class _FailingUploadFollowup(_FakeFollowup):
                     async def send(self, content=None, *, embed=None, file=None, allowed_mentions=None):
-                        attempts.append(
-                            (file is not None, embed.image.url if embed is not None else None)
-                        )
+                        attempts.append((file is not None, embed is not None))
                         if file is not None:
                             raise exc
                         await super().send(
@@ -2317,7 +2418,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
                         original_response_message=_FakeOriginalResponse(embeds=[], attachments=[]),
                     )
 
-                self.assertEqual(attempts, [(True, "attachment://profile.png")])
+                self.assertEqual(attempts, [(True, False)])
                 self.assertEqual(interaction.followup.embeds, [])
                 self.assertEqual(interaction.followup.files, [])
                 self.assertEqual(interaction.original_response_calls, 1)
@@ -2359,20 +2460,16 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             OSError(secret_detail),
         ]
 
-        delivered_embed = discord.Embed(description="Delivered")
-        delivered_embed.set_image(url="https://cdn.discordapp.com/attachments/1/2/profile.png")
         delivered_attachment = types.SimpleNamespace(filename="profile.png")
 
         for exc in failures:
             with self.subTest(error_class=type(exc).__name__):
                 deadlock_cog._profile_card_cache.clear()
-                attempts: list[tuple[bool, str | None]] = []
+                attempts: list[tuple[bool, bool]] = []
 
                 class _FailingUploadFollowup(_FakeFollowup):
                     async def send(self, content=None, *, embed=None, file=None, allowed_mentions=None):
-                        attempts.append(
-                            (file is not None, embed.image.url if embed is not None else None)
-                        )
+                        attempts.append((file is not None, embed is not None))
                         if file is not None:
                             raise exc
                         await super().send(
@@ -2389,12 +2486,12 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
                         query="408107262",
                         followup=_FailingUploadFollowup(),
                         original_response_message=_FakeOriginalResponse(
-                            embeds=[delivered_embed],
+                            embeds=[],
                             attachments=[delivered_attachment],
                         ),
                     )
 
-                self.assertEqual(attempts, [(True, "attachment://profile.png")])
+                self.assertEqual(attempts, [(True, False)])
                 self.assertEqual(interaction.followup.embeds, [])
                 self.assertEqual(interaction.followup.files, [])
                 self.assertEqual(interaction.original_response_calls, 1)
@@ -2420,13 +2517,11 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         for stage in ("fetch", "edit"):
             with self.subTest(stage=stage):
                 deadlock_cog._profile_card_cache.clear()
-                attempts: list[tuple[bool, str | None]] = []
+                attempts: list[tuple[bool, bool]] = []
 
                 class _FailingUploadFollowup(_FakeFollowup):
                     async def send(self, content=None, *, embed=None, file=None, allowed_mentions=None):
-                        attempts.append(
-                            (file is not None, embed.image.url if embed is not None else None)
-                        )
+                        attempts.append((file is not None, embed is not None))
                         if file is not None:
                             raise upload_exc
                         await super().send(
@@ -2446,7 +2541,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
                         edit_original_response_error=recovery_exc if stage == "edit" else None,
                     )
 
-                self.assertEqual(attempts, [(True, "attachment://profile.png")])
+                self.assertEqual(attempts, [(True, False)])
                 self.assertEqual(interaction.followup.embeds, [])
                 self.assertEqual(interaction.followup.files, [])
                 self.assertEqual(interaction.original_response_calls, 1)
@@ -2481,11 +2576,112 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             empty_interaction = await self._invoke_profile(RANKED, history=[])
 
         self.assertEqual([d.ranked_coverage for d in captured], ["partial", "complete", "unavailable"])
-        self.assertIn("Partial history", partial_interaction.followup.embeds[0].description)
-        self.assertNotIn("Partial history", complete_interaction.followup.embeds[0].description)
+        for interaction in (partial_interaction, complete_interaction, empty_interaction):
+            self.assertEqual(interaction.followup.embeds, [])
+            self.assertEqual(len(interaction.followup.files), 1)
         self.assertIsNone(captured[2].ranked_wins)
         self.assertIsNone(captured[2].ranked_losses)
-        self.assertIn("Ranked history unavailable", empty_interaction.followup.embeds[0].description)
+
+    async def test_profile_passes_recent_matches_and_30d_count_to_card_renderer(self) -> None:
+        captured: list[deadlock_cog.ProfileCardData] = []
+        real_render = deadlock_cog.render_profile_card
+
+        def capturing_render(data, *, avatar_png=None, emblem_png=None):
+            captured.append(data)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+
+        history = [
+            _make_match(
+                901,
+                start_time=SEASON_START + 100,
+                hero_id=6,
+                outcome=PLAYER_OUTCOME_WIN,
+                kills=1,
+                deaths=2,
+                assists=3,
+                net_worth=10_000,
+                duration_s=1_000,
+            ),
+            _make_match(
+                902,
+                start_time=SEASON_START + 200,
+                hero_id=5,
+                outcome=PLAYER_OUTCOME_LOSS,
+                kills=2,
+                deaths=5,
+                assists=4,
+                net_worth=18_000,
+                duration_s=1_200,
+            ),
+            {
+                "match_id": 903,
+                "start_time": SEASON_START + 300,
+                "hero_id": None,
+                "player_team": 0,
+                "match_result": None,
+                "player_kills": None,
+                "player_deaths": 4,
+                "player_assists": 6,
+                "net_worth": None,
+                "match_duration_s": None,
+            },
+            _make_match(
+                904,
+                start_time=SEASON_START + 400,
+                hero_id=99,
+                outcome=PLAYER_OUTCOME_WIN,
+                kills=9,
+                deaths=2,
+                assists=11,
+                net_worth=35_000,
+                duration_s=1_900,
+            ),
+            _make_match(
+                905,
+                start_time=SEASON_START + 500,
+                hero_id=2,
+                outcome=PLAYER_OUTCOME_LOSS,
+                kills=3,
+                deaths=7,
+                assists=6,
+                net_worth=28_000,
+                duration_s=2_100,
+            ),
+            _make_match(
+                906,
+                start_time=SEASON_START + 600,
+                hero_id=1,
+                outcome=PLAYER_OUTCOME_WIN,
+                kills=12,
+                deaths=1,
+                assists=9,
+                net_worth=41_500,
+                duration_s=1_865,
+            ),
+        ]
+
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=capturing_render):
+            interaction = await self._invoke_profile(
+                RANKED,
+                matches_30d=89,
+                history=[history[2], history[5], history[0], history[4], history[1], history[3]],
+            )
+
+        self.assertEqual(interaction.followup.embeds, [])
+        self.assertEqual(len(interaction.followup.files), 1)
+        self.assertEqual(len(captured), 1)
+        card_data = captured[0]
+        self.assertEqual(card_data.matches_last_30d, 89)
+        self.assertEqual(
+            card_data.recent_matches,
+            (
+                deadlock_cog.RecentMatch("Seven", True, 12, 1, 9, 41_500, 1_865),
+                deadlock_cog.RecentMatch("Infernus", False, 3, 7, 6, 28_000, 2_100),
+                deadlock_cog.RecentMatch("Hero #99", True, 9, 2, 11, 35_000, 1_900),
+                deadlock_cog.RecentMatch("unknown", None, None, 4, 6, None, None),
+                deadlock_cog.RecentMatch("Wraith", False, 2, 5, 4, 18_000, 1_200),
+            ),
+        )
 
     async def test_profile_passes_ordered_api_tier_labels_to_card_renderer(self) -> None:
         captured_data = None
@@ -2696,6 +2892,373 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             await cog._fetch_image_bytes(BADGE_URL, allowed_hosts=deadlock_cog._RANK_IMAGE_HOSTS)
         )
         self.assertEqual(keyed_session.calls, [])
+
+    async def test_profile_fetches_five_hero_icons_via_image_session_with_allowlist_and_404_fallback(
+        self,
+    ) -> None:
+        icon_urls = {
+            hero_id: f"https://assets-bucket.deadlock-api.com/assets-api-res/images/heroes/hero{hero_id}_sm.png"
+            for hero_id in range(1, 7)
+        }
+        heroes_with_icons = [
+            {"id": hero_id, "name": f"Hero{hero_id}", "images": {"icon_image_small": url}}
+            for hero_id, url in icon_urls.items()
+        ]
+        # Newest 5 matches use heroes 1..5; oldest 6th match uses hero 6 (must not be fetched)
+        history = [
+            _make_match(700 + i, start_time=SEASON_START + i * 100, hero_id=7 - i)
+            for i in range(1, 7)
+        ]
+
+        all_five_started = asyncio.Event()
+        in_flight_icons: set[str] = set()
+
+        class _FakeContent:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            async def iter_chunked(self, size: int):
+                if self._payload:
+                    yield self._payload
+
+        class _ConcurrentIconResp:
+            headers: dict[str, str] = {}
+
+            def __init__(self, url: str, status: int, payload: bytes) -> None:
+                self._url = url
+                self.status = status
+                self.content = _FakeContent(payload)
+
+            async def __aenter__(self):
+                if self._url in icon_urls.values():
+                    in_flight_icons.add(self._url)
+                    if len(in_flight_icons) == 5:
+                        all_five_started.set()
+                    await asyncio.wait_for(all_five_started.wait(), timeout=2.0)
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _RecordingSession:
+            closed = False
+
+            def __init__(self, headers: dict[str, str], *, fail_on_get: bool = False) -> None:
+                self.headers = headers
+                self.fail_on_get = fail_on_get
+                self.calls: list[tuple[str, bool, float | None]] = []
+
+            def get(self, url, *, timeout=None, allow_redirects=True):
+                total = getattr(timeout, "total", None)
+                self.calls.append((url, allow_redirects, total))
+                if self.fail_on_get:
+                    raise AssertionError("Keyed session must never be used for hero icons")
+                if url == icon_urls[3]:
+                    return _ConcurrentIconResp(url, 404, b"")
+                return _ConcurrentIconResp(url, 200, b"\x89PNG\r\n\x1a\n" + url.encode("ascii"))
+
+        keyed_session = _RecordingSession({"X-API-KEY": "secret-deadlock-key"}, fail_on_get=True)
+        image_session = _RecordingSession({"User-Agent": "aibot-deadlock-cog/1.0"})
+        captured_data: list[deadlock_cog.ProfileCardData] = []
+        real_render = deadlock_cog.render_profile_card
+
+        def capturing_render(data, *, avatar_png=None, emblem_png=None):
+            captured_data.append(data)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=capturing_render):
+            interaction = await self._invoke_profile(
+                RANKED,
+                history=history,
+                heroes_list=heroes_with_icons,
+                image_session=image_session,
+                session=keyed_session,
+            )
+
+        self.assertEqual(len(interaction.followup.files), 1)
+        self.assertEqual(keyed_session.calls, [])
+        self.assertNotIn("x-api-key", {k.casefold() for k in image_session.headers})
+        expected_urls = {AVATAR, BADGE_URL, *(icon_urls[i] for i in range(1, 6))}
+        self.assertEqual({url for url, _, _ in image_session.calls}, expected_urls)
+        self.assertNotIn(icon_urls[6], {url for url, _, _ in image_session.calls})
+        for _, allow_redirects, total_timeout in image_session.calls:
+            self.assertFalse(allow_redirects)
+            self.assertEqual(total_timeout, CARD_IMAGE_TIMEOUT_S)
+
+        self.assertEqual(len(captured_data), 1)
+        rendered_matches = captured_data[0].recent_matches
+        self.assertEqual(len(rendered_matches), 5)
+        # Sorted newest-first: heroes 1, 2, 3, 4, 5
+        self.assertEqual(
+            [m.hero_icon_png for m in rendered_matches],
+            [
+                b"\x89PNG\r\n\x1a\n" + icon_urls[1].encode("ascii"),
+                b"\x89PNG\r\n\x1a\n" + icon_urls[2].encode("ascii"),
+                None,  # 404 leaves portrait None
+                b"\x89PNG\r\n\x1a\n" + icon_urls[4].encode("ascii"),
+                b"\x89PNG\r\n\x1a\n" + icon_urls[5].encode("ascii"),
+            ],
+        )
+
+        # Disallowed host in heroes asset list is rejected before hitting _image_session
+        deadlock_cog._profile_card_cache.clear()
+        captured_data.clear()
+        disallowed_url = "https://evil.example/hero1_sm.png"
+        disallowed_heroes = [
+            {"id": 1, "name": "Hero1", "images": {"icon_image_small": disallowed_url}},
+        ]
+
+        class _SimpleOkSession:
+            closed = False
+            headers = {"User-Agent": "aibot-deadlock-cog/1.0"}
+
+            def __init__(self) -> None:
+                self.urls: list[str] = []
+
+            def get(self, url, *, timeout=None, allow_redirects=True):
+                self.urls.append(url)
+                return _ConcurrentIconResp(url, 200, b"\x89PNG\r\n\x1a\nok")
+
+        allowlist_session = _SimpleOkSession()
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=capturing_render):
+            await self._invoke_profile(
+                RANKED,
+                history=[_make_match(799, start_time=SEASON_START + 900, hero_id=1)],
+                heroes_list=disallowed_heroes,
+                image_session=allowlist_session,
+                session=keyed_session,
+            )
+        self.assertNotIn(disallowed_url, allowlist_session.urls)
+        self.assertEqual(keyed_session.calls, [])
+        self.assertIsNone(captured_data[0].recent_matches[0].hero_icon_png)
+
+    async def test_profile_card_renders_when_one_icon_fetch_raises_unexpected_exception(
+        self,
+    ) -> None:
+        icon_urls = {
+            hero_id: f"https://assets-bucket.deadlock-api.com/assets-api-res/images/heroes/hero{hero_id}_sm.png"
+            for hero_id in (1, 2, 3)
+        }
+        heroes_with_icons = [
+            {"id": hero_id, "name": f"Hero{hero_id}", "images": {"icon_image_small": url}}
+            for hero_id, url in icon_urls.items()
+        ]
+        # Newest-first order: heroes 1, 2, 3
+        history = [
+            _make_match(711, start_time=SEASON_START + 300, hero_id=1),
+            _make_match(712, start_time=SEASON_START + 200, hero_id=2),
+            _make_match(713, start_time=SEASON_START + 100, hero_id=3),
+        ]
+
+        class _FakeContent:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            async def iter_chunked(self, size: int):
+                yield self._payload
+
+        class _OkResp:
+            status = 200
+            headers: dict[str, str] = {}
+
+            def __init__(self, payload: bytes) -> None:
+                self.content = _FakeContent(payload)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _ExplodingResp:
+            async def __aenter__(self):
+                raise RuntimeError("unexpected non-ClientError icon failure")
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _PartiallyFailingSession:
+            closed = False
+            headers = {"User-Agent": "aibot-deadlock-cog/1.0"}
+
+            def get(self, url, *, timeout=None, allow_redirects=True):
+                if url == icon_urls[2]:
+                    return _ExplodingResp()
+                return _OkResp(b"\x89PNG\r\n\x1a\n" + url.encode("ascii"))
+
+        captured: list[tuple[deadlock_cog.ProfileCardData, bytes | None, bytes | None]] = []
+        real_render = deadlock_cog.render_profile_card
+
+        def capturing_render(data, *, avatar_png=None, emblem_png=None):
+            captured.append((data, avatar_png, emblem_png))
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=capturing_render):
+            interaction = await self._invoke_profile(
+                RANKED,
+                history=history,
+                heroes_list=heroes_with_icons,
+                image_session=_PartiallyFailingSession(),
+            )
+
+        self.assertEqual(interaction.followup.embeds, [])
+        self.assertEqual(len(interaction.followup.files), 1)
+        self.assertEqual(len(captured), 1)
+        card_data, avatar_png, emblem_png = captured[0]
+        self.assertEqual(avatar_png, b"\x89PNG\r\n\x1a\n" + AVATAR.encode("ascii"))
+        self.assertEqual(emblem_png, b"\x89PNG\r\n\x1a\n" + BADGE_URL.encode("ascii"))
+        self.assertEqual(
+            [m.hero_icon_png for m in card_data.recent_matches],
+            [
+                b"\x89PNG\r\n\x1a\n" + icon_urls[1].encode("ascii"),
+                None,
+                b"\x89PNG\r\n\x1a\n" + icon_urls[3].encode("ascii"),
+            ],
+        )
+        self.assertEqual(len(deadlock_cog._profile_card_cache), 0)
+
+    async def test_profile_card_digest_invalidates_on_portrait_and_hero_id_change(self) -> None:
+        base_match = deadlock_cog.RecentMatch("Seven", True, 10, 2, 8, 32_000, 1_800)
+        match_icon_a = deadlock_cog.RecentMatch(
+            "Seven", True, 10, 2, 8, 32_000, 1_800, hero_icon_png=b"\x89PNG\r\n\x1a\nicon-a"
+        )
+        match_icon_b = deadlock_cog.RecentMatch(
+            "Seven", True, 10, 2, 8, 32_000, 1_800, hero_icon_png=b"\x89PNG\r\n\x1a\nicon-b"
+        )
+        data_none = deadlock_cog.ProfileCardData(
+            player_name="Seven", account_id=408107262, recent_matches=(base_match,)
+        )
+        data_a = deadlock_cog.ProfileCardData(
+            player_name="Seven", account_id=408107262, recent_matches=(match_icon_a,)
+        )
+        data_b = deadlock_cog.ProfileCardData(
+            player_name="Seven", account_id=408107262, recent_matches=(match_icon_b,)
+        )
+
+        # 1. Portrait bytes are hashed in the digest (never raising TypeError) and invalidate cache
+        d_none = deadlock_cog._profile_card_input_digest(
+            data_none, avatar_url=AVATAR, emblem_url=BADGE_URL
+        )
+        d_a = deadlock_cog._profile_card_input_digest(
+            data_a, avatar_url=AVATAR, emblem_url=BADGE_URL
+        )
+        d_b = deadlock_cog._profile_card_input_digest(
+            data_b, avatar_url=AVATAR, emblem_url=BADGE_URL
+        )
+        self.assertEqual(len({d_none, d_a, d_b}), 3)
+
+        render_calls = 0
+
+        def stub_render(data, *, avatar_png=None, emblem_png=None):
+            nonlocal render_calls
+            render_calls += 1
+            return b"\x89PNG\r\n\x1a\n" + f"render-{render_calls}".encode("ascii") + bytes(12_000)
+
+        cog = Deadlock.__new__(Deadlock)
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=stub_render):
+            await cog._get_profile_card_png(
+                account_id=408107262,
+                season_id=2,
+                card_data=data_a,
+                avatar_url=AVATAR,
+                emblem_url=BADGE_URL,
+            )
+            await cog._get_profile_card_png(
+                account_id=408107262,
+                season_id=2,
+                card_data=data_b,
+                avatar_url=AVATAR,
+                emblem_url=BADGE_URL,
+            )
+            # Repeat data_b hits cache
+            await cog._get_profile_card_png(
+                account_id=408107262,
+                season_id=2,
+                card_data=data_b,
+                avatar_url=AVATAR,
+                emblem_url=BADGE_URL,
+            )
+        self.assertEqual(render_calls, 2)
+
+        # 2. Two profile lookups whose recent match portrait URL differs render twice
+        deadlock_cog._profile_card_cache.clear()
+        lookup_renders: list[bytes | None] = []
+
+        class _FakeContent:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            async def iter_chunked(self, size: int):
+                yield self._payload
+
+        class _FakeResp:
+            status = 200
+            headers: dict[str, str] = {}
+
+            def __init__(self, payload: bytes) -> None:
+                self.content = _FakeContent(payload)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _UrlEchoSession:
+            closed = False
+            headers = {"User-Agent": "aibot-deadlock-cog/1.0"}
+
+            def get(self, url, *, timeout=None, allow_redirects=True):
+                return _FakeResp(b"\x89PNG\r\n\x1a\n" + url.encode("ascii"))
+
+        def capturing_stub(data, *, avatar_png=None, emblem_png=None):
+            lookup_renders.append(data.recent_matches[0].hero_icon_png if data.recent_matches else None)
+            return b"\x89PNG\r\n\x1a\n" + f"lookup-{len(lookup_renders)}".encode("ascii") + bytes(12_000)
+
+        icon_v1 = "https://assets-bucket.deadlock-api.com/assets-api-res/images/heroes/seven_v1.png"
+        icon_v2 = "https://assets-bucket.deadlock-api.com/assets-api-res/images/heroes/seven_v2.png"
+        match_row = [_make_match(901, start_time=SEASON_START + 500, hero_id=1)]
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=capturing_stub):
+            await self._invoke_profile(
+                RANKED,
+                history=match_row,
+                heroes_list=[{"id": 1, "name": "Seven", "images": {"icon_image_small": icon_v1}}],
+                image_session=_UrlEchoSession(),
+            )
+            await self._invoke_profile(
+                RANKED,
+                history=match_row,
+                heroes_list=[{"id": 1, "name": "Seven", "images": {"icon_image_small": icon_v2}}],
+                image_session=_UrlEchoSession(),
+            )
+        self.assertEqual(len(lookup_renders), 2)
+        self.assertNotEqual(lookup_renders[0], lookup_renders[1])
+
+        # 3. Two profile lookups whose recent match hero_id differs (same name, no icon) render twice
+        deadlock_cog._profile_card_cache.clear()
+        hero_id_renders = 0
+
+        def counting_stub(data, *, avatar_png=None, emblem_png=None):
+            nonlocal hero_id_renders
+            hero_id_renders += 1
+            return b"\x89PNG\r\n\x1a\n" + f"hid-{hero_id_renders}".encode("ascii") + bytes(12_000)
+
+        same_name_heroes = [
+            {"id": 1, "name": "Seven"},
+            {"id": 2, "name": "Seven"},
+        ]
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=counting_stub):
+            await self._invoke_profile(
+                RANKED,
+                history=[_make_match(901, start_time=SEASON_START + 500, hero_id=1)],
+                heroes_list=same_name_heroes,
+            )
+            await self._invoke_profile(
+                RANKED,
+                history=[_make_match(901, start_time=SEASON_START + 500, hero_id=2)],
+                heroes_list=same_name_heroes,
+            )
+        self.assertEqual(hero_id_renders, 2)
 
 
 class CounterCommandTests(unittest.IsolatedAsyncioTestCase):

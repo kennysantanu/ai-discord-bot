@@ -16,6 +16,7 @@ from modules.deadlock.card import (
     CARD_HEIGHT,
     CARD_WIDTH,
     ProfileCardData,
+    RecentMatch,
     render_profile_card,
 )
 
@@ -223,11 +224,115 @@ class ProfileCardRendererTests(unittest.TestCase):
             }
         )
 
-        _, drawn = _capture_drawn_texts(card_data)
-        texts = [text for _, text in drawn]
-        self.assertIn(card_mod._format_utc_short_date(first_ts), texts)
-        self.assertIn(card_mod._format_utc_short_date(last_ts), texts)
-        self.assertFalse(any("Season start" in text for text in texts))
+        # Chart box geometry when subrank progress is shown: x=60, width=780, chart_y=536, chart_h=220
+        plot_x0 = 60 + 104
+        plot_x1 = 60 + 780 - 24
+        plot_y1 = 536 + 220 - 34
+
+        tick_lines: list[list[tuple[float, float]]] = []
+        tick_texts: list[tuple[tuple[float, float], str, object, object]] = []
+        orig_line = ImageDraw.ImageDraw.line
+        orig_text = ImageDraw.ImageDraw.text
+
+        def _rec_line(self, xy, *args, **kwargs):
+            pts = list(xy)
+            if len(pts) == 2 and pts[0][0] == pts[1][0] and pts[0][1] == plot_y1 and pts[1][1] > plot_y1:
+                tick_lines.append(pts)
+            return orig_line(self, xy, *args, **kwargs)
+
+        def _rec_text(self, xy, text, *args, **kwargs):
+            if xy[1] == plot_y1 + 10:
+                tick_texts.append((xy, text, kwargs.get("fill"), kwargs.get("anchor")))
+            return orig_text(self, xy, text, *args, **kwargs)
+
+        with (
+            mock.patch.object(ImageDraw.ImageDraw, "line", _rec_line),
+            mock.patch.object(ImageDraw.ImageDraw, "text", _rec_text),
+        ):
+            render_profile_card(card_data)
+
+        self.assertEqual(len(tick_lines), 5)
+        self.assertEqual(len(tick_texts), 5)
+
+        xs = [xy[0] for xy, _, _, _ in tick_texts]
+        self.assertAlmostEqual(xs[0], plot_x0)
+        self.assertAlmostEqual(xs[-1], plot_x1)
+        steps = [xs[i + 1] - xs[i] for i in range(len(xs) - 1)]
+        for step in steps[1:]:
+            self.assertAlmostEqual(step, steps[0])
+
+        tick_line_xs = [pts[0][0] for pts in tick_lines]
+        self.assertEqual(tick_line_xs, xs)
+
+        labels = [text for _, text, _, _ in tick_texts]
+        self.assertEqual(labels[0], card_mod._format_utc_short_date(first_ts))
+        self.assertEqual(labels[-1], card_mod._format_utc_short_date(last_ts))
+        self.assertEqual(len(set(labels)), 5)
+        self.assertFalse(any("Season start" in text for text in labels))
+
+        for _, _, fill, _ in tick_texts:
+            self.assertEqual(fill, card_mod.COLOR_TEXT_MUTED)
+        self.assertEqual([anchor for _, _, _, anchor in tick_texts], ["lt", "mt", "mt", "mt", "rt"])
+
+        # Short 2-day span keeps evenly spaced distinct ticks without duplicating dates
+        short_data = ProfileCardData(
+            **{
+                **base.__dict__,
+                "chart_points": ((first_ts, 62), (first_ts + 2 * 86_400, 65)),
+            }
+        )
+        short_ticks: list[str] = []
+
+        def _rec_short_text(self, xy, text, *args, **kwargs):
+            if xy[1] == plot_y1 + 10:
+                short_ticks.append(text)
+            return orig_text(self, xy, text, *args, **kwargs)
+
+        with mock.patch.object(ImageDraw.ImageDraw, "text", _rec_short_text):
+            render_profile_card(short_data)
+        self.assertEqual(len(short_ticks), 3)
+        self.assertEqual(len(set(short_ticks)), 3)
+
+    def test_accent_uses_gold_for_chart_and_progress_bar(self) -> None:
+        self.assertEqual(card_mod.COLOR_GOLD, "#C8A44B")
+        self.assertFalse(hasattr(card_mod, "COLOR_BLURPLE"))
+        self.assertFalse(hasattr(card_mod, "COLOR_BLURPLE_LIGHT"))
+
+        data = _full_fixture()
+        series_fills: list[object] = []
+        marker_fills: list[object] = []
+        orig_line = ImageDraw.ImageDraw.line
+        orig_ellipse = ImageDraw.ImageDraw.ellipse
+
+        def _rec_line(self, xy, *args, **kwargs):
+            pts = list(xy)
+            if len(pts) > 2:
+                series_fills.append(kwargs.get("fill"))
+            return orig_line(self, xy, *args, **kwargs)
+
+        def _rec_ellipse(self, xy, *args, **kwargs):
+            if kwargs.get("outline") == card_mod.COLOR_CHART_BG:
+                marker_fills.append(kwargs.get("fill"))
+            return orig_ellipse(self, xy, *args, **kwargs)
+
+        with (
+            mock.patch.object(ImageDraw.ImageDraw, "line", _rec_line),
+            mock.patch.object(ImageDraw.ImageDraw, "ellipse", _rec_ellipse),
+        ):
+            png = render_profile_card(data)
+
+        self.assertEqual(series_fills, [card_mod.COLOR_GOLD])
+        self.assertEqual(len(marker_fills), len(data.chart_points))
+        self.assertTrue(all(fill == card_mod.COLOR_GOLD for fill in marker_fills))
+
+        gold_rgb = ImageColor.getrgb(card_mod.COLOR_GOLD)
+        track_rgb = ImageColor.getrgb(card_mod.COLOR_TRACK)
+        with Image.open(io.BytesIO(png)) as img:
+            # Progress bar is at x=48..852, y=446..470 with 1240/2000 (62%) filled
+            filled_pixel = img.getpixel((48 + 100, 446 + 12))
+            unfilled_pixel = img.getpixel((48 + 750, 446 + 12))
+        self.assertEqual(filled_pixel, gold_rgb)
+        self.assertEqual(unfilled_pixel, track_rgb)
 
     def test_chart_uses_provided_tier_labels_and_falls_back_when_empty(self) -> None:
         base = _full_fixture()
@@ -292,7 +397,7 @@ class ProfileCardRendererTests(unittest.TestCase):
             def _rec_line(self, xy, *args, **kwargs):
                 if kwargs.get("fill") == card_mod.COLOR_GRID:
                     grid_lines.append(list(xy))
-                elif kwargs.get("fill") == card_mod.COLOR_BLURPLE:
+                elif kwargs.get("fill") == card_mod.COLOR_GOLD:
                     series_lines.append(list(xy))
                 return orig_line(self, xy, *args, **kwargs)
 
@@ -483,6 +588,261 @@ class ProfileCardRendererTests(unittest.TestCase):
                     mock_truetype.assert_not_called()
         finally:
             card_mod._load_font.cache_clear()
+
+    def test_recent_matches_render_rows_colors_and_missing_values(self) -> None:
+        base = _full_fixture()
+        matches = (
+            RecentMatch("Seven", True, 12, 1, 9, 41_500, 1_865),
+            RecentMatch("Infernus", False, 3, 7, 6, 28_000, 3_725),
+            RecentMatch("Mo & Krill", None, 5, None, 3, None, None),
+            RecentMatch("", False, None, None, None, 0, 0),
+            RecentMatch("Haze", True, 7, 4, 8, 30_100, 1_500),
+            RecentMatch("ShouldNotAppear", True, 1, 1, 1, 10_000, 900),
+        )
+        data = ProfileCardData(**{**base.__dict__, "recent_matches": matches})
+
+        drawn_calls: list[tuple[tuple[float, float], str, object, object]] = []
+        orig_text = ImageDraw.ImageDraw.text
+
+        def _recording_text(self, xy, text, *args, **kwargs):
+            drawn_calls.append((xy, text, kwargs.get("fill"), kwargs.get("anchor")))
+            return orig_text(self, xy, text, *args, **kwargs)
+
+        with mock.patch.object(ImageDraw.ImageDraw, "text", _recording_text):
+            png = render_profile_card(data)
+
+        self.assertTrue(png.startswith(PNG_SIGNATURE))
+        self.assertGreater(len(png), 10_240)
+        with Image.open(io.BytesIO(png)) as img:
+            self.assertEqual(img.size, (CARD_WIDTH, CARD_HEIGHT))
+
+        texts = [text for _, text, _, _ in drawn_calls]
+        self.assertIn("RECENT MATCHES", texts)
+        self.assertNotIn("No recent matches", texts)
+        self.assertNotIn("ShouldNotAppear", texts)
+        self.assertFalse(any("None" in text for text in texts))
+
+        # Column header line aligns with each numeric column in muted style
+        heading_y = next(xy[1] for xy, text, _, _ in drawn_calls if text == "RECENT MATCHES")
+        header_entries = {
+            text: (xy[0], fill, anchor)
+            for xy, text, fill, anchor in drawn_calls
+            if xy[1] == heading_y
+        }
+        self.assertEqual(
+            set(header_entries),
+            {"RECENT MATCHES", "K/D/A", "SOULS", "TIME"},
+        )
+        self.assertEqual(header_entries["RECENT MATCHES"], (48, card_mod.COLOR_TEXT_MUTED, "lt"))
+        self.assertEqual(header_entries["K/D/A"], (528, card_mod.COLOR_TEXT_MUTED, "rt"))
+        self.assertEqual(header_entries["SOULS"], (690, card_mod.COLOR_TEXT_MUTED, "rt"))
+        self.assertEqual(
+            header_entries["TIME"],
+            (CARD_WIDTH - 72, card_mod.COLOR_TEXT_MUTED, "rt"),
+        )
+
+        # First row: win in green, K/D/A, formatted net worth, M:SS duration
+        self.assertIn("Seven", texts)
+        self.assertIn("12/1/9", texts)
+        self.assertIn("41,500", texts)
+        self.assertIn("31:05", texts)
+        seven_y = next(xy[1] for xy, text, _, _ in drawn_calls if text == "Seven")
+        seven_cols = {
+            text: xy[0]
+            for xy, text, _, _ in drawn_calls
+            if xy[1] == seven_y
+        }
+        self.assertEqual(seven_cols["12/1/9"], header_entries["K/D/A"][0])
+        self.assertEqual(seven_cols["41,500"], header_entries["SOULS"][0])
+        self.assertEqual(seven_cols["31:05"], header_entries["TIME"][0])
+        seven_outcome = next(
+            (text, fill)
+            for xy, text, fill, _ in drawn_calls
+            if xy[1] == seven_y and text in ("W", "L", "?", "-")
+        )
+        self.assertEqual(seven_outcome, ("W", card_mod.COLOR_POSITIVE))
+
+        # Second row: loss in red, H:MM:SS duration
+        self.assertIn("Infernus", texts)
+        self.assertIn("3/7/6", texts)
+        self.assertIn("28,000", texts)
+        self.assertIn("1:02:05", texts)
+        infernus_y = next(xy[1] for xy, text, _, _ in drawn_calls if text == "Infernus")
+        infernus_outcome = next(
+            (text, fill)
+            for xy, text, fill, _ in drawn_calls
+            if xy[1] == infernus_y and text in ("W", "L", "?", "-")
+        )
+        self.assertEqual(infernus_outcome, ("L", card_mod.COLOR_NEGATIVE))
+
+        # Third row: won=None draws grey ? (not a win), missing numbers draw ?
+        mo_y = next(xy[1] for xy, text, _, _ in drawn_calls if text == "Mo & Krill")
+        mo_row = [(xy[0], text, fill) for xy, text, fill, _ in drawn_calls if xy[1] == mo_y]
+        outcome_entry = next((text, fill) for x, text, fill in mo_row if x == 360)
+        self.assertIn(outcome_entry[0], ("?", "-"))
+        self.assertEqual(outcome_entry[1], card_mod.COLOR_TEXT_MUTED)
+        self.assertNotEqual(outcome_entry[1], card_mod.COLOR_POSITIVE)
+        mo_texts = [text for _, text, _ in mo_row]
+        self.assertIn("5/?/3", mo_texts)
+        self.assertGreaterEqual(mo_texts.count("?"), 2)
+
+        # Fourth row: missing hero draws "unknown", missing K/D/A draws "?/?/?", zero values render as 0 / 0:00
+        unknown_y = next(
+            xy[1] for xy, text, _, _ in drawn_calls if text == "unknown" and xy[1] > 1000
+        )
+        unknown_texts = [text for xy, text, _, _ in drawn_calls if xy[1] == unknown_y]
+        self.assertIn("?/?/?", unknown_texts)
+        self.assertIn("0", unknown_texts)
+        self.assertIn("0:00", unknown_texts)
+
+        # Fifth row keeps the 24px inner bottom margin inside the panel
+        haze_y = next(xy[1] for xy, text, _, _ in drawn_calls if text == "Haze")
+        self.assertGreater(haze_y, 1002)
+        self.assertEqual((CARD_HEIGHT - 24) - (haze_y + 28), 24)
+
+    def test_recent_match_portrait_draws_clipped_circle_with_name_to_right(self) -> None:
+        base = _full_fixture()
+        solid_red = _make_sample_png((64, 64), (220, 40, 40, 255))
+
+        transparent_img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        ImageDraw.Draw(transparent_img).ellipse((16, 16, 48, 48), fill=(40, 200, 90, 255))
+        transparent_buf = io.BytesIO()
+        transparent_img.save(transparent_buf, format="PNG")
+        transparent_png = transparent_buf.getvalue()
+
+        matches = (
+            RecentMatch("Seven", True, 12, 1, 9, 41_500, 1_865, hero_icon_png=solid_red),
+            RecentMatch("Infernus", False, 3, 7, 6, 28_000, 1_900, hero_icon_png=transparent_png),
+        )
+        data = ProfileCardData(**{**base.__dict__, "recent_matches": matches})
+
+        png, drawn = _capture_drawn_texts(data)
+
+        row0_icon_x = 68
+        row0_icon_y = 1036 + (56 - 36) // 2
+        row1_icon_y = 1036 + 66 + (56 - 36) // 2
+        surface_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE)
+        backing_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE_BORDER)
+
+        with Image.open(io.BytesIO(png)) as img:
+            # Row 0: opaque portrait fills circle center and is clipped outside the circle
+            self.assertEqual(img.getpixel((row0_icon_x + 18, row0_icon_y + 18)), (220, 40, 40))
+            self.assertEqual(img.getpixel((row0_icon_x, row0_icon_y)), surface_rgb)
+            # Row 1: transparent portrait pixels inside circle composite over circle backing, not black
+            self.assertEqual(img.getpixel((row0_icon_x + 18, row1_icon_y + 18)), (40, 200, 90))
+            self.assertEqual(img.getpixel((row0_icon_x + 18, row1_icon_y + 4)), backing_rgb)
+            self.assertEqual(img.getpixel((row0_icon_x, row1_icon_y)), surface_rgb)
+
+        seven_xy = next(xy for xy, text in drawn if text == "Seven")
+        self.assertGreater(seven_xy[0], row0_icon_x + 36)
+        self.assertEqual(seven_xy[0], 116)
+        self.assertEqual(seven_xy[1], 1036 + 28)
+
+        # W/L and numeric columns stay in place, and no fallback initial is drawn for portrait rows
+        row0_texts = [(xy[0], text) for xy, text in drawn if xy[1] == seven_xy[1]]
+        self.assertIn((360, "W"), row0_texts)
+        self.assertIn((528, "12/1/9"), row0_texts)
+        self.assertIn((690, "41,500"), row0_texts)
+        self.assertIn((CARD_WIDTH - 72, "31:05"), row0_texts)
+        self.assertNotIn((row0_icon_x + 18, "S"), row0_texts)
+
+    def test_recent_match_missing_or_corrupt_portrait_renders_muted_initial_circle(self) -> None:
+        base = _full_fixture()
+        missing_data = ProfileCardData(
+            **{
+                **base.__dict__,
+                "recent_matches": (
+                    RecentMatch("Infernus", False, 3, 7, 6, 28_000, 1_800, hero_icon_png=None),
+                    RecentMatch("", True, 1, 2, 3, 10_000, 900, hero_icon_png=None),
+                ),
+            }
+        )
+        corrupt_data = ProfileCardData(
+            **{
+                **base.__dict__,
+                "recent_matches": (
+                    RecentMatch("Infernus", False, 3, 7, 6, 28_000, 1_800, hero_icon_png=b"not-a-png"),
+                    RecentMatch("", True, 1, 2, 3, 10_000, 900, hero_icon_png=b"\x00\x01corrupt"),
+                ),
+            }
+        )
+
+        drawn_calls: list[tuple[tuple[float, float], str, object, object]] = []
+        orig_text = ImageDraw.ImageDraw.text
+
+        def _recording_text(self, xy, text, *args, **kwargs):
+            drawn_calls.append((xy, text, kwargs.get("fill"), kwargs.get("anchor")))
+            return orig_text(self, xy, text, *args, **kwargs)
+
+        with mock.patch.object(ImageDraw.ImageDraw, "text", _recording_text):
+            png_missing = render_profile_card(missing_data)
+        png_corrupt = render_profile_card(corrupt_data)
+
+        self.assertTrue(png_missing.startswith(PNG_SIGNATURE))
+        self.assertEqual(png_missing, png_corrupt)
+
+        icon_x = 68
+        row0_icon_y = 1036 + (56 - 36) // 2
+        row1_icon_y = 1036 + 66 + (56 - 36) // 2
+        surface_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE)
+        circle_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE_BORDER)
+
+        with Image.open(io.BytesIO(png_missing)) as img:
+            self.assertEqual(img.getpixel((icon_x, row0_icon_y)), surface_rgb)
+            self.assertEqual(img.getpixel((icon_x + 6, row0_icon_y + 18)), circle_rgb)
+
+        self.assertIn(
+            ((icon_x + 18, row0_icon_y + 18), "I", card_mod.COLOR_TEXT_MUTED, "mm"),
+            drawn_calls,
+        )
+        self.assertIn(
+            ((icon_x + 18, row1_icon_y + 18), "U", card_mod.COLOR_TEXT_MUTED, "mm"),
+            drawn_calls,
+        )
+
+    def test_empty_recent_matches_draws_heading_and_empty_row(self) -> None:
+        base = _full_fixture()
+        empty_data = ProfileCardData(**{**base.__dict__, "recent_matches": ()})
+        with_match = ProfileCardData(
+            **{
+                **base.__dict__,
+                "recent_matches": (RecentMatch("Seven", True, 10, 2, 5, 30_000, 1_800),),
+            }
+        )
+
+        png_empty, drawn_empty = _capture_drawn_texts(empty_data)
+        png_with_match = render_profile_card(with_match)
+
+        texts = [text for _, text in drawn_empty]
+        self.assertIn("RECENT MATCHES", texts)
+        self.assertIn("No recent matches", texts)
+        self.assertNotIn("K/D/A", texts)
+        self.assertNotIn("SOULS", texts)
+        self.assertNotIn("TIME", texts)
+        self.assertNotEqual(png_empty, png_with_match)
+
+    def test_matches_last_30d_renders_in_header_and_omits_when_none(self) -> None:
+        base = _full_fixture()
+        with_count = ProfileCardData(**{**base.__dict__, "matches_last_30d": 89})
+        with_one = ProfileCardData(**{**base.__dict__, "matches_last_30d": 1})
+        without_count = ProfileCardData(**{**base.__dict__, "matches_last_30d": None})
+
+        png_with, drawn_with = _capture_drawn_texts(with_count)
+        _, drawn_one = _capture_drawn_texts(with_one)
+        png_without, drawn_without = _capture_drawn_texts(without_count)
+
+        self.assertNotEqual(png_with, png_without)
+        with_texts = [text for _, text in drawn_with]
+        self.assertIn("89 matches in the last 30 days", with_texts)
+        season_y = next(xy[1] for xy, text in drawn_with if text == "Beta Season 2")
+        count_y = next(
+            xy[1] for xy, text in drawn_with if text == "89 matches in the last 30 days"
+        )
+        self.assertGreater(count_y, season_y)
+        self.assertLess(count_y, 272)
+
+        self.assertIn("1 match in the last 30 days", [text for _, text in drawn_one])
+        self.assertFalse(any("30 days" in text for _, text in drawn_without))
 
     def test_module_imports_and_renders_without_discord_aiohttp_or_asyncio(self) -> None:
         repo_root = str(Path(__file__).resolve().parent.parent)
