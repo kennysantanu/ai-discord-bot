@@ -20,7 +20,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
 CARD_WIDTH = 900
-CARD_HEIGHT = 1080
+CARD_HEIGHT = 1404
 MAX_IMAGE_DIMENSION = 4096
 MAX_IMAGE_PIXELS = 4_000_000
 
@@ -35,8 +35,6 @@ COLOR_TEXT_PRIMARY = "#F2F3F5"
 COLOR_TEXT_SECONDARY = "#D0D4DC"
 COLOR_TEXT_MUTED = "#949BA4"
 COLOR_GOLD = "#C8A44B"
-COLOR_BLURPLE = "#5865F2"
-COLOR_BLURPLE_LIGHT = "#7983F5"
 COLOR_TRACK = "#2A2D36"
 COLOR_POSITIVE = "#43B581"
 COLOR_NEGATIVE = "#ED4245"
@@ -63,6 +61,20 @@ _TIER_NAMES = {
 
 
 @dataclass(frozen=True)
+class RecentMatch:
+    """Validated summary of one recent Deadlock match for the profile card."""
+
+    hero_name: str = ""
+    won: bool | None = None
+    kills: int | None = None
+    deaths: int | None = None
+    assists: int | None = None
+    net_worth: int | None = None
+    duration_s: int | None = None
+    hero_icon_png: bytes | None = None
+
+
+@dataclass(frozen=True)
 class ProfileCardData:
     """Validated values needed to render a Deadlock profile card PNG."""
 
@@ -85,6 +97,8 @@ class ProfileCardData:
     street_brawl_losses: int | None = None
     chart_points: tuple[tuple[int, int], ...] = ()
     tier_labels: Mapping[int, str] = field(default_factory=lambda: MappingProxyType({}))
+    recent_matches: tuple[RecentMatch, ...] = ()
+    matches_last_30d: int | None = None
 
 
 def _is_int(value: Any) -> bool:
@@ -145,6 +159,16 @@ def _format_winrate(wins: int, losses: int) -> str:
     if total <= 0:
         return "N/A"
     return f"{(wins / total) * 100:.1f}%"
+
+
+def _format_duration(seconds: int | None) -> str:
+    if not (_is_int(seconds) and seconds >= 0):
+        return "?"
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
 
 
 def _badge_to_tier_index(badge: int) -> float:
@@ -263,6 +287,38 @@ def _draw_emblem(
     )
 
 
+def _draw_hero_portrait(
+    canvas: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    *,
+    portrait_png: bytes | None,
+    hero_name: str,
+    x: int,
+    y: int,
+    size: int,
+) -> None:
+    mask = _circle_mask(size)
+    portrait_img = _decode_image(portrait_png)
+    if portrait_img is not None:
+        fitted = ImageOps.fit(portrait_img, (size, size), method=Image.Resampling.LANCZOS)
+        backing = Image.new("RGBA", (size, size), COLOR_SURFACE_BORDER)
+        composited = Image.alpha_composite(backing, fitted)
+        canvas.paste(composited, (x, y), mask)
+        return
+
+    circle = Image.new("RGBA", (size, size), COLOR_SURFACE_BORDER)
+    canvas.paste(circle, (x, y), mask)
+    initial = next((ch.upper() for ch in hero_name if not ch.isspace()), "?")
+    font = _load_font("semibold", 16)
+    draw.text(
+        (x + size / 2, y + size / 2),
+        initial,
+        font=font,
+        fill=COLOR_TEXT_MUTED,
+        anchor="mm",
+    )
+
+
 def _draw_progress_bar(
     canvas: Image.Image,
     draw: ImageDraw.ImageDraw,
@@ -301,7 +357,7 @@ def _draw_progress_bar(
     fill_draw.rounded_rectangle(
         (0, 0, fill_width - 1, height - 1),
         radius=fill_radius,
-        fill=COLOR_BLURPLE,
+        fill=COLOR_GOLD,
     )
     fill_layer.putalpha(
         Image.composite(
@@ -440,35 +496,57 @@ def _draw_chart(
             py = _map_y(_badge_to_tier_index(badge))
             coords.append((px, py))
 
-    draw.line(coords, fill=COLOR_BLURPLE, width=3, joint="curve")
+    draw.line(coords, fill=COLOR_GOLD, width=3, joint="curve")
 
     marker_points = coords if len(coords) <= 40 else [coords[0], coords[-1]]
     for px, py in marker_points:
         r = 4
         draw.ellipse(
             (px - r, py - r, px + r, py + r),
-            fill=COLOR_BLURPLE_LIGHT,
+            fill=COLOR_GOLD,
             outline=COLOR_CHART_BG,
             width=1,
         )
 
-    left_label = _format_utc_short_date(min_t) or "Start"
-    right_label = _format_utc_short_date(max_t) or "Latest"
+    tick_specs: list[tuple[float, str, str]] = []
+    if max_t > min_t:
+        for tick_count in (5, 4, 3, 2):
+            candidates: list[tuple[float, str, str]] = []
+            for idx in range(tick_count):
+                frac = idx / (tick_count - 1)
+                tx = plot_x0 + frac * plot_w
+                if idx == 0:
+                    ts = min_t
+                    anchor = "lt"
+                elif idx == tick_count - 1:
+                    ts = max_t
+                    anchor = "rt"
+                else:
+                    ts = int(round(min_t + frac * (max_t - min_t)))
+                    anchor = "mt"
+                candidates.append((tx, _format_utc_short_date(ts), anchor))
+            labels = [label for _, label, _ in candidates]
+            if all(labels) and len(set(labels)) == tick_count:
+                tick_specs = candidates
+                break
 
-    draw.text(
-        (plot_x0, plot_y1 + 10),
-        left_label,
-        font=axis_font,
-        fill=COLOR_TEXT_MUTED,
-        anchor="lt",
-    )
-    draw.text(
-        (plot_x1, plot_y1 + 10),
-        right_label,
-        font=axis_font,
-        fill=COLOR_TEXT_MUTED,
-        anchor="rt",
-    )
+    if not tick_specs:
+        left_label = _format_utc_short_date(min_t) or "Start"
+        right_label = _format_utc_short_date(max_t) or "Latest"
+        tick_specs = [
+            (plot_x0, left_label, "lt"),
+            (plot_x1, right_label, "rt"),
+        ]
+
+    for tx, label, anchor in tick_specs:
+        draw.line([(tx, plot_y1), (tx, plot_y1 + 5)], fill=COLOR_TEXT_MUTED, width=1)
+        draw.text(
+            (tx, plot_y1 + 10),
+            label,
+            font=axis_font,
+            fill=COLOR_TEXT_MUTED,
+            anchor=anchor,
+        )
 
 
 def render_profile_card(
@@ -494,10 +572,12 @@ def render_profile_card(
     font_rank = _load_font("semibold", 28)
     font_stat_value = _load_font("semibold", 30)
     font_mode_name = _load_font("semibold", 26)
+    font_match_hero = _load_font("semibold", 22)
     font_season = _load_font("regular", 24)
     font_xp = _load_font("regular", 24)
     font_mode_value = _load_font("regular", 24)
     font_account = _load_font("regular", 22)
+    font_match_value = _load_font("regular", 22)
     font_label = _load_font("regular", 18)
 
     # Resolve header strings safely (never "None")
@@ -567,6 +647,18 @@ def render_profile_card(
 
     season_fitted = _truncate_text(draw, season_text, font_season, text_max_w)
     draw.text((text_x, 148), season_fitted, font=font_season, fill=COLOR_TEXT_MUTED, anchor="lt")
+
+    if _is_int(data.matches_last_30d) and data.matches_last_30d >= 0:
+        noun = "match" if data.matches_last_30d == 1 else "matches"
+        matches_30d_text = f"{data.matches_last_30d:,} {noun} in the last 30 days"
+        matches_30d_fitted = _truncate_text(draw, matches_30d_text, font_account, text_max_w)
+        draw.text(
+            (text_x, 184),
+            matches_30d_fitted,
+            font=font_account,
+            fill=COLOR_TEXT_MUTED,
+            anchor="lt",
+        )
 
     # Three stat blocks in a row
     block_y = 272
@@ -756,6 +848,146 @@ def render_profile_card(
             fill=COLOR_TEXT_SECONDARY,
             anchor="rm",
         )
+
+    # Recent matches section
+    recent_heading_y = 1002
+    draw.text(
+        (48, recent_heading_y),
+        "RECENT MATCHES",
+        font=font_label,
+        fill=COLOR_TEXT_MUTED,
+        anchor="lt",
+    )
+
+    match_row_y0 = 1036
+    match_row_h = 56
+    match_row_gap = 10
+    match_row_stride = match_row_h + match_row_gap
+    recent_rows = tuple(data.recent_matches[:5])
+
+    if not recent_rows:
+        draw.rounded_rectangle(
+            (48, match_row_y0, CARD_WIDTH - 48, match_row_y0 + match_row_h),
+            radius=12,
+            fill=COLOR_SURFACE,
+            outline=COLOR_SURFACE_BORDER,
+            width=1,
+        )
+        draw.text(
+            (72, match_row_y0 + match_row_h / 2),
+            "No recent matches",
+            font=font_match_value,
+            fill=COLOR_TEXT_MUTED,
+            anchor="lm",
+        )
+    else:
+        for col_x, col_label in (
+            (528, "K/D/A"),
+            (690, "SOULS"),
+            (CARD_WIDTH - 72, "TIME"),
+        ):
+            draw.text(
+                (col_x, recent_heading_y),
+                col_label,
+                font=font_label,
+                fill=COLOR_TEXT_MUTED,
+                anchor="rt",
+            )
+        for idx, match in enumerate(recent_rows):
+            ry = match_row_y0 + idx * match_row_stride
+            cy = ry + match_row_h / 2
+            draw.rounded_rectangle(
+                (48, ry, CARD_WIDTH - 48, ry + match_row_h),
+                radius=12,
+                fill=COLOR_SURFACE,
+                outline=COLOR_SURFACE_BORDER,
+                width=1,
+            )
+
+            cleaned_hero = _clean_single_line(match.hero_name)
+            hero_text = cleaned_hero if cleaned_hero else "unknown"
+            portrait_size = 36
+            portrait_x = 68
+            portrait_y = ry + (match_row_h - portrait_size) // 2
+            _draw_hero_portrait(
+                canvas,
+                draw,
+                portrait_png=match.hero_icon_png,
+                hero_name=hero_text,
+                x=portrait_x,
+                y=portrait_y,
+                size=portrait_size,
+            )
+            hero_fitted = _truncate_text(draw, hero_text, font_match_hero, 206)
+            draw.text(
+                (116, cy),
+                hero_fitted,
+                font=font_match_hero,
+                fill=COLOR_TEXT_PRIMARY,
+                anchor="lm",
+            )
+
+            if match.won is True:
+                outcome_text = "W"
+                outcome_color = COLOR_POSITIVE
+            elif match.won is False:
+                outcome_text = "L"
+                outcome_color = COLOR_NEGATIVE
+            else:
+                outcome_text = "?"
+                outcome_color = COLOR_TEXT_MUTED
+            draw.text(
+                (360, cy),
+                outcome_text,
+                font=font_match_hero,
+                fill=outcome_color,
+                anchor="mm",
+            )
+
+            k_text = str(match.kills) if _is_int(match.kills) and match.kills >= 0 else "?"
+            d_text = str(match.deaths) if _is_int(match.deaths) and match.deaths >= 0 else "?"
+            a_text = str(match.assists) if _is_int(match.assists) and match.assists >= 0 else "?"
+            kda_fitted = _truncate_text(
+                draw,
+                f"{k_text}/{d_text}/{a_text}",
+                font_match_value,
+                135,
+            )
+            draw.text(
+                (528, cy),
+                kda_fitted,
+                font=font_match_value,
+                fill=COLOR_TEXT_SECONDARY,
+                anchor="rm",
+            )
+
+            nw_text = (
+                f"{match.net_worth:,}"
+                if _is_int(match.net_worth) and match.net_worth >= 0
+                else "?"
+            )
+            nw_fitted = _truncate_text(draw, nw_text, font_match_value, 135)
+            draw.text(
+                (690, cy),
+                nw_fitted,
+                font=font_match_value,
+                fill=COLOR_TEXT_SECONDARY,
+                anchor="rm",
+            )
+
+            dur_fitted = _truncate_text(
+                draw,
+                _format_duration(match.duration_s),
+                font_match_value,
+                110,
+            )
+            draw.text(
+                (CARD_WIDTH - 72, cy),
+                dur_fitted,
+                font=font_match_value,
+                fill=COLOR_TEXT_SECONDARY,
+                anchor="rm",
+            )
 
     out = io.BytesIO()
     canvas.convert("RGB").save(out, format="PNG", optimize=True)

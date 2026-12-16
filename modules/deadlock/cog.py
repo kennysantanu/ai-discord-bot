@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, is_dataclass, replace
 import datetime
 import difflib
 import email.utils
@@ -25,7 +25,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from modules.deadlock.card import ProfileCardData, render_profile_card
+from modules.deadlock.card import ProfileCardData, RecentMatch, render_profile_card
 
 logger = logging.getLogger(__name__)
 
@@ -455,6 +455,16 @@ def rank_image_url(
     return _allowed_image_url(images.get(key), _RANK_IMAGE_HOSTS) or _allowed_image_url(
         images.get("large"), _RANK_IMAGE_HOSTS
     )
+
+
+def hero_icon_url(hero: Any) -> str | None:
+    """Return the validated small hero portrait URL from a heroes asset entry, if any."""
+    if not isinstance(hero, dict):
+        return None
+    images = hero.get("images")
+    if not isinstance(images, dict):
+        return None
+    return _allowed_image_url(images.get("icon_image_small"), _RANK_IMAGE_HOSTS)
 
 
 def _clamp_embed(embed: discord.Embed, *, description_suffix: str = "...") -> discord.Embed:
@@ -927,6 +937,13 @@ def _validate_image_fetch_url(
 
 
 def _normalize_digest_value(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            f.name: _normalize_digest_value(getattr(value, f.name))
+            for f in fields(value)
+        }
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {"__bytes_sha256__": hashlib.sha256(bytes(value)).hexdigest()}
     if isinstance(value, Mapping):
         return [
             [_normalize_digest_value(k), _normalize_digest_value(v)]
@@ -945,6 +962,8 @@ def _profile_card_input_digest(
     *,
     avatar_url: str | None,
     emblem_url: str | None,
+    recent_hero_ids: Sequence[int | None] = (),
+    recent_hero_icon_urls: Sequence[str | None] = (),
 ) -> str:
     payload = {
         "card_data": {
@@ -953,6 +972,8 @@ def _profile_card_input_digest(
         },
         "avatar_url": avatar_url,
         "emblem_url": emblem_url,
+        "recent_hero_ids": _normalize_digest_value(tuple(recent_hero_ids)),
+        "recent_hero_icon_urls": _normalize_digest_value(tuple(recent_hero_icon_urls)),
     }
     encoded = json.dumps(
         payload,
@@ -1327,11 +1348,29 @@ class Deadlock(commands.Cog):
         card_data: ProfileCardData,
         avatar_url: str | None,
         emblem_url: str | None,
+        recent_hero_ids: Sequence[int | None] = (),
+        recent_hero_icon_urls: Sequence[str | None] = (),
     ) -> bytes:
+        row_icon_urls: list[str | None] = []
+        for idx, match in enumerate(card_data.recent_matches[:5]):
+            if match.hero_icon_png is not None:
+                row_icon_urls.append(None)
+            elif idx < len(recent_hero_icon_urls):
+                row_icon_urls.append(
+                    _validate_image_fetch_url(
+                        recent_hero_icon_urls[idx],
+                        allowed_hosts=_RANK_IMAGE_HOSTS,
+                    )
+                )
+            else:
+                row_icon_urls.append(None)
+
         digest = _profile_card_input_digest(
             card_data,
             avatar_url=avatar_url,
             emblem_url=emblem_url,
+            recent_hero_ids=tuple(recent_hero_ids[:5]),
+            recent_hero_icon_urls=tuple(row_icon_urls),
         )
         cache_key = (account_id, season_id, digest)
 
@@ -1348,13 +1387,51 @@ class Deadlock(commands.Cog):
             if task is None or task.done():
                 async def _render_once() -> bytes:
                     try:
-                        avatar_bytes, emblem_bytes = await asyncio.gather(
+                        unique_icon_urls = list(
+                            dict.fromkeys(url for url in row_icon_urls if url is not None)
+                        )
+                        fetched = await asyncio.gather(
                             self._fetch_image_bytes(avatar_url, allow_steam_avatar=True),
                             self._fetch_image_bytes(emblem_url, allowed_hosts=_RANK_IMAGE_HOSTS),
+                            *(
+                                self._fetch_image_bytes(url, allowed_hosts=_RANK_IMAGE_HOSTS)
+                                for url in unique_icon_urls
+                            ),
+                            return_exceptions=True,
                         )
+                        for result in fetched:
+                            if isinstance(result, BaseException) and not isinstance(result, Exception):
+                                raise result
+                        avatar_bytes = fetched[0] if isinstance(fetched[0], bytes) else None
+                        emblem_bytes = fetched[1] if isinstance(fetched[1], bytes) else None
+                        icon_bytes_by_url = {
+                            url: (result if isinstance(result, bytes) else None)
+                            for url, result in zip(unique_icon_urls, fetched[2:])
+                        }
+
+                        if any(icon_bytes_by_url.values()):
+                            updated_matches = tuple(
+                                replace(
+                                    match,
+                                    hero_icon_png=(
+                                        match.hero_icon_png
+                                        if match.hero_icon_png is not None
+                                        else (
+                                            icon_bytes_by_url.get(row_icon_urls[idx])
+                                            if idx < len(row_icon_urls) and row_icon_urls[idx] is not None
+                                            else None
+                                        )
+                                    ),
+                                )
+                                for idx, match in enumerate(card_data.recent_matches)
+                            )
+                            render_data = replace(card_data, recent_matches=updated_matches)
+                        else:
+                            render_data = card_data
+
                         png = await asyncio.to_thread(
                             render_profile_card,
-                            card_data,
+                            render_data,
                             avatar_png=avatar_bytes,
                             emblem_png=emblem_bytes,
                         )
@@ -1371,8 +1448,15 @@ class Deadlock(commands.Cog):
                             and _validate_image_fetch_url(emblem_url, allowed_hosts=_RANK_IMAGE_HOSTS) is not None
                             and emblem_bytes is None
                         )
+                        hero_icon_download_failed = has_image_session and any(
+                            icon_bytes_by_url.get(url) is None for url in unique_icon_urls
+                        )
 
-                        if not (avatar_download_failed or emblem_download_failed):
+                        if not (
+                            avatar_download_failed
+                            or emblem_download_failed
+                            or hero_icon_download_failed
+                        ):
                             async with _profile_card_cache_lock:
                                 expires_at = time.monotonic() + CACHE_TTL_PROFILE_CARD_S
                                 _profile_card_cache[cache_key] = (expires_at, png)
@@ -1420,7 +1504,6 @@ class Deadlock(commands.Cog):
             )
             return
 
-        embed.set_image(url=None)
         try:
             await interaction.edit_original_response(
                 embed=embed,
@@ -1624,6 +1707,12 @@ class Deadlock(commands.Cog):
             and not isinstance(h.get("id"), bool)
             and isinstance(h.get("name"), str)
         }
+        hero_icons_by_id: dict[int, str] = {}
+        for h in heroes_list:
+            if isinstance(h, dict) and _is_int(h.get("id")):
+                icon_url = hero_icon_url(h)
+                if icon_url is not None:
+                    hero_icons_by_id[h["id"]] = icon_url
 
         badge = rank_data.get("badge") if isinstance(rank_data, dict) else None
         badge_image: str | None = None
@@ -1789,6 +1878,40 @@ class Deadlock(commands.Cog):
                 if cleaned_tier_name:
                     card_tier_labels[rank_tier] = cleaned_tier_name
 
+        card_recent_matches: list[RecentMatch] = []
+        recent_hero_ids: list[int | None] = []
+        recent_hero_icon_urls: list[str | None] = []
+        for row in recent_rows:
+            hero_id = row.get("hero_id")
+            valid_hero_id = hero_id if _is_int(hero_id) else None
+            recent_hero_ids.append(valid_hero_id)
+            recent_hero_icon_urls.append(
+                hero_icons_by_id.get(valid_hero_id) if valid_hero_id is not None else None
+            )
+            raw_card_hero = hero_names_by_id.get(
+                hero_id,
+                f"Hero #{hero_id}" if _is_int(hero_id) else None,
+            )
+            card_hero_name = _plain_author_name(raw_card_hero) or "unknown"
+            outcome = _format_match_outcome(row)
+            won: bool | None = True if outcome == "W" else (False if outcome == "L" else None)
+            kills = row.get("player_kills")
+            deaths = row.get("player_deaths")
+            assists = row.get("player_assists")
+            net_worth = row.get("net_worth")
+            duration_s = row.get("match_duration_s")
+            card_recent_matches.append(
+                RecentMatch(
+                    hero_name=card_hero_name,
+                    won=won,
+                    kills=kills if _is_int(kills) and kills >= 0 else None,
+                    deaths=deaths if _is_int(deaths) and deaths >= 0 else None,
+                    assists=assists if _is_int(assists) and assists >= 0 else None,
+                    net_worth=net_worth if _is_int(net_worth) and net_worth >= 0 else None,
+                    duration_s=duration_s if _is_int(duration_s) and duration_s >= 0 else None,
+                )
+            )
+
         card_data = ProfileCardData(
             player_name=author_name,
             account_id=account_id,
@@ -1809,6 +1932,10 @@ class Deadlock(commands.Cog):
             street_brawl_losses=history_stats.street_brawl[1],
             chart_points=history_stats.chart_points,
             tier_labels=MappingProxyType(card_tier_labels),
+            recent_matches=tuple(card_recent_matches),
+            matches_last_30d=(
+                matches_30d if _is_int(matches_30d) and matches_30d >= 0 else None
+            ),
         )
 
         card_png: bytes | None = None
@@ -1819,6 +1946,8 @@ class Deadlock(commands.Cog):
                 card_data=card_data,
                 avatar_url=avatar_url,
                 emblem_url=badge_image,
+                recent_hero_ids=tuple(recent_hero_ids),
+                recent_hero_icon_urls=tuple(recent_hero_icon_urls),
             )
         except Exception as exc:
             logger.warning(
@@ -1828,10 +1957,8 @@ class Deadlock(commands.Cog):
             )
 
         if card_png:
-            embed.set_image(url="attachment://profile.png")
             try:
                 await interaction.followup.send(
-                    embed=embed,
                     file=discord.File(io.BytesIO(card_png), filename="profile.png"),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
@@ -1850,7 +1977,6 @@ class Deadlock(commands.Cog):
                     account_id,
                     type(exc).__name__,
                 )
-                embed.set_image(url=None)
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
                 logger.warning(
                     "deadlock_profile_card_upload_failed account_id=%s error_class=%s",
