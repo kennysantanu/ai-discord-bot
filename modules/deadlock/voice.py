@@ -158,15 +158,11 @@ def parse_voice_search(search: str | None) -> tuple[str, ...] | None:
     """Parse and normalise voice search words, rejecting more than MAX_VOICE_SEARCH_WORDS words.
 
     Returns None when search is empty or whitespace (pick any clip), an empty tuple when
-    search has only punctuation, or a tuple of 1..MAX_VOICE_SEARCH_WORDS normalised terms.
+    search has only punctuation, or a tuple of 1..MAX_VOICE_SEARCH_WORDS normalised words.
     """
     if not isinstance(search, str) or not search.strip():
         return None
-    words = [
-        norm
-        for raw_word in search.split()
-        if (norm := normalize_search_text(raw_word))
-    ]
+    words = normalize_search_text(search).split()
     if len(words) > MAX_VOICE_SEARCH_WORDS:
         raise TooManySearchWordsError(
             f"Search is limited to {MAX_VOICE_SEARCH_WORDS} words."
@@ -183,8 +179,8 @@ def pick_voice_clip(
 
     Multi-word search is case-, apostrophe-, and punctuation-insensitive and
     order-insensitive, limited to MAX_VOICE_SEARCH_WORDS words (raising
-    TooManySearchWordsError when exceeded). Every word must appear in the clip's
-    normalised transcript text or normalised clip name.
+    TooManySearchWordsError when exceeded). Every word must match a whole word
+    in the clip's normalised transcript text or normalised clip name.
     """
     words = parse_voice_search(search)
     if not clips:
@@ -198,9 +194,9 @@ def pick_voice_clip(
     matches: list[tuple[str, str, str | None]] = []
     for clip_name, url in clips:
         text = lookup_transcript(transcripts, clip_name)
-        name_norm = normalize_search_text(clip_name)
-        text_norm = normalize_search_text(text) if text is not None else ""
-        if all(word in text_norm or word in name_norm for word in words):
+        name_words = set(normalize_search_text(clip_name).split())
+        text_words = set(normalize_search_text(text).split()) if text is not None else set()
+        if all(word in text_words or word in name_words for word in words):
             matches.append((clip_name, url, text))
 
     if not matches:
@@ -240,7 +236,7 @@ def voice_caption(
     if isinstance(text, str):
         clean_text = " ".join(text.split()).translate(_INNER_QUOTE_TABLE)
         if clean_text:
-            return f'{clean_hero}: "{clean_text}"'
+            return f'"{clean_text}" - {clean_hero}'
     clean_clip = " ".join(clip_name.split())
     return f"{clean_hero} · {clean_clip}"
 

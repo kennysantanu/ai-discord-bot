@@ -737,7 +737,7 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         sent = interaction.followup.calls[0]
         self.assertEqual(
             sent["content"],
-            'Haze: "They took out Abrams!"\n'
+            '"They took out Abrams!" - Haze\n'
             "Replay: /dl voice clip:`haze_ally_abrams_killed_in_lane_01`",
         )
         self.assertEqual(sent["file"].filename, "haze_ally_abrams_killed_in_lane_01.mp3")
@@ -789,7 +789,7 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(image_session.calls[0][0], HAZE_ABRAMS_URL)
         self.assertEqual(
             first.followup.calls[0]["content"],
-            'Haze: "They took out Abrams!"\n'
+            '"They took out Abrams!" - Haze\n'
             "Replay: /dl voice clip:`haze_ally_abrams_killed_in_lane_01`",
         )
 
@@ -864,7 +864,7 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         content = interaction.followup.calls[0]["content"]
         self.assertEqual(
             content,
-            'Haze: "\\*Watch out\\* \'Abrams\' @\u200beveryone!"\n'
+            '"\\*Watch out\\* \'Abrams\' @\u200beveryone!" - Haze\n'
             "Replay: /dl voice clip:`haze_ally_abrams_killed_in_lane_01`",
         )
 
@@ -907,8 +907,8 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         content = interaction.followup.calls[0]["content"]
         self.assertLessEqual(len(content), MESSAGE_CONTENT_LIMIT)
         caption_line, replay_line = content.splitlines()
-        self.assertTrue(caption_line.startswith('Haze: "'))
-        self.assertTrue(caption_line.endswith('..."'))
+        self.assertTrue(caption_line.startswith('"'))
+        self.assertTrue(caption_line.endswith('..." - Haze'))
         self.assertEqual(
             replay_line,
             "Replay: /dl voice clip:`haze_ally_abrams_killed_in_lane_01`",

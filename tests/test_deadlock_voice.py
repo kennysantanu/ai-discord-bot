@@ -235,7 +235,7 @@ class PickVoiceClipTests(unittest.TestCase):
         ("haze_ping_missing_02", HAZE_PING_URL),
     )
 
-    def test_case_insensitive_substring_picks_randomly_among_matches(self) -> None:
+    def test_case_insensitive_whole_word_picks_randomly_among_matches(self) -> None:
         self.assertEqual(
             pick_voice_clip(self.CLIPS, "EFFORT"),
             ("haze_effort_dash_01", HAZE_DASH_URL, None),
@@ -258,6 +258,28 @@ class PickVoiceClipTests(unittest.TestCase):
 
         self.assertEqual(seen_pools, [expected_matches])
         self.assertEqual(picked, expected_matches[-1])
+
+    def test_whole_word_matching_rejects_substrings(self) -> None:
+        clips = (
+            ("haze_know_01", HAZE_ALLY_URL),
+            ("haze_in_lane_02", HAZE_PING_URL),
+        )
+        transcripts = {
+            "haze_know_01": "You know how this ends.",
+            "haze_in_lane_02": "Get in position!",
+        }
+        self.assertIsNone(pick_voice_clip(clips, "no", transcripts))
+        self.assertIsNone(pick_voice_clip(clips, "i", transcripts))
+        self.assertEqual(
+            pick_voice_clip(clips, "know", transcripts),
+            ("haze_know_01", HAZE_ALLY_URL, "You know how this ends."),
+        )
+        self.assertIsNone(pick_voice_clip(self.CLIPS, "eff"))
+        self.assertIsNone(pick_voice_clip(self.CLIPS, "arr"))
+        self.assertEqual(
+            pick_voice_clip(clips, "lane position", transcripts),
+            ("haze_in_lane_02", HAZE_PING_URL, "Get in position!"),
+        )
 
     def test_multi_word_search_matches_transcript_text_order_and_case_insensitively(self) -> None:
         transcripts = {
@@ -400,15 +422,15 @@ class VoiceCaptionAndReplayTests(unittest.TestCase):
     def test_formats_single_line_quoted_caption_with_text(self) -> None:
         self.assertEqual(
             voice_caption("Haze", "haze_ally_abrams_killed_in_lane_01", "They took out Abrams!"),
-            'Haze: "They took out Abrams!"',
+            '"They took out Abrams!" - Haze',
         )
         self.assertEqual(
             voice_caption("Holliday", "astro_kill_01", '"Time Thief,"\n  please.'),
-            'Holliday: "\'Time Thief,\' please."',
+            '"\'Time Thief,\' please." - Holliday',
         )
         self.assertEqual(
             voice_caption("Nurse", "nurse_01", "Your \u201csubjects\u201d failed."),
-            'Nurse: "Your \'subjects\' failed."',
+            '"Your \'subjects\' failed." - Nurse',
         )
 
     def test_formats_replay_hint(self) -> None:
