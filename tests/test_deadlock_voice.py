@@ -11,7 +11,6 @@ import unittest
 from unittest import mock
 
 from modules.deadlock.voice import (
-    MAX_REPLAY_CLIP_LEN,
     MAX_VOICE_SEARCH_WORDS,
     VOICE_TRANSCRIPTS_PATH,
     TooManySearchWordsError,
@@ -23,7 +22,6 @@ from modules.deadlock.voice import (
     normalize_search_text,
     parse_voice_search,
     pick_voice_clip,
-    replay_hint,
     voice_caption,
 )
 
@@ -404,7 +402,7 @@ class FindClipTests(unittest.TestCase):
         self.assertIsNone(find_clip(index, "missing_clip"))
 
 
-class VoiceCaptionAndReplayTests(unittest.TestCase):
+class VoiceCaptionTests(unittest.TestCase):
     def test_formats_single_line_caption_without_text(self) -> None:
         self.assertEqual(
             voice_caption("Haze", "haze_effort_dash_01"),
@@ -431,22 +429,6 @@ class VoiceCaptionAndReplayTests(unittest.TestCase):
         self.assertEqual(
             voice_caption("Nurse", "nurse_01", "Your \u201csubjects\u201d failed."),
             '"Your \'subjects\' failed." - Nurse',
-        )
-
-    def test_formats_replay_hint(self) -> None:
-        self.assertEqual(MAX_REPLAY_CLIP_LEN, 120)
-        self.assertEqual(
-            replay_hint("haze_effort_dash_01"),
-            "Replay: /dl voice clip:`haze_effort_dash_01`",
-        )
-        self.assertEqual(
-            replay_hint("*bold* `ticks`"),
-            "Replay: /dl voice clip:`*bold* ticks`",
-        )
-        long_clip = "a" * 150
-        self.assertEqual(
-            replay_hint(long_clip),
-            f"Replay: /dl voice clip:`{'a' * 120}`",
         )
 
 
