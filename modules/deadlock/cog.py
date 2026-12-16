@@ -38,7 +38,6 @@ from modules.deadlock.voice import (
     lookup_transcript,
     parse_voice_search,
     pick_voice_clip,
-    replay_hint,
     voice_caption,
 )
 
@@ -2443,10 +2442,7 @@ class Deadlock(commands.Cog):
             if isinstance(clip_text, str) and clip_text.strip()
             else None
         )
-        replay = replay_hint(clip_name)
-        max_caption_len = MESSAGE_CONTENT_LIMIT - len(replay) - 1
-        caption = _truncate(voice_caption(safe_hero, safe_clip, safe_text), max_caption_len)
-        content = f"{caption}\n{replay}"
+        content = _truncate(voice_caption(safe_hero, safe_clip, safe_text), MESSAGE_CONTENT_LIMIT)
         safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", clip_name)[:120].strip("._") or "voice"
         await interaction.followup.send(
             content=content,

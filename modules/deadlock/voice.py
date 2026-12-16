@@ -13,7 +13,6 @@ import zlib
 
 VOICE_TRANSCRIPTS_PATH = Path(__file__).resolve().parent / "assets" / "voice_transcripts.json.gz"
 MAX_VOICE_SEARCH_WORDS = 5
-MAX_REPLAY_CLIP_LEN = 120
 _INNER_QUOTE_TABLE = str.maketrans({'"': "'", "\u201c": "'", "\u201d": "'"})
 _APOSTROPHE_TABLE = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'"})
 _SEARCH_PUNCT_SPACE_RE = re.compile(r"[\W_]+")
@@ -238,9 +237,3 @@ def voice_caption(
             clean_hero = " ".join(hero_name.split())
             return f'"{clean_text}" - {clean_hero}'
     return " ".join(clip_name.split())
-
-
-def replay_hint(clip_name: str) -> str:
-    """Format the replay command hint line for a voice clip."""
-    clean_clip = " ".join(clip_name.split()).replace("`", "")[:MAX_REPLAY_CLIP_LEN]
-    return f"Replay: /dl voice clip:`{clean_clip}`"

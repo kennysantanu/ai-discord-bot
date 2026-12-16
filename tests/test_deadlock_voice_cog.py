@@ -185,10 +185,9 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(interaction.followup.calls), 1)
         sent = interaction.followup.calls[0]
-        self.assertEqual(
-            sent["content"],
-            "haze\\_effort\\_dash\\_01\nReplay: /dl voice clip:`haze_effort_dash_01`",
-        )
+        self.assertEqual(sent["content"], "haze\\_effort\\_dash\\_01")
+        self.assertEqual(len(sent["content"].splitlines()), 1)
+        self.assertNotIn("Replay:", sent["content"])
         allowed = sent["allowed_mentions"]
         self.assertIsInstance(allowed, discord.AllowedMentions)
         self.assertEqual(allowed.to_dict(), discord.AllowedMentions.none().to_dict())
@@ -207,10 +206,7 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(interaction.followup.calls), 1)
         sent = interaction.followup.calls[0]
-        self.assertEqual(
-            sent["content"],
-            "inferno\\_kill\\_01\nReplay: /dl voice clip:`inferno_kill_01`",
-        )
+        self.assertEqual(sent["content"], "inferno\\_kill\\_01")
         self.assertEqual(sent["file"].filename, "inferno_kill_01.mp3")
         self.assertEqual(image_session.calls[0][0], INFERNUS_LINE_URL)
 
@@ -291,19 +287,13 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         second = _FakeInteraction()
         await cog.voice.callback(cog, second, "Haze", "dash")
         self.assertEqual(attempts, 2)
-        self.assertEqual(
-            second.followup.calls[0]["content"],
-            "haze\\_effort\\_dash\\_01\nReplay: /dl voice clip:`haze_effort_dash_01`",
-        )
+        self.assertEqual(second.followup.calls[0]["content"], "haze\\_effort\\_dash\\_01")
         self.assertIsNotNone(cog._voice_index)
 
         third = _FakeInteraction()
         await cog.voice.callback(cog, third, "Haze", "ally")
         self.assertEqual(attempts, 2)
-        self.assertEqual(
-            third.followup.calls[0]["content"],
-            "haze\\_ally\\_arrives\\_01\nReplay: /dl voice clip:`haze_ally_arrives_01`",
-        )
+        self.assertEqual(third.followup.calls[0]["content"], "haze\\_ally\\_arrives\\_01")
 
     async def test_empty_voice_index_is_not_cached_and_second_call_refetches(self) -> None:
         mp3_bytes = b"ID3retry"
@@ -336,10 +326,7 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         await cog.voice.callback(cog, second, "Haze", "dash")
         self.assertEqual(attempts, 2)
         self.assertIsNotNone(cog._voice_index)
-        self.assertEqual(
-            second.followup.calls[0]["content"],
-            "haze\\_effort\\_dash\\_01\nReplay: /dl voice clip:`haze_effort_dash_01`",
-        )
+        self.assertEqual(second.followup.calls[0]["content"], "haze\\_effort\\_dash\\_01")
 
     async def test_heroes_without_class_name_raises_retryable_and_is_not_cached(self) -> None:
         cog, _ = _make_cog(heroes=[{"id": 1, "name": "Haze"}])
@@ -382,14 +369,8 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(t1, t2)
 
         self.assertEqual(fetch_count, 1)
-        self.assertEqual(
-            i1.followup.calls[0]["content"],
-            "haze\\_effort\\_dash\\_01\nReplay: /dl voice clip:`haze_effort_dash_01`",
-        )
-        self.assertEqual(
-            i2.followup.calls[0]["content"],
-            "inferno\\_kill\\_01\nReplay: /dl voice clip:`inferno_kill_01`",
-        )
+        self.assertEqual(i1.followup.calls[0]["content"], "haze\\_effort\\_dash\\_01")
+        self.assertEqual(i2.followup.calls[0]["content"], "inferno\\_kill\\_01")
 
     async def test_concurrent_first_calls_share_failed_fetch_then_next_call_retries(self) -> None:
         mp3_bytes = b"ID3recover"
@@ -435,10 +416,7 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         await cog.voice.callback(cog, i3, "Haze", "dash")
         self.assertEqual(fetch_count, 2)
         self.assertIsNotNone(cog._voice_index)
-        self.assertEqual(
-            i3.followup.calls[0]["content"],
-            "haze\\_effort\\_dash\\_01\nReplay: /dl voice clip:`haze_effort_dash_01`",
-        )
+        self.assertEqual(i3.followup.calls[0]["content"], "haze\\_effort\\_dash\\_01")
 
     async def test_caption_escapes_markdown_asterisks_and_bracket_links(self) -> None:
         clip = "*bold* [click](https://evil.example)"
@@ -450,17 +428,14 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         await cog.voice.callback(cog, interaction, "Haze", "bold")
 
         content = interaction.followup.calls[0]["content"]
-        caption_line, replay_line = content.splitlines()
+        self.assertEqual(len(content.splitlines()), 1)
         self.assertEqual(
-            caption_line,
+            content,
             "\\*bold\\* \\[click](https://evil.example)",
         )
-        self.assertNotIn("*bold*", caption_line)
-        self.assertNotIn("[click](https://evil.example)", caption_line.replace("\\[", ""))
-        self.assertEqual(
-            replay_line,
-            "Replay: /dl voice clip:`*bold* [click](https://evil.example)`",
-        )
+        self.assertNotIn("*bold*", content)
+        self.assertNotIn("[click](https://evil.example)", content.replace("\\[", ""))
+        self.assertNotIn("Replay:", content)
 
     async def test_caption_caps_very_long_clip_name_within_discord_limit(self) -> None:
         long_clip = ("haze*" * 700) + "_end"
@@ -473,10 +448,10 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
 
         content = interaction.followup.calls[0]["content"]
         self.assertLessEqual(len(content), MESSAGE_CONTENT_LIMIT)
-        caption_line, replay_line = content.splitlines()
-        self.assertTrue(caption_line.startswith("haze\\*"))
-        self.assertTrue(caption_line.endswith("..."))
-        self.assertEqual(replay_line, f"Replay: /dl voice clip:`{long_clip[:120]}`")
+        self.assertEqual(len(content.splitlines()), 1)
+        self.assertTrue(content.startswith("haze\\*"))
+        self.assertTrue(content.endswith("..."))
+        self.assertNotIn("Replay:", content)
 
     async def test_attachment_filename_cleans_disallowed_characters(self) -> None:
         dirty_clip = "../emote/haze kill: 01?!"
@@ -708,7 +683,7 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/dl voice <hero> <words>", msg)
         self.assertIn("/dl voice clip:<name>", msg)
 
-    async def test_multi_word_transcript_search_and_quoted_caption_with_replay_line(self) -> None:
+    async def test_multi_word_transcript_search_and_single_line_quoted_caption(self) -> None:
         sounds = {
             "vo": {
                 "haze": {
@@ -735,11 +710,9 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(image_session.calls[0][0], HAZE_ABRAMS_URL)
         sent = interaction.followup.calls[0]
-        self.assertEqual(
-            sent["content"],
-            '"They took out Abrams!" - Haze\n'
-            "Replay: /dl voice clip:`haze_ally_abrams_killed_in_lane_01`",
-        )
+        self.assertEqual(sent["content"], '"They took out Abrams!" - Haze')
+        self.assertEqual(len(sent["content"].splitlines()), 1)
+        self.assertNotIn("Replay:", sent["content"])
         self.assertEqual(sent["file"].filename, "haze_ally_abrams_killed_in_lane_01.mp3")
 
     async def test_hero_without_transcript_entries_falls_back_to_clip_name_search(self) -> None:
@@ -750,10 +723,7 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         await cog.voice.callback(cog, interaction, "Infernus", "kill 01", None)
 
         sent = interaction.followup.calls[0]
-        self.assertEqual(
-            sent["content"],
-            "inferno\\_kill\\_01\nReplay: /dl voice clip:`inferno_kill_01`",
-        )
+        self.assertEqual(sent["content"], "inferno\\_kill\\_01")
         self.assertEqual(image_session.calls[0][0], INFERNUS_LINE_URL)
 
     async def test_clip_option_replays_exact_clip_without_hero_and_ignores_hero_and_search(
@@ -789,9 +759,10 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(image_session.calls[0][0], HAZE_ABRAMS_URL)
         self.assertEqual(
             first.followup.calls[0]["content"],
-            '"They took out Abrams!" - Haze\n'
-            "Replay: /dl voice clip:`haze_ally_abrams_killed_in_lane_01`",
+            '"They took out Abrams!" - Haze',
         )
+        self.assertEqual(len(first.followup.calls[0]["content"].splitlines()), 1)
+        self.assertNotIn("Replay:", first.followup.calls[0]["content"])
 
         # Replay clip without transcript text, even with invalid hero and unrelated search.
         second = _FakeInteraction()
@@ -799,10 +770,9 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
             cog, second, "zzzzzz", "unrelated words", "inferno_kill_01"
         )
         self.assertEqual(image_session.calls[1][0], INFERNUS_LINE_URL)
-        self.assertEqual(
-            second.followup.calls[0]["content"],
-            "inferno\\_kill\\_01\nReplay: /dl voice clip:`inferno_kill_01`",
-        )
+        self.assertEqual(second.followup.calls[0]["content"], "inferno\\_kill\\_01")
+        self.assertEqual(len(second.followup.calls[0]["content"].splitlines()), 1)
+        self.assertNotIn("Replay:", second.followup.calls[0]["content"])
 
     async def test_unknown_clip_option_replies_with_sanitized_message(self) -> None:
         cog, _ = _make_cog(transcripts={})
@@ -835,14 +805,8 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(spy_loader.call_count, 1)
         self.assertEqual(cog._voice_transcripts, {})
-        self.assertEqual(
-            first.followup.calls[0]["content"],
-            "haze\\_effort\\_dash\\_01\nReplay: /dl voice clip:`haze_effort_dash_01`",
-        )
-        self.assertEqual(
-            second.followup.calls[0]["content"],
-            "haze\\_ally\\_arrives\\_01\nReplay: /dl voice clip:`haze_ally_arrives_01`",
-        )
+        self.assertEqual(first.followup.calls[0]["content"], "haze\\_effort\\_dash\\_01")
+        self.assertEqual(second.followup.calls[0]["content"], "haze\\_ally\\_arrives\\_01")
 
     async def test_transcript_caption_escapes_markdown_and_mentions(self) -> None:
         sounds = {"vo": {"haze": {"haze_ally_abrams_killed_in_lane_01": HAZE_ABRAMS_URL}}}
@@ -864,8 +828,7 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         content = interaction.followup.calls[0]["content"]
         self.assertEqual(
             content,
-            '"\\*Watch out\\* \'Abrams\' @\u200beveryone!" - Haze\n'
-            "Replay: /dl voice clip:`haze_ally_abrams_killed_in_lane_01`",
+            '"\\*Watch out\\* \'Abrams\' @\u200beveryone!" - Haze',
         )
 
     async def test_search_rejects_more_than_five_words_without_fetching_catalog(self) -> None:
@@ -885,7 +848,7 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(allowed, discord.AllowedMentions)
         self.assertEqual(allowed.to_dict(), discord.AllowedMentions.none().to_dict())
 
-    async def test_long_transcript_text_is_capped_within_limit_and_keeps_replay_line(self) -> None:
+    async def test_long_transcript_text_is_capped_within_limit(self) -> None:
         long_text = ("*long* " * 160) + "tail"
         self.assertGreater(len(long_text), VOICE_CAPTION_TEXT_LIMIT)
         sounds = {"vo": {"haze": {"haze_ally_abrams_killed_in_lane_01": HAZE_ABRAMS_URL}}}
@@ -906,13 +869,10 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
 
         content = interaction.followup.calls[0]["content"]
         self.assertLessEqual(len(content), MESSAGE_CONTENT_LIMIT)
-        caption_line, replay_line = content.splitlines()
-        self.assertTrue(caption_line.startswith('"'))
-        self.assertTrue(caption_line.endswith('..." - Haze'))
-        self.assertEqual(
-            replay_line,
-            "Replay: /dl voice clip:`haze_ally_abrams_killed_in_lane_01`",
-        )
+        self.assertEqual(len(content.splitlines()), 1)
+        self.assertTrue(content.startswith('"'))
+        self.assertTrue(content.endswith('..." - Haze'))
+        self.assertNotIn("Replay:", content)
 
     async def test_clip_option_replays_96_char_clip_name(self) -> None:
         clip_96 = "gigawatt_match_start_gigawatt_inferno_convo02_05" * 2
@@ -924,8 +884,12 @@ class VoiceCommandTests(unittest.IsolatedAsyncioTestCase):
 
         await cog.voice.callback(cog, interaction, None, None, clip_96)
 
-        content = interaction.followup.calls[0]["content"]
-        self.assertIn(f"Replay: /dl voice clip:`{clip_96}`", content)
+        sent = interaction.followup.calls[0]
+        content = sent["content"]
+        self.assertEqual(len(content.splitlines()), 1)
+        self.assertEqual(content, clip_96.replace("_", "\\_"))
+        self.assertNotIn("Replay:", content)
+        self.assertEqual(sent["file"].filename, f"{clip_96}.mp3")
 
 
 if __name__ == "__main__":
