@@ -616,14 +616,23 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         captured_cards: list[deadlock_cog.ProfileCardData] = []
+        real_get_card = Deadlock._get_profile_card_png
         real_render = deadlock_cog.render_profile_card
 
         def recording_render(data, *, avatar_png=None, emblem_png=None):
             captured_cards.append(data)
             return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
 
-        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render):
-            embed = await self._run_profile(
+        with (
+            mock.patch.object(
+                Deadlock,
+                "_get_profile_card_png",
+                autospec=True,
+                side_effect=real_get_card,
+            ) as get_card_mock,
+            mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render),
+        ):
+            interaction = await self._invoke_profile(
                 rank_data,
                 query="193776855",
                 history=history,
@@ -632,18 +641,17 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
                 distribution_set=True,
             )
 
-        self.assertIn("**Acolyte VI**", embed.description)
-        self.assertNotIn("**Unranked**", embed.description)
-        self.assertIn("Top 50% of recently ranked players", embed.description)
-        self.assertNotIn("Last ranked", embed.description)
-        self.assertEqual(embed.thumbnail.url, acolyte_url)
-        self.assertNotIn("Next subrank", [f.name for f in embed.fields])
+        self.assertEqual(interaction.followup.embeds, [])
+        self.assertEqual(len(interaction.followup.files), 1)
+        self.assertEqual(len(get_card_mock.call_args_list), 1)
+        self.assertEqual(get_card_mock.call_args.kwargs["emblem_url"], acolyte_url)
         self.assertEqual(len(captured_cards), 1)
         card = captured_cards[0]
         self.assertEqual(card.tier, 3)
         self.assertEqual(card.subrank, 6)
         self.assertEqual(card.rank_label, "Acolyte VI")
         self.assertEqual(card.top_percent, 50)
+        self.assertEqual(card.ranked_coverage, "partial")
         self.assertIsNone(card.ranked_delta)
         self.assertIsNone(card.subrank_current_xp)
         self.assertIsNone(card.subrank_cap_xp)
@@ -675,22 +683,35 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         captured_cards: list[deadlock_cog.ProfileCardData] = []
+        real_get_card = Deadlock._get_profile_card_png
         real_render = deadlock_cog.render_profile_card
 
         def recording_render(data, *, avatar_png=None, emblem_png=None):
             captured_cards.append(data)
             return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
 
-        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render):
-            embed = await self._run_profile(rank_data, history=history)
+        with (
+            mock.patch.object(
+                Deadlock,
+                "_get_profile_card_png",
+                autospec=True,
+                side_effect=real_get_card,
+            ) as get_card_mock,
+            mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render),
+        ):
+            interaction = await self._invoke_profile(rank_data, history=history)
 
-        self.assertIn("**Unranked**", embed.description)
-        self.assertNotIn("Top ", embed.description)
-        self.assertIsNone(embed.thumbnail.url)
+        self.assertEqual(interaction.followup.embeds, [])
+        self.assertEqual(len(interaction.followup.files), 1)
+        self.assertEqual(len(get_card_mock.call_args_list), 1)
+        self.assertIsNone(get_card_mock.call_args.kwargs["emblem_url"])
         self.assertEqual(len(captured_cards), 1)
-        self.assertEqual(captured_cards[0].tier, 0)
-        self.assertEqual(captured_cards[0].subrank, 0)
-        self.assertEqual(captured_cards[0].rank_label, "Unranked")
+        card = captured_cards[0]
+        self.assertEqual(card.tier, 0)
+        self.assertEqual(card.subrank, 0)
+        self.assertEqual(card.rank_label, "Unranked")
+        self.assertIsNone(card.top_percent)
+        self.assertEqual(card.ranked_coverage, "partial")
 
     async def test_positive_endpoint_badge_is_not_overridden_by_history(self) -> None:
         history = [
@@ -703,22 +724,35 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         captured_cards: list[deadlock_cog.ProfileCardData] = []
+        real_get_card = Deadlock._get_profile_card_png
         real_render = deadlock_cog.render_profile_card
 
         def recording_render(data, *, avatar_png=None, emblem_png=None):
             captured_cards.append(data)
             return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
 
-        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render):
-            embed = await self._run_profile(RANKED, history=history)
+        with (
+            mock.patch.object(
+                Deadlock,
+                "_get_profile_card_png",
+                autospec=True,
+                side_effect=real_get_card,
+            ) as get_card_mock,
+            mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render),
+        ):
+            interaction = await self._invoke_profile(RANKED, history=history)
 
-        self.assertIn("**Oracle I**", embed.description)
-        self.assertIn("Top 24% of recently ranked players", embed.description)
-        self.assertEqual(embed.thumbnail.url, BADGE_URL)
+        self.assertEqual(interaction.followup.embeds, [])
+        self.assertEqual(len(interaction.followup.files), 1)
+        self.assertEqual(len(get_card_mock.call_args_list), 1)
+        self.assertEqual(get_card_mock.call_args.kwargs["emblem_url"], BADGE_URL)
         self.assertEqual(len(captured_cards), 1)
-        self.assertEqual(captured_cards[0].tier, 8)
-        self.assertEqual(captured_cards[0].subrank, 1)
-        self.assertEqual(captured_cards[0].rank_label, "Oracle I")
+        card = captured_cards[0]
+        self.assertEqual(card.tier, 8)
+        self.assertEqual(card.subrank, 1)
+        self.assertEqual(card.rank_label, "Oracle I")
+        self.assertEqual(card.top_percent, 24)
+        self.assertEqual(card.ranked_coverage, "partial")
 
     async def test_zero_rank_with_failed_seasons_and_prior_season_badge_stays_unranked(self) -> None:
         rank_data = {
@@ -737,26 +771,39 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         captured_cards: list[deadlock_cog.ProfileCardData] = []
+        real_get_card = Deadlock._get_profile_card_png
         real_render = deadlock_cog.render_profile_card
 
         def recording_render(data, *, avatar_png=None, emblem_png=None):
             captured_cards.append(data)
             return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
 
-        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render):
-            embed = await self._run_profile(
+        with (
+            mock.patch.object(
+                Deadlock,
+                "_get_profile_card_png",
+                autospec=True,
+                side_effect=real_get_card,
+            ) as get_card_mock,
+            mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render),
+        ):
+            interaction = await self._invoke_profile(
                 rank_data,
                 history=history,
                 seasons_error=DeadlockAPIError("seasons unavailable"),
             )
 
-        self.assertIn("**Unranked**", embed.description)
-        self.assertNotIn("Top ", embed.description)
-        self.assertIsNone(embed.thumbnail.url)
+        self.assertEqual(interaction.followup.embeds, [])
+        self.assertEqual(len(interaction.followup.files), 1)
+        self.assertEqual(len(get_card_mock.call_args_list), 1)
+        self.assertIsNone(get_card_mock.call_args.kwargs["emblem_url"])
         self.assertEqual(len(captured_cards), 1)
-        self.assertEqual(captured_cards[0].tier, 0)
-        self.assertEqual(captured_cards[0].subrank, 0)
-        self.assertEqual(captured_cards[0].rank_label, "Unranked")
+        card = captured_cards[0]
+        self.assertEqual(card.tier, 0)
+        self.assertEqual(card.subrank, 0)
+        self.assertEqual(card.rank_label, "Unranked")
+        self.assertIsNone(card.top_percent)
+        self.assertEqual(card.ranked_coverage, "unavailable")
 
     async def test_zero_rank_ignores_street_brawl_row_with_ranked_mode_and_badge(self) -> None:
         rank_data = {
@@ -785,33 +832,49 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             ranked_display_badge=81,
         )
         captured_cards: list[deadlock_cog.ProfileCardData] = []
+        real_get_card = Deadlock._get_profile_card_png
         real_render = deadlock_cog.render_profile_card
 
         def recording_render(data, *, avatar_png=None, emblem_png=None):
             captured_cards.append(data)
             return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
 
-        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render):
-            unranked_embed = await self._run_profile(rank_data, history=[brawl_row])
-            ranked_embed = await self._run_profile(
+        with (
+            mock.patch.object(
+                Deadlock,
+                "_get_profile_card_png",
+                autospec=True,
+                side_effect=real_get_card,
+            ) as get_card_mock,
+            mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render),
+        ):
+            unranked_interaction = await self._invoke_profile(rank_data, history=[brawl_row])
+            ranked_interaction = await self._invoke_profile(
                 rank_data,
                 history=[scored_normal_row, brawl_row],
             )
 
-        self.assertIn("**Unranked**", unranked_embed.description)
-        self.assertNotIn("Top ", unranked_embed.description)
-        self.assertIsNone(unranked_embed.thumbnail.url)
+        for interaction in (unranked_interaction, ranked_interaction):
+            self.assertEqual(interaction.followup.embeds, [])
+            self.assertEqual(len(interaction.followup.files), 1)
+        self.assertEqual(len(get_card_mock.call_args_list), 2)
         self.assertEqual(len(captured_cards), 2)
-        self.assertEqual(captured_cards[0].tier, 0)
-        self.assertEqual(captured_cards[0].subrank, 0)
-        self.assertEqual(captured_cards[0].rank_label, "Unranked")
 
-        self.assertIn("**Oracle I**", ranked_embed.description)
-        self.assertNotIn("**Eternus VI**", ranked_embed.description)
-        self.assertEqual(ranked_embed.thumbnail.url, BADGE_URL)
-        self.assertEqual(captured_cards[1].tier, 8)
-        self.assertEqual(captured_cards[1].subrank, 1)
-        self.assertEqual(captured_cards[1].rank_label, "Oracle I")
+        unranked_card = captured_cards[0]
+        self.assertIsNone(get_card_mock.call_args_list[0].kwargs["emblem_url"])
+        self.assertEqual(unranked_card.tier, 0)
+        self.assertEqual(unranked_card.subrank, 0)
+        self.assertEqual(unranked_card.rank_label, "Unranked")
+        self.assertIsNone(unranked_card.top_percent)
+        self.assertEqual(unranked_card.ranked_coverage, "partial")
+
+        ranked_card = captured_cards[1]
+        self.assertEqual(get_card_mock.call_args_list[1].kwargs["emblem_url"], BADGE_URL)
+        self.assertEqual(ranked_card.tier, 8)
+        self.assertEqual(ranked_card.subrank, 1)
+        self.assertEqual(ranked_card.rank_label, "Oracle I")
+        self.assertEqual(ranked_card.top_percent, 24)
+        self.assertEqual(ranked_card.ranked_coverage, "partial")
 
     async def test_zero_rank_ignores_unscored_ranked_row_carrying_badge(self) -> None:
         rank_data = {
@@ -840,33 +903,49 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             ranked_display_badge=81,
         )
         captured_cards: list[deadlock_cog.ProfileCardData] = []
+        real_get_card = Deadlock._get_profile_card_png
         real_render = deadlock_cog.render_profile_card
 
         def recording_render(data, *, avatar_png=None, emblem_png=None):
             captured_cards.append(data)
             return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
 
-        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render):
-            unranked_embed = await self._run_profile(rank_data, history=[unscored_row])
-            ranked_embed = await self._run_profile(
+        with (
+            mock.patch.object(
+                Deadlock,
+                "_get_profile_card_png",
+                autospec=True,
+                side_effect=real_get_card,
+            ) as get_card_mock,
+            mock.patch.object(deadlock_cog, "render_profile_card", side_effect=recording_render),
+        ):
+            unranked_interaction = await self._invoke_profile(rank_data, history=[unscored_row])
+            ranked_interaction = await self._invoke_profile(
                 rank_data,
                 history=[scored_row, unscored_row],
             )
 
-        self.assertIn("**Unranked**", unranked_embed.description)
-        self.assertNotIn("Top ", unranked_embed.description)
-        self.assertIsNone(unranked_embed.thumbnail.url)
+        for interaction in (unranked_interaction, ranked_interaction):
+            self.assertEqual(interaction.followup.embeds, [])
+            self.assertEqual(len(interaction.followup.files), 1)
+        self.assertEqual(len(get_card_mock.call_args_list), 2)
         self.assertEqual(len(captured_cards), 2)
-        self.assertEqual(captured_cards[0].tier, 0)
-        self.assertEqual(captured_cards[0].subrank, 0)
-        self.assertEqual(captured_cards[0].rank_label, "Unranked")
 
-        self.assertIn("**Oracle I**", ranked_embed.description)
-        self.assertNotIn("**Eternus VI**", ranked_embed.description)
-        self.assertEqual(ranked_embed.thumbnail.url, BADGE_URL)
-        self.assertEqual(captured_cards[1].tier, 8)
-        self.assertEqual(captured_cards[1].subrank, 1)
-        self.assertEqual(captured_cards[1].rank_label, "Oracle I")
+        unranked_card = captured_cards[0]
+        self.assertIsNone(get_card_mock.call_args_list[0].kwargs["emblem_url"])
+        self.assertEqual(unranked_card.tier, 0)
+        self.assertEqual(unranked_card.subrank, 0)
+        self.assertEqual(unranked_card.rank_label, "Unranked")
+        self.assertIsNone(unranked_card.top_percent)
+        self.assertEqual(unranked_card.ranked_coverage, "partial")
+
+        ranked_card = captured_cards[1]
+        self.assertEqual(get_card_mock.call_args_list[1].kwargs["emblem_url"], BADGE_URL)
+        self.assertEqual(ranked_card.tier, 8)
+        self.assertEqual(ranked_card.subrank, 1)
+        self.assertEqual(ranked_card.rank_label, "Oracle I")
+        self.assertEqual(ranked_card.top_percent, 24)
+        self.assertEqual(ranked_card.ranked_coverage, "partial")
 
     async def test_missing_avatar_keeps_plain_title(self) -> None:
         embed = await self._run_profile(RANKED, avatar=None)
