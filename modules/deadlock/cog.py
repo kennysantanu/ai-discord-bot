@@ -26,6 +26,18 @@ from discord import app_commands
 from discord.ext import commands
 
 from modules.deadlock.card import ProfileCardData, RecentMatch, render_profile_card
+from modules.deadlock.matchcard import (
+    MatchCardData,
+    MatchItem,
+    MatchPlayer,
+    compute_soul_lead_series,
+    extract_death_times,
+    extract_final_build_items,
+    extract_player_combat_stats,
+    extract_queried_player_stats,
+    extract_rank_change,
+    render_match_card,
+)
 from modules.deadlock.voice import (
     MAX_VOICE_SEARCH_WORDS,
     VOICE_TRANSCRIPTS_PATH,
@@ -54,6 +66,8 @@ MAX_RETRY_AFTER_S = 10.0
 RETRYABLE_STATUSES = frozenset({429, 503, 504})
 
 CACHE_TTL_HEROES_S = 6 * 3600.0
+CACHE_TTL_ITEMS_S = 6 * 3600.0
+CACHE_TTL_NPC_UNITS_S = 6 * 3600.0
 CACHE_TTL_RANKS_S = 6 * 3600.0
 CACHE_TTL_COUNTERS_S = 6 * 3600.0
 CACHE_TTL_PATCHES_S = 10 * 60.0
@@ -61,6 +75,13 @@ CACHE_TTL_RANKED_SEASONS_S = 3600.0
 CACHE_TTL_RANK_DISTRIBUTION_S = 15 * 60.0
 CACHE_TTL_PROFILE_CARD_S = 5 * 60.0
 PROFILE_CARD_CACHE_MAX_ENTRIES = 64
+CACHE_TTL_MATCH_METADATA_S = 5 * 60.0
+MATCH_METADATA_CACHE_MAX_ENTRIES = 8
+CACHE_TTL_HERO_ICON_S = 6 * 3600.0
+HERO_ICON_CACHE_MAX_ENTRIES = 128
+CACHE_TTL_ITEM_ICON_S = 6 * 3600.0
+ITEM_ICON_CACHE_MAX_ENTRIES = 256
+CACHE_TTL_PATRON_ICON_S = 6 * 3600.0
 
 CARD_IMAGE_TIMEOUT_S = 4.0
 CARD_IMAGE_MAX_BYTES = 2 * 1024 * 1024
@@ -443,11 +464,12 @@ def _plain_author_name(name: str | None) -> str | None:
     return _truncate(cleaned, EMBED_TITLE_LIMIT) or None
 
 
-def _steam_avatar_url(row: Any) -> str | None:
+def _steam_avatar_url(row: Any, *, prefer_full: bool = False) -> str | None:
     """Pick the best Steam avatar URL from a steam-search or steam profile row."""
     if not isinstance(row, dict):
         return None
-    for key in ("avatarmedium", "avatar", "avatarfull"):
+    keys = ("avatarfull", "avatarmedium", "avatar") if prefer_full else ("avatarmedium", "avatar", "avatarfull")
+    for key in keys:
         candidate = _allowed_image_url(row.get(key))
         if candidate is None:
             continue
@@ -484,6 +506,37 @@ def hero_icon_url(hero: Any) -> str | None:
     if not isinstance(images, dict):
         return None
     return _allowed_image_url(images.get("icon_image_small"), _RANK_IMAGE_HOSTS)
+
+
+def item_icon_url(item: Any) -> str | None:
+    """Return the validated shop item icon URL, falling back to the base image URL."""
+    if not isinstance(item, Mapping):
+        return None
+    return _allowed_image_url(item.get("shop_image"), _RANK_IMAGE_HOSTS) or _allowed_image_url(
+        item.get("image"), _RANK_IMAGE_HOSTS
+    )
+
+
+def patron_icon_urls(npc_units: Any) -> tuple[str | None, str | None]:
+    """Extract validated Hidden King (team 0) and Archmother (team 1) icon URLs from npc-units."""
+    if not isinstance(npc_units, Sequence) or isinstance(npc_units, (str, bytes)):
+        return (None, None)
+    team0_url: str | None = None
+    team1_url: str | None = None
+    for entry in npc_units:
+        if not isinstance(entry, Mapping):
+            continue
+        raw_image = entry.get("image")
+        if not isinstance(raw_image, str):
+            continue
+        lowered = raw_image.casefold()
+        if team0_url is None and "patron_hiddenking" in lowered:
+            team0_url = _allowed_image_url(raw_image, _RANK_IMAGE_HOSTS)
+        elif team1_url is None and "patron_archmother" in lowered:
+            team1_url = _allowed_image_url(raw_image, _RANK_IMAGE_HOSTS)
+        if team0_url is not None and team1_url is not None:
+            break
+    return (team0_url, team1_url)
 
 
 def _clamp_embed(embed: discord.Embed, *, description_suffix: str = "...") -> discord.Embed:
@@ -923,6 +976,298 @@ def _is_non_empty_dict_list(value: Any) -> bool:
     return isinstance(value, list) and len(value) > 0 and any(isinstance(item, dict) for item in value)
 
 
+@dataclass(frozen=True)
+class _ResolvedPlayer:
+    """Result of resolving a player argument from account ID, SteamID64, or Steam name."""
+
+    account_id: int
+    numeric_lookup: bool
+    persona_name: str | None = None
+    matches_30d: int | None = None
+    avatar_url: str | None = None
+
+
+def _player_won_from_row(
+    row: Mapping[str, Any],
+    winning_team: int | None = None,
+) -> bool | None:
+    """Return True/False/None for a player's outcome in match metadata or history."""
+    outcome = row.get("player_match_outcome")
+    if _is_int(outcome):
+        if outcome == PLAYER_OUTCOME_WIN:
+            return True
+        if outcome == PLAYER_OUTCOME_LOSS:
+            return False
+    team = row.get("team")
+    if not _is_int(team):
+        team = row.get("player_team")
+    if _is_int(winning_team) and _is_int(team):
+        return team == winning_team
+    match_result = row.get("match_result")
+    if _is_int(match_result) and _is_int(team) and match_result in (0, 1) and team in (0, 1):
+        return match_result == team
+    return None
+
+
+def _nonneg_int(value: Any) -> int | None:
+    return value if _is_int(value) and value >= 0 else None
+
+
+def _format_last_match_caption(
+    *,
+    player_name: str,
+    victory: bool | None,
+    kills: int | None,
+    deaths: int | None,
+    assists: int | None,
+    net_worth: int | None,
+    duration_s: int | None,
+) -> str:
+    safe_player = sanitize_display_text(player_name, max_len=64) or "Player"
+    if victory is True:
+        outcome = "Victory"
+    elif victory is False:
+        outcome = "Defeat"
+    else:
+        outcome = "Match"
+    k = str(kills) if _nonneg_int(kills) is not None else "?"
+    d = str(deaths) if _nonneg_int(deaths) is not None else "?"
+    a = str(assists) if _nonneg_int(assists) is not None else "?"
+    souls = f"{net_worth:,} souls" if _nonneg_int(net_worth) is not None else "? souls"
+    dur = format_duration(duration_s) if _nonneg_int(duration_s) is not None else "?"
+    return _truncate(
+        f"{safe_player}: {outcome} \u00b7 {k}/{d}/{a} \u00b7 {souls} \u00b7 {dur}",
+        MESSAGE_CONTENT_LIMIT,
+    )
+
+
+# The API only defines Team0/Team1; this mapping follows the team colour order
+# in the generic data (team 1 amber = Hidden King, team 2 blue = Archmother).
+_PATRON_TEAM_LABELS: dict[int, str] = {
+    0: "Hidden King",
+    1: "Archmother",
+}
+
+
+def _build_last_match_fallback_embed(
+    *,
+    player_name: str,
+    hero_name: str | None,
+    victory: bool | None,
+    kills: int | None,
+    deaths: int | None,
+    assists: int | None,
+    net_worth: int | None,
+    duration_s: int | None,
+    your_team_souls: int | None,
+    enemy_team_souls: int | None,
+    match_id: int | None,
+    game_mode: int | None,
+    match_mode: int | None,
+    player_team: int | None = None,
+) -> discord.Embed:
+    if victory is True:
+        outcome = "Victory"
+        color = discord.Color.green()
+    elif victory is False:
+        outcome = "Defeat"
+        color = discord.Color.red()
+    else:
+        outcome = "Match result"
+        color = discord.Color.blurple()
+
+    plain_player = _plain_author_name(player_name) or "Player"
+    safe_player = sanitize_display_text(plain_player, max_len=64) or "Player"
+    safe_hero = sanitize_display_text(hero_name or "Unknown", max_len=64)
+    k = str(kills) if _nonneg_int(kills) is not None else "?"
+    d = str(deaths) if _nonneg_int(deaths) is not None else "?"
+    a = str(assists) if _nonneg_int(assists) is not None else "?"
+    souls = f"{net_worth:,} souls" if _nonneg_int(net_worth) is not None else "? souls"
+    dur = format_duration(duration_s) if _nonneg_int(duration_s) is not None else "?"
+
+    embed = discord.Embed(
+        title=f"{safe_player}: {outcome}",
+        description=f"**{safe_hero}** \u00b7 {k}/{d}/{a} \u00b7 {souls} \u00b7 {dur}",
+        color=color,
+    )
+    if your_team_souls is not None or enemy_team_souls is not None:
+        embed.add_field(
+            name="Your team",
+            value=f"{your_team_souls:,} souls" if your_team_souls is not None else "?",
+            inline=True,
+        )
+        embed.add_field(
+            name="Enemy team",
+            value=f"{enemy_team_souls:,} souls" if enemy_team_souls is not None else "?",
+            inline=True,
+        )
+    elif player_team in _PATRON_TEAM_LABELS:
+        enemy_team = 1 if player_team == 0 else 0
+        embed.add_field(
+            name="Your team",
+            value=_PATRON_TEAM_LABELS[player_team],
+            inline=True,
+        )
+        embed.add_field(
+            name="Enemy team",
+            value=_PATRON_TEAM_LABELS[enemy_team],
+            inline=True,
+        )
+    else:
+        embed.add_field(name="Your team", value="?", inline=True)
+        embed.add_field(name="Enemy team", value="?", inline=True)
+
+    footer_parts: list[str] = [
+        f"Match #{match_id}" if _is_int(match_id) and match_id > 0 else "Match #?"
+    ]
+    if game_mode == GAME_MODE_NORMAL:
+        footer_parts.append("Normal")
+    elif game_mode == GAME_MODE_STREET_BRAWL:
+        footer_parts.append("Street Brawl")
+    if match_mode == MATCH_MODE_RANKED:
+        footer_parts.append("Ranked")
+    elif match_mode == MATCH_MODE_UNRANKED:
+        footer_parts.append("Unranked")
+    embed.set_footer(text=" \u00b7 ".join(footer_parts))
+    return _clamp_embed(embed)
+
+
+_TRIMMED_MATCH_INFO_KEYS = (
+    "match_id",
+    "duration_s",
+    "start_time",
+    "game_mode",
+    "match_mode",
+    "winning_team",
+    "objectives",
+    "mid_boss",
+)
+_TRIMMED_PLAYER_SCALAR_KEYS = (
+    "account_id",
+    "team",
+    "hero_id",
+    "kills",
+    "deaths",
+    "assists",
+    "net_worth",
+    "level",
+    "assigned_lane",
+    "player_slot",
+    "mvp_rank",
+    "player_match_outcome",
+    "match_result",
+)
+_TRIMMED_RANK_DATA_KEYS = (
+    "initial_display_rank",
+    "initial_flat_progress",
+    "final_flat_progress",
+    "desired_progress_change",
+)
+_TRIMMED_FINAL_STATS_KEYS = (
+    "time_stamp_s",
+    "net_worth",
+    "level",
+    "player_damage",
+    "boss_damage",
+    "player_damage_taken",
+    "player_healing",
+)
+
+
+def _trim_player_stats(raw_stats: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_stats, list):
+        return []
+    best_idx: int | None = None
+    best_key: tuple[int, int, int] | None = None
+    for idx, sample in enumerate(raw_stats):
+        if not isinstance(sample, Mapping):
+            continue
+        ts = _nonneg_int(sample.get("time_stamp_s"))
+        key = (1, ts, idx) if ts is not None else (0, 0, idx)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_idx = idx
+
+    trimmed: list[dict[str, Any]] = []
+    for idx, sample in enumerate(raw_stats):
+        if not isinstance(sample, Mapping):
+            continue
+        if idx == best_idx:
+            trimmed.append({k: sample[k] for k in _TRIMMED_FINAL_STATS_KEYS if k in sample})
+        else:
+            ts = _nonneg_int(sample.get("time_stamp_s"))
+            nw = _nonneg_int(sample.get("net_worth"))
+            if ts is not None and nw is not None:
+                trimmed.append({"time_stamp_s": ts, "net_worth": nw})
+    return trimmed
+
+
+def _trim_match_metadata(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep only the metadata fields used by the match card and fallback embed."""
+    raw_info = data["match_info"]
+    trimmed_info: dict[str, Any] = {
+        k: raw_info[k] for k in _TRIMMED_MATCH_INFO_KEYS if k in raw_info
+    }
+
+    raw_players = raw_info.get("players")
+    if isinstance(raw_players, list):
+        trimmed_players: list[dict[str, Any]] = []
+        for row in raw_players:
+            if not isinstance(row, Mapping):
+                continue
+            player: dict[str, Any] = {
+                k: row[k] for k in _TRIMMED_PLAYER_SCALAR_KEYS if k in row
+            }
+            raw_rank = row.get("player_rank_data")
+            if isinstance(raw_rank, Mapping):
+                player["player_rank_data"] = {
+                    k: raw_rank[k] for k in _TRIMMED_RANK_DATA_KEYS if k in raw_rank
+                }
+            if "stats" in row:
+                player["stats"] = _trim_player_stats(row.get("stats"))
+            raw_deaths = row.get("death_details")
+            if isinstance(raw_deaths, list):
+                player["death_details"] = [
+                    {"game_time_s": entry["game_time_s"]}
+                    for entry in raw_deaths
+                    if isinstance(entry, Mapping) and "game_time_s" in entry
+                ]
+            raw_items = row.get("items")
+            if isinstance(raw_items, list):
+                player["items"] = [
+                    {
+                        k: entry[k]
+                        for k in ("item_id", "sold_time_s", "game_time_s")
+                        if k in entry
+                    }
+                    for entry in raw_items
+                    if isinstance(entry, Mapping)
+                ]
+            trimmed_players.append(player)
+        trimmed_info["players"] = trimmed_players
+
+    return {"match_info": trimmed_info}
+
+
+def _cache_lru_put(
+    cache: OrderedDict[int, tuple[float, Any]],
+    key: int,
+    value: Any,
+    *,
+    ttl_s: float,
+    max_entries: int,
+) -> None:
+    """Drop expired entries, insert/update key as MRU, and evict LRU entries over capacity."""
+    now = time.monotonic()
+    expired = [k for k, (expires_at, _) in cache.items() if expires_at <= now]
+    for k in expired:
+        cache.pop(k, None)
+    cache[key] = (now + ttl_s, value)
+    cache.move_to_end(key)
+    while len(cache) > max_entries:
+        cache.popitem(last=False)
+
+
 def _format_match_outcome(row: dict[str, Any]) -> str:
     """Determine W/L/? using match_result == player_team."""
     match_result = row.get("match_result")
@@ -1017,6 +1362,10 @@ class Deadlock(commands.Cog):
         self._image_session: aiohttp.ClientSession | None = None
         self._cache: dict[str, tuple[float, Any]] = {}
         self._inflight: dict[str, asyncio.Task[Any]] = {}
+        self._match_metadata_cache: OrderedDict[int, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._hero_icon_cache: OrderedDict[int, tuple[float, bytes]] = OrderedDict()
+        self._item_icon_cache: OrderedDict[int, tuple[float, bytes]] = OrderedDict()
+        self._patron_icon_cache: dict[int, tuple[float, bytes]] = {}
         self._voice_index: dict[str, tuple[tuple[str, str], ...]] | None = None
         self._voice_transcripts: dict[str, dict[str, str]] | None = None
 
@@ -1077,7 +1426,7 @@ class Deadlock(commands.Cog):
         endpoint_template: str,
         path: str,
         *,
-        params: dict[str, Any] | None = None,
+        params: Mapping[str, Any] | Sequence[tuple[str, str]] | None = None,
         timeout: float = DEFAULT_TIMEOUT_S,
     ) -> Any:
         if self.session is None or self.session.closed:
@@ -1197,6 +1546,28 @@ class Deadlock(commands.Cog):
             "heroes",
             CACHE_TTL_HEROES_S,
             lambda: self._get_json("/v1/assets/heroes", "/v1/assets/heroes"),
+            validator=_is_non_empty_dict_list,
+        )
+        return data
+
+    async def _get_items(self) -> dict[int, dict[str, Any]]:
+        data = await self._get_cached(
+            "items",
+            CACHE_TTL_ITEMS_S,
+            lambda: self._get_json("/v1/assets/items", "/v1/assets/items"),
+            validator=_is_non_empty_dict_list,
+        )
+        result: dict[int, dict[str, Any]] = {}
+        for entry in data:
+            if isinstance(entry, dict) and _is_int(entry.get("id")):
+                result[entry["id"]] = entry
+        return result
+
+    async def _get_npc_units(self) -> list[dict[str, Any]]:
+        data = await self._get_cached(
+            "npc-units",
+            CACHE_TTL_NPC_UNITS_S,
+            lambda: self._get_json("/v1/assets/npc-units", "/v1/assets/npc-units"),
             validator=_is_non_empty_dict_list,
         )
         return data
@@ -1449,6 +1820,311 @@ class Deadlock(commands.Cog):
         except DeadlockNotFoundError:
             return []
 
+    async def _get_match_metadata(self, match_id: int) -> dict[str, Any]:
+        now = time.monotonic()
+        cached = self._match_metadata_cache.get(match_id)
+        if cached is not None:
+            if cached[0] > now:
+                self._match_metadata_cache.move_to_end(match_id)
+                return cached[1]
+            self._match_metadata_cache.pop(match_id, None)
+
+        key = f"match-metadata:{match_id}"
+        task = self._inflight.get(key)
+        if task is None:
+            async def _runner() -> dict[str, Any]:
+                try:
+                    data = await self._get_json(
+                        "/v1/matches/{match_id}/metadata",
+                        f"/v1/matches/{match_id}/metadata",
+                    )
+                    if not isinstance(data, dict) or not isinstance(data.get("match_info"), dict):
+                        raise DeadlockAPIError(
+                            "Received an empty or invalid response from the Deadlock API.",
+                            retryable=True,
+                        )
+                finally:
+                    self._inflight.pop(key, None)
+
+                trimmed = _trim_match_metadata(data)
+                _cache_lru_put(
+                    self._match_metadata_cache,
+                    match_id,
+                    trimmed,
+                    ttl_s=CACHE_TTL_MATCH_METADATA_S,
+                    max_entries=MATCH_METADATA_CACHE_MAX_ENTRIES,
+                )
+                return trimmed
+
+            task = asyncio.create_task(_runner())
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            self._inflight[key] = task
+
+        return await asyncio.shield(task)
+
+    async def _get_hero_icon(self, hero_id: int, icon_url: str | None) -> bytes | None:
+        now = time.monotonic()
+        cached = self._hero_icon_cache.get(hero_id)
+        if cached is not None:
+            if cached[0] > now:
+                self._hero_icon_cache.move_to_end(hero_id)
+                return cached[1]
+            self._hero_icon_cache.pop(hero_id, None)
+
+        safe_url = _validate_image_fetch_url(icon_url, allowed_hosts=_RANK_IMAGE_HOSTS)
+        if safe_url is None:
+            return None
+
+        key = f"hero-icon:{hero_id}"
+        task = self._inflight.get(key)
+        if task is None:
+            async def _runner() -> bytes | None:
+                try:
+                    raw = await self._fetch_image_bytes(
+                        safe_url,
+                        allowed_hosts=_RANK_IMAGE_HOSTS,
+                    )
+                finally:
+                    self._inflight.pop(key, None)
+                if raw:
+                    _cache_lru_put(
+                        self._hero_icon_cache,
+                        hero_id,
+                        raw,
+                        ttl_s=CACHE_TTL_HERO_ICON_S,
+                        max_entries=HERO_ICON_CACHE_MAX_ENTRIES,
+                    )
+                return raw
+
+            task = asyncio.create_task(_runner())
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            self._inflight[key] = task
+
+        return await asyncio.shield(task)
+
+    async def _get_item_icon(self, item_id: int, icon_url: str | None) -> bytes | None:
+        now = time.monotonic()
+        cached = self._item_icon_cache.get(item_id)
+        if cached is not None:
+            if cached[0] > now:
+                self._item_icon_cache.move_to_end(item_id)
+                return cached[1]
+            self._item_icon_cache.pop(item_id, None)
+
+        safe_url = _validate_image_fetch_url(icon_url, allowed_hosts=_RANK_IMAGE_HOSTS)
+        if safe_url is None:
+            return None
+
+        key = f"item-icon:{item_id}"
+        task = self._inflight.get(key)
+        if task is None:
+            async def _runner() -> bytes | None:
+                try:
+                    raw = await self._fetch_image_bytes(
+                        safe_url,
+                        allowed_hosts=_RANK_IMAGE_HOSTS,
+                    )
+                finally:
+                    self._inflight.pop(key, None)
+                if raw:
+                    _cache_lru_put(
+                        self._item_icon_cache,
+                        item_id,
+                        raw,
+                        ttl_s=CACHE_TTL_ITEM_ICON_S,
+                        max_entries=ITEM_ICON_CACHE_MAX_ENTRIES,
+                    )
+                return raw
+
+            task = asyncio.create_task(_runner())
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            self._inflight[key] = task
+
+        return await asyncio.shield(task)
+
+    async def _get_patron_icon(self, team_id: int, icon_url: str | None) -> bytes | None:
+        now = time.monotonic()
+        cached = self._patron_icon_cache.get(team_id)
+        if cached is not None:
+            if cached[0] > now:
+                return cached[1]
+            self._patron_icon_cache.pop(team_id, None)
+
+        safe_url = _validate_image_fetch_url(icon_url, allowed_hosts=_RANK_IMAGE_HOSTS)
+        if safe_url is None:
+            return None
+
+        key = f"patron-icon:{team_id}"
+        task = self._inflight.get(key)
+        if task is None:
+            async def _runner() -> bytes | None:
+                try:
+                    raw = await self._fetch_image_bytes(
+                        safe_url,
+                        allowed_hosts=_RANK_IMAGE_HOSTS,
+                    )
+                finally:
+                    self._inflight.pop(key, None)
+                if raw:
+                    self._patron_icon_cache[team_id] = (
+                        time.monotonic() + CACHE_TTL_PATRON_ICON_S,
+                        raw,
+                    )
+                return raw
+
+            task = asyncio.create_task(_runner())
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            self._inflight[key] = task
+
+        return await asyncio.shield(task)
+
+    async def _fetch_steam_profiles(
+        self,
+        account_ids: Sequence[int],
+    ) -> tuple[dict[int, str], dict[int, str]]:
+        unique_ids = list(
+            dict.fromkeys(
+                aid for aid in account_ids if _is_int(aid) and 0 < aid <= MAX_ACCOUNT_ID
+            )
+        )
+        if not unique_ids:
+            return {}, {}
+        try:
+            rows = await self._get_json(
+                "/v1/players/steam",
+                "/v1/players/steam",
+                params=[("account_ids", str(aid)) for aid in unique_ids],
+            )
+        except DeadlockNotFoundError:
+            return {}, {}
+        except DeadlockAPIError as exc:
+            logger.warning(
+                "deadlock_steam_batch_failed status=%s",
+                exc.status,
+            )
+            return {}, {}
+
+        names: dict[int, str] = {}
+        avatars: dict[int, str] = {}
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                aid = row.get("account_id")
+                if not _is_int(aid):
+                    continue
+                cleaned = _plain_author_name(row.get("personaname"))
+                if cleaned:
+                    names[aid] = cleaned
+                avatar = _steam_avatar_url(row, prefer_full=True)
+                if avatar:
+                    avatars[aid] = avatar
+        return names, avatars
+
+    async def _resolve_player_query(
+        self,
+        interaction: discord.Interaction,
+        player: str | None,
+        *,
+        usage_command: str,
+    ) -> _ResolvedPlayer | None:
+        if player is None or not player.strip():
+            await interaction.followup.send(
+                f"Usage: `/dl {usage_command} <player>`. Pass a Steam name, 1-10 digit account ID, or 17-digit SteamID64.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
+
+        query = player.strip()
+        try:
+            account_id = parse_account_id(query)
+        except InvalidAccountIDError:
+            safe_query = sanitize_display_text(query, max_len=64)
+            await interaction.followup.send(
+                f'Invalid Steam account ID "{safe_query}". Pass a 1-10 digit account ID (up to {MAX_ACCOUNT_ID}), a 17-digit SteamID64, or a Steam name.',
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
+
+        if account_id is not None:
+            return _ResolvedPlayer(account_id=account_id, numeric_lookup=True)
+
+        try:
+            search_rows = await self._get_json(
+                "/v1/players/steam-search",
+                "/v1/players/steam-search",
+                params={"search_query": query, "limit": "5"},
+            )
+        except DeadlockNotFoundError:
+            search_rows = []
+
+        rows = [r for r in search_rows if isinstance(r, dict)] if isinstance(search_rows, list) else []
+        if not rows:
+            await interaction.followup.send(
+                "No Steam player found for that query. Try another Steam name or a 17-digit SteamID64.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
+
+        exact = [
+            r
+            for r in rows
+            if isinstance(r.get("personaname"), str)
+            and r["personaname"].strip().casefold() == query.casefold()
+        ]
+        chosen: dict[str, Any] | None = None
+        if len(exact) == 1:
+            chosen = exact[0]
+        elif len(rows) == 1:
+            chosen = rows[0]
+
+        if chosen is None:
+            lines = ["Multiple players matched. Please refine your Steam name or pass an account ID:"]
+            for row in rows[:3]:
+                name = sanitize_display_text(
+                    str(row.get("personaname") or "Unknown"),
+                    max_len=64,
+                )
+                raw_row_aid = row.get("account_id")
+                aid_text = (
+                    f"`{raw_row_aid}`"
+                    if isinstance(raw_row_aid, int) and not isinstance(raw_row_aid, bool)
+                    else sanitize_display_text(str(raw_row_aid or "?"), max_len=32)
+                )
+                m30 = row.get("matches_played_last_30d")
+                m30_text = (
+                    f"{m30} matches (30d)"
+                    if isinstance(m30, int) and not isinstance(m30, bool)
+                    else "30d unknown"
+                )
+                lines.append(f"- **{name}** (ID {aid_text}, {m30_text})")
+            await interaction.followup.send(
+                _truncate("\n".join(lines), 1900),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
+
+        raw_aid = chosen.get("account_id")
+        if not isinstance(raw_aid, int) or isinstance(raw_aid, bool):
+            await interaction.followup.send(
+                "Could not read an account ID for that player. Try a 17-digit SteamID64.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
+
+        raw_name = chosen.get("personaname")
+        persona_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        raw_30d = chosen.get("matches_played_last_30d")
+        matches_30d = raw_30d if isinstance(raw_30d, int) and not isinstance(raw_30d, bool) else None
+        avatar_url = _steam_avatar_url(chosen)
+        return _ResolvedPlayer(
+            account_id=raw_aid,
+            numeric_lookup=False,
+            persona_name=persona_name,
+            matches_30d=matches_30d,
+            avatar_url=avatar_url,
+        )
+
     async def _fetch_image_bytes(
         self,
         url: str | None,
@@ -1636,17 +2312,20 @@ class Deadlock(commands.Cog):
 
         return await asyncio.shield(task)
 
-    async def _recover_ambiguous_profile_upload(
+    async def _recover_ambiguous_card_upload(
         self,
         interaction: discord.Interaction,
         embed: discord.Embed,
         account_id: int,
+        *,
+        log_prefix: str = "deadlock_profile_card_upload",
     ) -> None:
         try:
             original = await interaction.original_response()
         except (discord.DiscordException, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
             logger.warning(
-                "deadlock_profile_card_upload_recovery_failed account_id=%s stage=fetch error_class=%s",
+                "%s_recovery_failed account_id=%s stage=fetch error_class=%s",
+                log_prefix,
                 account_id,
                 type(exc).__name__,
             )
@@ -1654,7 +2333,8 @@ class Deadlock(commands.Cog):
 
         if getattr(original, "embeds", None) or getattr(original, "attachments", None):
             logger.warning(
-                "deadlock_profile_card_upload_already_delivered account_id=%s",
+                "%s_already_delivered account_id=%s",
+                log_prefix,
                 account_id,
             )
             return
@@ -1667,7 +2347,8 @@ class Deadlock(commands.Cog):
             )
         except (discord.DiscordException, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
             logger.warning(
-                "deadlock_profile_card_upload_recovery_failed account_id=%s stage=edit error_class=%s",
+                "%s_recovery_failed account_id=%s stage=edit error_class=%s",
+                log_prefix,
                 account_id,
                 type(exc).__name__,
             )
@@ -1681,103 +2362,21 @@ class Deadlock(commands.Cog):
     ) -> None:
         await interaction.response.defer(thinking=True)
 
-        if player is None or not player.strip():
-            await interaction.followup.send(
-                "Usage: `/dl profile <player>`. Pass a Steam name, 1-10 digit account ID, or 17-digit SteamID64.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-
-        query = player.strip()
         try:
-            account_id = parse_account_id(query)
-        except InvalidAccountIDError:
-            safe_query = sanitize_display_text(query, max_len=64)
-            await interaction.followup.send(
-                f'Invalid Steam account ID "{safe_query}". Pass a 1-10 digit account ID (up to {MAX_ACCOUNT_ID}), a 17-digit SteamID64, or a Steam name.',
-                allowed_mentions=discord.AllowedMentions.none(),
+            resolved = await self._resolve_player_query(
+                interaction,
+                player,
+                usage_command="profile",
             )
-            return
+            if resolved is None:
+                return
 
-        persona_name: str | None = None
-        matches_30d: int | None = None
-        avatar_url: str | None = None
-        numeric_lookup = account_id is not None
+            account_id = resolved.account_id
+            persona_name = resolved.persona_name
+            matches_30d = resolved.matches_30d
+            avatar_url = resolved.avatar_url
+            numeric_lookup = resolved.numeric_lookup
 
-        try:
-            if not numeric_lookup:
-                try:
-                    search_rows = await self._get_json(
-                        "/v1/players/steam-search",
-                        "/v1/players/steam-search",
-                        params={"search_query": query, "limit": "5"},
-                    )
-                except DeadlockNotFoundError:
-                    search_rows = []
-
-                rows = [r for r in search_rows if isinstance(r, dict)] if isinstance(search_rows, list) else []
-                if not rows:
-                    await interaction.followup.send(
-                        "No Steam player found for that query. Try another Steam name or a 17-digit SteamID64.",
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    return
-
-                exact = [
-                    r
-                    for r in rows
-                    if isinstance(r.get("personaname"), str)
-                    and r["personaname"].strip().casefold() == query.casefold()
-                ]
-                chosen: dict[str, Any] | None = None
-                if len(exact) == 1:
-                    chosen = exact[0]
-                elif len(rows) == 1:
-                    chosen = rows[0]
-
-                if chosen is None:
-                    lines = ["Multiple players matched. Please refine your Steam name or pass an account ID:"]
-                    for row in rows[:3]:
-                        name = sanitize_display_text(
-                            str(row.get("personaname") or "Unknown"),
-                            max_len=64,
-                        )
-                        raw_row_aid = row.get("account_id")
-                        aid_text = (
-                            f"`{raw_row_aid}`"
-                            if isinstance(raw_row_aid, int) and not isinstance(raw_row_aid, bool)
-                            else sanitize_display_text(str(raw_row_aid or "?"), max_len=32)
-                        )
-                        m30 = row.get("matches_played_last_30d")
-                        m30_text = (
-                            f"{m30} matches (30d)"
-                            if isinstance(m30, int) and not isinstance(m30, bool)
-                            else "30d unknown"
-                        )
-                        lines.append(f"- **{name}** (ID {aid_text}, {m30_text})")
-                    await interaction.followup.send(
-                        _truncate("\n".join(lines), 1900),
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    return
-
-                raw_aid = chosen.get("account_id")
-                if not isinstance(raw_aid, int) or isinstance(raw_aid, bool):
-                    await interaction.followup.send(
-                        "Could not read an account ID for that player. Try a 17-digit SteamID64.",
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    return
-                account_id = raw_aid
-                raw_name = chosen.get("personaname")
-                if isinstance(raw_name, str) and raw_name.strip():
-                    persona_name = raw_name.strip()
-                raw_30d = chosen.get("matches_played_last_30d")
-                if isinstance(raw_30d, int) and not isinstance(raw_30d, bool):
-                    matches_30d = raw_30d
-                avatar_url = _steam_avatar_url(chosen)
-
-            assert account_id is not None
             if numeric_lookup:
                 (
                     rank_res,
@@ -2128,7 +2727,12 @@ class Deadlock(commands.Cog):
                     account_id,
                     type(exc).__name__,
                 )
-                await self._recover_ambiguous_profile_upload(interaction, embed, account_id)
+                await self._recover_ambiguous_card_upload(
+                    interaction,
+                    embed,
+                    account_id,
+                    log_prefix="deadlock_profile_card_upload",
+                )
                 return
             except (discord.HTTPException, aiohttp.ClientConnectorError) as exc:
                 logger.warning(
@@ -2142,11 +2746,557 @@ class Deadlock(commands.Cog):
                     account_id,
                     type(exc).__name__,
                 )
-                await self._recover_ambiguous_profile_upload(interaction, embed, account_id)
+                await self._recover_ambiguous_card_upload(
+                    interaction,
+                    embed,
+                    account_id,
+                    log_prefix="deadlock_profile_card_upload",
+                )
                 return
 
         await interaction.followup.send(
             embed=embed,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @dl.command(name="last", description="Show a player's newest Deadlock match result")
+    @app_commands.describe(player="Steam name, 1-10 digit account ID, or 17-digit SteamID64")
+    async def last(
+        self,
+        interaction: discord.Interaction,
+        player: app_commands.Range[str, 1, 64] | None = None,
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+
+        try:
+            resolved = await self._resolve_player_query(
+                interaction,
+                player,
+                usage_command="last",
+            )
+            if resolved is None:
+                return
+
+            account_id = resolved.account_id
+            history_res, heroes_res, items_res, ranks_res, npc_units_res = await asyncio.gather(
+                self._fetch_match_history(account_id),
+                self._get_heroes(),
+                self._get_items(),
+                self._get_ranks(),
+                self._get_npc_units(),
+                return_exceptions=True,
+            )
+            for res in (history_res, heroes_res):
+                if isinstance(res, BaseException):
+                    raise res
+
+            if isinstance(items_res, DeadlockAPIError):
+                logger.warning("deadlock_items_fetch_failed status=%s", items_res.status)
+                items_by_id: dict[int, dict[str, Any]] = {}
+            elif isinstance(items_res, BaseException):
+                raise items_res
+            else:
+                items_by_id = items_res
+
+            if isinstance(ranks_res, DeadlockAPIError):
+                logger.warning("deadlock_ranks_fetch_failed status=%s", ranks_res.status)
+                ranks_map: dict[int, dict[str, Any]] = {}
+            elif isinstance(ranks_res, BaseException):
+                raise ranks_res
+            else:
+                ranks_map = ranks_res
+
+            if isinstance(npc_units_res, DeadlockAPIError):
+                logger.warning("deadlock_npc_units_fetch_failed status=%s", npc_units_res.status)
+                patron_urls: tuple[str | None, str | None] = (None, None)
+            elif isinstance(npc_units_res, BaseException):
+                if not isinstance(npc_units_res, Exception):
+                    raise npc_units_res
+                logger.warning(
+                    "deadlock_npc_units_fetch_failed error=%s",
+                    type(npc_units_res).__name__,
+                )
+                patron_urls = (None, None)
+            else:
+                patron_urls = patron_icon_urls(npc_units_res)
+
+            match_history = history_res
+            heroes_list = heroes_res
+            sorted_history = sort_match_history(match_history)
+            newest_row = next(
+                (
+                    row
+                    for row in sorted_history
+                    if _is_int(row.get("match_id")) and row["match_id"] > 0
+                ),
+                None,
+            )
+            if newest_row is None:
+                display_name = (
+                    sanitize_display_text(resolved.persona_name, max_len=64)
+                    if resolved.persona_name
+                    else f"account {account_id}"
+                )
+                await interaction.followup.send(
+                    f"No matches found for {display_name}.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+
+            match_id = newest_row["match_id"]
+            try:
+                metadata = await self._get_match_metadata(match_id)
+            except DeadlockNotFoundError:
+                logger.info(
+                    "deadlock_match_metadata_not_found account_id=%s match_id=%s",
+                    account_id,
+                    match_id,
+                )
+                hero_names_by_id = {
+                    h["id"]: h["name"]
+                    for h in heroes_list
+                    if isinstance(h, dict)
+                    and _is_int(h.get("id"))
+                    and isinstance(h.get("name"), str)
+                }
+                newest_hid = (
+                    newest_row.get("hero_id") if _is_int(newest_row.get("hero_id")) else None
+                )
+                fallback_hero_raw = hero_names_by_id.get(
+                    newest_hid,
+                    f"Hero #{newest_hid}" if newest_hid is not None else None,
+                )
+                player_team = (
+                    newest_row.get("player_team")
+                    if _is_int(newest_row.get("player_team"))
+                    else None
+                )
+                fallback_embed = _build_last_match_fallback_embed(
+                    player_name=_plain_author_name(resolved.persona_name) or f"account {account_id}",
+                    hero_name=_plain_author_name(fallback_hero_raw),
+                    victory=_player_won_from_row(newest_row),
+                    kills=_nonneg_int(newest_row.get("player_kills")),
+                    deaths=_nonneg_int(newest_row.get("player_deaths")),
+                    assists=_nonneg_int(newest_row.get("player_assists")),
+                    net_worth=_nonneg_int(newest_row.get("net_worth")),
+                    duration_s=_nonneg_int(newest_row.get("match_duration_s")),
+                    your_team_souls=None,
+                    enemy_team_souls=None,
+                    match_id=match_id,
+                    game_mode=(
+                        newest_row.get("game_mode")
+                        if _is_int(newest_row.get("game_mode"))
+                        else None
+                    ),
+                    match_mode=(
+                        newest_row.get("match_mode")
+                        if _is_int(newest_row.get("match_mode"))
+                        else None
+                    ),
+                    player_team=player_team,
+                )
+                await interaction.followup.send(
+                    embed=fallback_embed,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+        except DeadlockAPIError as exc:
+            await interaction.followup.send(
+                exc.user_message,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        match_info = metadata["match_info"]
+        raw_players = match_info.get("players")
+        valid_players = (
+            [p for p in raw_players if isinstance(p, dict)]
+            if isinstance(raw_players, list)
+            else []
+        )
+
+        hero_names_by_id = {
+            h["id"]: h["name"]
+            for h in heroes_list
+            if isinstance(h, dict)
+            and _is_int(h.get("id"))
+            and isinstance(h.get("name"), str)
+        }
+        hero_icons_by_id: dict[int, str] = {}
+        for h in heroes_list:
+            if isinstance(h, dict) and _is_int(h.get("id")):
+                icon_url = hero_icon_url(h)
+                if icon_url is not None:
+                    hero_icons_by_id[h["id"]] = icon_url
+
+        queried_raw_player = next(
+            (p for p in valid_players if p.get("account_id") == account_id),
+            None,
+        )
+        queried_stats = extract_queried_player_stats(queried_raw_player)
+        final_build_items = extract_final_build_items(
+            queried_raw_player.get("items") if isinstance(queried_raw_player, dict) else None,
+            items_by_id,
+        )
+        unique_item_urls: list[tuple[int, str | None]] = []
+        seen_item_ids: set[int] = set()
+        for build_item in final_build_items:
+            if build_item.item_id not in seen_item_ids:
+                seen_item_ids.add(build_item.item_id)
+                unique_item_urls.append(
+                    (build_item.item_id, item_icon_url(items_by_id.get(build_item.item_id)))
+                )
+
+        unique_account_ids = list(
+            dict.fromkeys(
+                aid
+                for aid in (
+                    *(p.get("account_id") for p in valid_players),
+                    account_id,
+                )
+                if _is_int(aid) and 0 < aid <= MAX_ACCOUNT_ID
+            )
+        )
+        unique_hero_ids = list(
+            dict.fromkeys(
+                hid
+                for hid in (
+                    *(p.get("hero_id") for p in valid_players),
+                    newest_row.get("hero_id"),
+                )
+                if _is_int(hid)
+            )
+        )
+
+        async def _fetch_steam_and_avatar() -> tuple[dict[int, str], bytes | None]:
+            names, avatars = await self._fetch_steam_profiles(unique_account_ids)
+            avatar_url = avatars.get(account_id) or resolved.avatar_url
+            avatar_raw: bytes | None = None
+            if avatar_url:
+                avatar_raw = await self._fetch_image_bytes(
+                    avatar_url,
+                    allow_steam_avatar=True,
+                )
+            return names, avatar_raw
+
+        prep_results = await asyncio.gather(
+            _fetch_steam_and_avatar(),
+            self._get_patron_icon(0, patron_urls[0]),
+            self._get_patron_icon(1, patron_urls[1]),
+            *(self._get_hero_icon(hid, hero_icons_by_id.get(hid)) for hid in unique_hero_ids),
+            *(self._get_item_icon(iid, url) for iid, url in unique_item_urls),
+            return_exceptions=True,
+        )
+        for res in prep_results:
+            if isinstance(res, BaseException) and not isinstance(res, Exception):
+                raise res
+
+        steam_names: dict[int, str] = {}
+        avatar_bytes: bytes | None = None
+        if isinstance(prep_results[0], tuple) and len(prep_results[0]) == 2:
+            raw_names, raw_avatar = prep_results[0]
+            if isinstance(raw_names, dict):
+                steam_names = raw_names
+            if isinstance(raw_avatar, bytes):
+                avatar_bytes = raw_avatar
+
+        team0_icon_bytes = prep_results[1] if isinstance(prep_results[1], bytes) else None
+        team1_icon_bytes = prep_results[2] if isinstance(prep_results[2], bytes) else None
+
+        hero_offset = 3
+        item_offset = hero_offset + len(unique_hero_ids)
+        hero_icon_bytes: dict[int, bytes | None] = {
+            hid: (res if isinstance(res, bytes) else None)
+            for hid, res in zip(unique_hero_ids, prep_results[hero_offset:item_offset])
+        }
+        item_icon_bytes: dict[int, bytes | None] = {
+            iid: (res if isinstance(res, bytes) else None)
+            for (iid, _), res in zip(unique_item_urls, prep_results[item_offset:])
+        }
+
+        winning_team = (
+            match_info.get("winning_team")
+            if _is_int(match_info.get("winning_team"))
+            else None
+        )
+        plain_resolved_name = _plain_author_name(resolved.persona_name)
+
+        card_players: list[MatchPlayer] = []
+        queried_card_player: MatchPlayer | None = None
+        for row in valid_players:
+            p_aid = row.get("account_id") if _is_int(row.get("account_id")) else None
+            p_team = row.get("team") if _is_int(row.get("team")) else None
+            p_hid = row.get("hero_id") if _is_int(row.get("hero_id")) else None
+            raw_hero = hero_names_by_id.get(
+                p_hid,
+                f"Hero #{p_hid}" if p_hid is not None else None,
+            )
+            p_hero_name = _plain_author_name(raw_hero)
+            is_queried = p_aid == account_id
+            p_name = steam_names.get(p_aid) if p_aid is not None else None
+            if p_name is None and is_queried and plain_resolved_name:
+                p_name = plain_resolved_name
+
+            raw_mvp = row.get("mvp_rank")
+            p_mvp = raw_mvp if _is_int(raw_mvp) and raw_mvp in (1, 2, 3) else None
+            p_player_damage, p_boss_damage, p_player_healing = extract_player_combat_stats(row)
+
+            mp = MatchPlayer(
+                account_id=p_aid,
+                team=p_team,
+                hero_name=p_hero_name,
+                player_name=p_name,
+                kills=_nonneg_int(row.get("kills")),
+                deaths=_nonneg_int(row.get("deaths")),
+                assists=_nonneg_int(row.get("assists")),
+                net_worth=_nonneg_int(row.get("net_worth")),
+                level=_nonneg_int(row.get("level")),
+                won=_player_won_from_row(row, winning_team),
+                is_queried=is_queried,
+                icon_png=hero_icon_bytes.get(p_hid) if p_hid is not None else None,
+                assigned_lane=_nonneg_int(row.get("assigned_lane")),
+                player_slot=_nonneg_int(row.get("player_slot")),
+                mvp_rank=p_mvp,
+                player_damage=p_player_damage,
+                boss_damage=p_boss_damage,
+                player_healing=p_player_healing,
+            )
+            card_players.append(mp)
+            if is_queried and queried_card_player is None:
+                queried_card_player = mp
+
+        queried_team: int | None = None
+        if queried_card_player is not None and _is_int(queried_card_player.team):
+            queried_team = queried_card_player.team
+        elif _is_int(newest_row.get("player_team")):
+            queried_team = newest_row["player_team"]
+
+        victory: bool | None = (
+            queried_card_player.won
+            if queried_card_player is not None and isinstance(queried_card_player.won, bool)
+            else _player_won_from_row(newest_row, winning_team)
+        )
+
+        duration_s = _nonneg_int(match_info.get("duration_s"))
+        if duration_s is None:
+            duration_s = _nonneg_int(newest_row.get("match_duration_s"))
+
+        raw_start_time = match_info.get("start_time")
+        if not (_is_int(raw_start_time) and raw_start_time > 0):
+            raw_start_time = newest_row.get("start_time")
+        start_time = raw_start_time if _is_int(raw_start_time) and raw_start_time > 0 else None
+
+        game_mode = (
+            match_info.get("game_mode")
+            if _is_int(match_info.get("game_mode"))
+            else (
+                newest_row.get("game_mode")
+                if _is_int(newest_row.get("game_mode"))
+                else None
+            )
+        )
+        match_mode = (
+            match_info.get("match_mode")
+            if _is_int(match_info.get("match_mode"))
+            else (
+                newest_row.get("match_mode")
+                if _is_int(newest_row.get("match_mode"))
+                else None
+            )
+        )
+
+        newest_hid = newest_row.get("hero_id") if _is_int(newest_row.get("hero_id")) else None
+        fallback_hero_raw = hero_names_by_id.get(
+            newest_hid,
+            f"Hero #{newest_hid}" if newest_hid is not None else None,
+        )
+        queried_hero_name = (
+            queried_card_player.hero_name
+            if queried_card_player is not None and queried_card_player.hero_name
+            else _plain_author_name(fallback_hero_raw)
+        )
+        queried_player_name = (
+            (queried_card_player.player_name if queried_card_player is not None else None)
+            or steam_names.get(account_id)
+            or plain_resolved_name
+            or f"account {account_id}"
+        )
+
+        raw_rank_data = (
+            queried_raw_player.get("player_rank_data")
+            if isinstance(queried_raw_player, dict)
+            else None
+        )
+        rank_change = extract_rank_change(raw_rank_data)
+        initial_rank_label: str | None = None
+        if isinstance(raw_rank_data, Mapping):
+            init_badge = raw_rank_data.get("initial_display_rank")
+            if _is_int(init_badge) and init_badge > 0:
+                init_tier, init_subrank = decompose_badge(init_badge)
+                tier_info = ranks_map.get(init_tier, {}) if isinstance(ranks_map, Mapping) else {}
+                raw_tier_name = str(tier_info.get("name") or f"Tier {init_tier}")
+                plain_tier_name = _plain_author_name(raw_tier_name) or f"Tier {init_tier}"
+                roman = roman_subrank(init_subrank)
+                initial_rank_label = f"{plain_tier_name} {roman}".strip()
+            elif _is_int(init_badge) and init_badge == 0:
+                initial_rank_label = "Unranked"
+
+        soul_lead_series = compute_soul_lead_series(valid_players)
+        death_times = extract_death_times(queried_raw_player)
+        card_items = tuple(
+            MatchItem(
+                item_id=build_item.item_id,
+                name=build_item.name,
+                slot_type=build_item.slot_type,
+                icon_png=item_icon_bytes.get(build_item.item_id),
+            )
+            for build_item in final_build_items
+        )
+
+        q_kills = (
+            queried_card_player.kills
+            if queried_card_player is not None and queried_card_player.kills is not None
+            else _nonneg_int(newest_row.get("player_kills"))
+        )
+        q_deaths = (
+            queried_card_player.deaths
+            if queried_card_player is not None and queried_card_player.deaths is not None
+            else _nonneg_int(newest_row.get("player_deaths"))
+        )
+        q_assists = (
+            queried_card_player.assists
+            if queried_card_player is not None and queried_card_player.assists is not None
+            else _nonneg_int(newest_row.get("player_assists"))
+        )
+        q_souls = (
+            queried_card_player.net_worth
+            if queried_card_player is not None and queried_card_player.net_worth is not None
+            else _nonneg_int(newest_row.get("net_worth"))
+        )
+
+        if queried_team is not None:
+            your_team_nw = [
+                p.net_worth
+                for p in card_players
+                if p.team == queried_team and _nonneg_int(p.net_worth) is not None
+            ]
+            enemy_team_nw = [
+                p.net_worth
+                for p in card_players
+                if p.team != queried_team and _nonneg_int(p.net_worth) is not None
+            ]
+            your_team_souls = sum(your_team_nw) if your_team_nw else None
+            enemy_team_souls = sum(enemy_team_nw) if enemy_team_nw else None
+        else:
+            your_team_souls = None
+            enemy_team_souls = None
+
+        card_data = MatchCardData(
+            match_id=match_id,
+            duration_s=duration_s,
+            start_time=start_time,
+            now=self._utc_now(),
+            match_mode=match_mode,
+            queried_team=queried_team,
+            victory=victory,
+            players=tuple(card_players),
+            hero_name=queried_hero_name,
+            queried_account_id=account_id,
+            queried_player_name=queried_player_name,
+            avatar_png=avatar_bytes,
+            rank_change=rank_change,
+            initial_rank_label=initial_rank_label,
+            soul_lead_series=soul_lead_series,
+            death_times=death_times,
+            queried_stats=queried_stats,
+            items=card_items,
+            team0_icon_png=team0_icon_bytes,
+            team1_icon_png=team1_icon_bytes,
+        )
+
+        caption = _format_last_match_caption(
+            player_name=queried_player_name,
+            victory=victory,
+            kills=q_kills,
+            deaths=q_deaths,
+            assists=q_assists,
+            net_worth=q_souls,
+            duration_s=duration_s,
+        )
+        fallback_embed = _build_last_match_fallback_embed(
+            player_name=queried_player_name,
+            hero_name=queried_hero_name,
+            victory=victory,
+            kills=q_kills,
+            deaths=q_deaths,
+            assists=q_assists,
+            net_worth=q_souls,
+            duration_s=duration_s,
+            your_team_souls=your_team_souls,
+            enemy_team_souls=enemy_team_souls,
+            match_id=match_id,
+            game_mode=game_mode,
+            match_mode=match_mode,
+            player_team=queried_team,
+        )
+
+        card_png: bytes | None = None
+        try:
+            card_png = await asyncio.to_thread(render_match_card, card_data)
+        except Exception as exc:
+            logger.warning(
+                "deadlock_match_card_failed account_id=%s match_id=%s error_class=%s",
+                account_id,
+                match_id,
+                type(exc).__name__,
+            )
+
+        if card_png:
+            try:
+                await interaction.followup.send(
+                    content=caption,
+                    file=discord.File(io.BytesIO(card_png), filename=f"match_{match_id}.png"),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            except discord.DiscordServerError as exc:
+                logger.warning(
+                    "deadlock_match_card_upload_failed account_id=%s match_id=%s error_class=%s",
+                    account_id,
+                    match_id,
+                    type(exc).__name__,
+                )
+                await self._recover_ambiguous_card_upload(
+                    interaction,
+                    fallback_embed,
+                    account_id,
+                    log_prefix="deadlock_match_card_upload",
+                )
+                return
+            except (discord.HTTPException, aiohttp.ClientConnectorError) as exc:
+                logger.warning(
+                    "deadlock_match_card_upload_failed account_id=%s match_id=%s error_class=%s",
+                    account_id,
+                    match_id,
+                    type(exc).__name__,
+                )
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                logger.warning(
+                    "deadlock_match_card_upload_failed account_id=%s match_id=%s error_class=%s",
+                    account_id,
+                    match_id,
+                    type(exc).__name__,
+                )
+                await self._recover_ambiguous_card_upload(
+                    interaction,
+                    fallback_embed,
+                    account_id,
+                    log_prefix="deadlock_match_card_upload",
+                )
+                return
+
+        await interaction.followup.send(
+            embed=fallback_embed,
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
