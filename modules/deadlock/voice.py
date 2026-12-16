@@ -232,13 +232,12 @@ def voice_caption(
     text: str | None = None,
 ) -> str:
     """Format a single-line caption for a hero voice clip."""
-    clean_hero = " ".join(hero_name.split())
     if isinstance(text, str):
         clean_text = " ".join(text.split()).translate(_INNER_QUOTE_TABLE)
         if clean_text:
+            clean_hero = " ".join(hero_name.split())
             return f'"{clean_text}" - {clean_hero}'
-    clean_clip = " ".join(clip_name.split())
-    return f"{clean_hero} · {clean_clip}"
+    return " ".join(clip_name.split())
 
 
 def replay_hint(clip_name: str) -> str:

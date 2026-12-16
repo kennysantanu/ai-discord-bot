@@ -408,15 +408,15 @@ class VoiceCaptionAndReplayTests(unittest.TestCase):
     def test_formats_single_line_caption_without_text(self) -> None:
         self.assertEqual(
             voice_caption("Haze", "haze_effort_dash_01"),
-            "Haze · haze_effort_dash_01",
+            "haze_effort_dash_01",
         )
         self.assertEqual(
             voice_caption("  Grey\nTalon  ", "  gt_dash_01\t"),
-            "Grey Talon · gt_dash_01",
+            "gt_dash_01",
         )
         self.assertEqual(
             voice_caption("Haze", "haze_effort_dash_01", "   "),
-            "Haze · haze_effort_dash_01",
+            "haze_effort_dash_01",
         )
 
     def test_formats_single_line_quoted_caption_with_text(self) -> None:
