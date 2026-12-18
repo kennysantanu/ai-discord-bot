@@ -2684,6 +2684,8 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             _make_match(
                 902,
                 start_time=SEASON_START + 200,
+                game_mode=99,
+                match_mode=MATCH_MODE_RANKED,
                 hero_id=5,
                 outcome=PLAYER_OUTCOME_LOSS,
                 kills=2,
@@ -2707,6 +2709,8 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             _make_match(
                 904,
                 start_time=SEASON_START + 400,
+                game_mode=GAME_MODE_STREET_BRAWL,
+                match_mode=MATCH_MODE_UNRANKED,
                 hero_id=99,
                 outcome=PLAYER_OUTCOME_WIN,
                 kills=9,
@@ -2718,6 +2722,8 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             _make_match(
                 905,
                 start_time=SEASON_START + 500,
+                game_mode=GAME_MODE_NORMAL,
+                match_mode=MATCH_MODE_UNRANKED,
                 hero_id=2,
                 outcome=PLAYER_OUTCOME_LOSS,
                 kills=3,
@@ -2729,6 +2735,8 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             _make_match(
                 906,
                 start_time=SEASON_START + 600,
+                game_mode=GAME_MODE_NORMAL,
+                match_mode=MATCH_MODE_RANKED,
                 hero_id=1,
                 outcome=PLAYER_OUTCOME_WIN,
                 kills=12,
@@ -2754,12 +2762,61 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             card_data.recent_matches,
             (
-                deadlock_cog.RecentMatch("Seven", True, 12, 1, 9, 41_500, 1_865),
-                deadlock_cog.RecentMatch("Infernus", False, 3, 7, 6, 28_000, 2_100),
-                deadlock_cog.RecentMatch("Hero #99", True, 9, 2, 11, 35_000, 1_900),
-                deadlock_cog.RecentMatch("unknown", None, None, 4, 6, None, None),
-                deadlock_cog.RecentMatch("Wraith", False, 2, 5, 4, 18_000, 1_200),
+                deadlock_cog.RecentMatch("Seven", True, 12, 1, 9, 41_500, 1_865, mode_initial="R"),
+                deadlock_cog.RecentMatch("Infernus", False, 3, 7, 6, 28_000, 2_100, mode_initial="S"),
+                deadlock_cog.RecentMatch("Hero #99", True, 9, 2, 11, 35_000, 1_900, mode_initial="B"),
+                deadlock_cog.RecentMatch("unknown", None, None, 4, 6, None, None, mode_initial="?"),
+                deadlock_cog.RecentMatch("Wraith", False, 2, 5, 4, 18_000, 1_200, mode_initial="?"),
             ),
+        )
+
+    def test_profile_match_mode_initial_mapping(self) -> None:
+        self.assertEqual(
+            deadlock_cog._profile_match_mode_initial(GAME_MODE_STREET_BRAWL, MATCH_MODE_UNRANKED),
+            "B",
+        )
+        self.assertEqual(
+            deadlock_cog._profile_match_mode_initial(GAME_MODE_STREET_BRAWL, MATCH_MODE_RANKED),
+            "B",
+        )
+        self.assertEqual(
+            deadlock_cog._profile_match_mode_initial(GAME_MODE_STREET_BRAWL, None),
+            "B",
+        )
+        self.assertEqual(
+            deadlock_cog._profile_match_mode_initial(GAME_MODE_NORMAL, MATCH_MODE_RANKED),
+            "R",
+        )
+        self.assertEqual(
+            deadlock_cog._profile_match_mode_initial(GAME_MODE_NORMAL, MATCH_MODE_UNRANKED),
+            "S",
+        )
+        for game_mode, match_mode in (
+            (GAME_MODE_NORMAL, None),
+            (GAME_MODE_NORMAL, 99),
+            (GAME_MODE_NORMAL, True),
+            (None, MATCH_MODE_RANKED),
+            (99, MATCH_MODE_UNRANKED),
+            (True, MATCH_MODE_UNRANKED),
+        ):
+            self.assertEqual(
+                deadlock_cog._profile_match_mode_initial(game_mode, match_mode),
+                "?",
+                msg=f"game_mode={game_mode!r}, match_mode={match_mode!r}",
+            )
+
+    def test_profile_card_digest_changes_when_mode_initial_changes(self) -> None:
+        match_r = deadlock_cog.RecentMatch("Seven", True, 10, 2, 8, 32_000, 1_800, mode_initial="R")
+        match_s = deadlock_cog.RecentMatch("Seven", True, 10, 2, 8, 32_000, 1_800, mode_initial="S")
+        data_r = deadlock_cog.ProfileCardData(
+            player_name="Seven", account_id=408107262, recent_matches=(match_r,)
+        )
+        data_s = deadlock_cog.ProfileCardData(
+            player_name="Seven", account_id=408107262, recent_matches=(match_s,)
+        )
+        self.assertNotEqual(
+            deadlock_cog._profile_card_input_digest(data_r, avatar_url=AVATAR, emblem_url=BADGE_URL),
+            deadlock_cog._profile_card_input_digest(data_s, avatar_url=AVATAR, emblem_url=BADGE_URL),
         )
 
     async def test_profile_passes_ordered_api_tier_labels_to_card_renderer(self) -> None:

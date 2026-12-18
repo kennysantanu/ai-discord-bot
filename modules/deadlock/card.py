@@ -38,6 +38,10 @@ COLOR_GOLD = "#C8A44B"
 COLOR_TRACK = "#2A2D36"
 COLOR_POSITIVE = "#43B581"
 COLOR_NEGATIVE = "#ED4245"
+COLOR_MATCH_WIN_BG = "#2D5449"
+COLOR_MATCH_WIN_BORDER = "#3C8769"
+COLOR_MATCH_LOSS_BG = "#642F35"
+COLOR_MATCH_LOSS_BORDER = "#AA3C42"
 
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 _FONT_PATHS = {
@@ -72,6 +76,7 @@ class RecentMatch:
     net_worth: int | None = None
     duration_s: int | None = None
     hero_icon_png: bytes | None = None
+    mode_initial: str = "?"
 
 
 @dataclass(frozen=True)
@@ -896,11 +901,20 @@ def render_profile_card(
         for idx, match in enumerate(recent_rows):
             ry = match_row_y0 + idx * match_row_stride
             cy = ry + match_row_h / 2
+            if match.won is True:
+                row_fill = COLOR_MATCH_WIN_BG
+                row_outline = COLOR_MATCH_WIN_BORDER
+            elif match.won is False:
+                row_fill = COLOR_MATCH_LOSS_BG
+                row_outline = COLOR_MATCH_LOSS_BORDER
+            else:
+                row_fill = COLOR_SURFACE
+                row_outline = COLOR_SURFACE_BORDER
             draw.rounded_rectangle(
                 (48, ry, CARD_WIDTH - 48, ry + match_row_h),
                 radius=12,
-                fill=COLOR_SURFACE,
-                outline=COLOR_SURFACE_BORDER,
+                fill=row_fill,
+                outline=row_outline,
                 width=1,
             )
 
@@ -927,20 +941,16 @@ def render_profile_card(
                 anchor="lm",
             )
 
-            if match.won is True:
-                outcome_text = "W"
-                outcome_color = COLOR_POSITIVE
-            elif match.won is False:
-                outcome_text = "L"
-                outcome_color = COLOR_NEGATIVE
-            else:
-                outcome_text = "?"
-                outcome_color = COLOR_TEXT_MUTED
+            mode_text = (
+                match.mode_initial
+                if isinstance(match.mode_initial, str) and match.mode_initial in ("S", "R", "B")
+                else "?"
+            )
             draw.text(
                 (360, cy),
-                outcome_text,
+                mode_text,
                 font=font_match_hero,
-                fill=outcome_color,
+                fill=COLOR_TEXT_PRIMARY,
                 anchor="mm",
             )
 
