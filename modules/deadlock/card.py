@@ -17,7 +17,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps, UnidentifiedImageError
 
 CARD_WIDTH = 900
 CARD_HEIGHT = 1404
@@ -38,6 +38,20 @@ COLOR_GOLD = "#C8A44B"
 COLOR_TRACK = "#2A2D36"
 COLOR_POSITIVE = "#43B581"
 COLOR_NEGATIVE = "#ED4245"
+COLOR_MATCH_WIN_GRADIENT_TOP = "#2A4B40"
+COLOR_MATCH_WIN_GRADIENT_BOTTOM = "#172A24"
+COLOR_MATCH_WIN_BORDER = "#6BE0B8"
+COLOR_MATCH_WIN_GLOW = "#43B581"
+COLOR_MATCH_LOSS_GRADIENT_TOP = "#5B2930"
+COLOR_MATCH_LOSS_GRADIENT_BOTTOM = "#2C161A"
+COLOR_MATCH_LOSS_BORDER = "#FF6F75"
+COLOR_MATCH_LOSS_GLOW = "#ED4245"
+MATCH_ROW_CORNER_RADIUS = 12
+MATCH_ROW_GLOW_ALPHA = 150
+MATCH_ROW_GLOW_BLUR_RADIUS = 6
+MATCH_ROW_GLOW_PADDING = 18
+MATCH_ROW_GLOSS_ALPHA = 18
+MATCH_ROW_GLOSS_HEIGHT_RATIO = 0.55
 
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 _FONT_PATHS = {
@@ -72,6 +86,7 @@ class RecentMatch:
     net_worth: int | None = None
     duration_s: int | None = None
     hero_icon_png: bytes | None = None
+    mode_initial: str = "?"
 
 
 @dataclass(frozen=True)
@@ -316,6 +331,92 @@ def _draw_hero_portrait(
         font=font,
         fill=COLOR_TEXT_MUTED,
         anchor="mm",
+    )
+
+
+def _draw_match_row_glow(
+    canvas: Image.Image,
+    *,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    glow_color: str,
+) -> None:
+    row_w = x1 - x0 + 1
+    row_h = y1 - y0 + 1
+    pad = MATCH_ROW_GLOW_PADDING
+    glow_w = row_w + 2 * pad
+    glow_h = row_h + 2 * pad
+
+    alpha_mask = Image.new("L", (glow_w, glow_h), 0)
+    ImageDraw.Draw(alpha_mask).rounded_rectangle(
+        (pad, pad, pad + row_w - 1, pad + row_h - 1),
+        radius=MATCH_ROW_CORNER_RADIUS,
+        fill=MATCH_ROW_GLOW_ALPHA,
+    )
+    blurred_alpha = alpha_mask.filter(
+        ImageFilter.GaussianBlur(radius=MATCH_ROW_GLOW_BLUR_RADIUS)
+    )
+    r, g, b = ImageColor.getrgb(glow_color)
+    glow_layer = Image.new("RGBA", (glow_w, glow_h), (r, g, b, 255))
+    glow_layer.putalpha(blurred_alpha)
+    canvas.alpha_composite(glow_layer, dest=(x0 - pad, y0 - pad))
+
+
+def _draw_match_row_background(
+    canvas: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    *,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    top_color: str,
+    bottom_color: str,
+    border_color: str,
+) -> None:
+    row_w = x1 - x0 + 1
+    row_h = y1 - y0 + 1
+    top_r, top_g, top_b = ImageColor.getrgb(top_color)
+    bot_r, bot_g, bot_b = ImageColor.getrgb(bottom_color)
+
+    gradient_strip = Image.new("RGBA", (1, row_h))
+    gloss_strip = Image.new("RGBA", (1, row_h))
+    denom = max(1, row_h - 1)
+    gloss_span = row_h * MATCH_ROW_GLOSS_HEIGHT_RATIO
+
+    for ly in range(row_h):
+        t = ly / denom
+        r = round(top_r + (bot_r - top_r) * t)
+        g = round(top_g + (bot_g - top_g) * t)
+        b = round(top_b + (bot_b - top_b) * t)
+        gradient_strip.putpixel((0, ly), (r, g, b, 255))
+
+        gloss_alpha = (
+            round(MATCH_ROW_GLOSS_ALPHA * (1.0 - ly / gloss_span))
+            if ly < gloss_span
+            else 0
+        )
+        gloss_strip.putpixel((0, ly), (255, 255, 255, gloss_alpha))
+
+    composited_strip = Image.alpha_composite(gradient_strip, gloss_strip)
+    row_layer = composited_strip.resize((row_w, row_h), resample=Image.Resampling.NEAREST)
+
+    rounded_mask = Image.new("L", (row_w, row_h), 0)
+    ImageDraw.Draw(rounded_mask).rounded_rectangle(
+        (0, 0, row_w - 1, row_h - 1),
+        radius=MATCH_ROW_CORNER_RADIUS,
+        fill=255,
+    )
+    row_layer.putalpha(rounded_mask)
+    canvas.alpha_composite(row_layer, dest=(x0, y0))
+
+    draw.rounded_rectangle(
+        (x0, y0, x1, y1),
+        radius=MATCH_ROW_CORNER_RADIUS,
+        outline=border_color,
+        width=1,
     )
 
 
@@ -868,7 +969,7 @@ def render_profile_card(
     if not recent_rows:
         draw.rounded_rectangle(
             (48, match_row_y0, CARD_WIDTH - 48, match_row_y0 + match_row_h),
-            radius=12,
+            radius=MATCH_ROW_CORNER_RADIUS,
             fill=COLOR_SURFACE,
             outline=COLOR_SURFACE_BORDER,
             width=1,
@@ -893,16 +994,63 @@ def render_profile_card(
                 fill=COLOR_TEXT_MUTED,
                 anchor="rt",
             )
+        row_x0 = 48
+        row_x1 = CARD_WIDTH - 48
+        for idx, match in enumerate(recent_rows):
+            ry = match_row_y0 + idx * match_row_stride
+            if match.won is True:
+                _draw_match_row_glow(
+                    canvas,
+                    x0=row_x0,
+                    y0=ry,
+                    x1=row_x1,
+                    y1=ry + match_row_h,
+                    glow_color=COLOR_MATCH_WIN_GLOW,
+                )
+            elif match.won is False:
+                _draw_match_row_glow(
+                    canvas,
+                    x0=row_x0,
+                    y0=ry,
+                    x1=row_x1,
+                    y1=ry + match_row_h,
+                    glow_color=COLOR_MATCH_LOSS_GLOW,
+                )
         for idx, match in enumerate(recent_rows):
             ry = match_row_y0 + idx * match_row_stride
             cy = ry + match_row_h / 2
-            draw.rounded_rectangle(
-                (48, ry, CARD_WIDTH - 48, ry + match_row_h),
-                radius=12,
-                fill=COLOR_SURFACE,
-                outline=COLOR_SURFACE_BORDER,
-                width=1,
-            )
+            if match.won is True:
+                _draw_match_row_background(
+                    canvas,
+                    draw,
+                    x0=row_x0,
+                    y0=ry,
+                    x1=row_x1,
+                    y1=ry + match_row_h,
+                    top_color=COLOR_MATCH_WIN_GRADIENT_TOP,
+                    bottom_color=COLOR_MATCH_WIN_GRADIENT_BOTTOM,
+                    border_color=COLOR_MATCH_WIN_BORDER,
+                )
+            elif match.won is False:
+                _draw_match_row_background(
+                    canvas,
+                    draw,
+                    x0=row_x0,
+                    y0=ry,
+                    x1=row_x1,
+                    y1=ry + match_row_h,
+                    top_color=COLOR_MATCH_LOSS_GRADIENT_TOP,
+                    bottom_color=COLOR_MATCH_LOSS_GRADIENT_BOTTOM,
+                    border_color=COLOR_MATCH_LOSS_BORDER,
+                )
+            else:
+                draw.rounded_rectangle(
+                    (row_x0, ry, row_x1, ry + match_row_h),
+                    radius=MATCH_ROW_CORNER_RADIUS,
+                    fill=COLOR_SURFACE,
+                    outline=COLOR_SURFACE_BORDER,
+                    width=1,
+                )
 
             cleaned_hero = _clean_single_line(match.hero_name)
             hero_text = cleaned_hero if cleaned_hero else "unknown"
@@ -927,20 +1075,16 @@ def render_profile_card(
                 anchor="lm",
             )
 
-            if match.won is True:
-                outcome_text = "W"
-                outcome_color = COLOR_POSITIVE
-            elif match.won is False:
-                outcome_text = "L"
-                outcome_color = COLOR_NEGATIVE
-            else:
-                outcome_text = "?"
-                outcome_color = COLOR_TEXT_MUTED
+            mode_text = (
+                match.mode_initial
+                if isinstance(match.mode_initial, str) and match.mode_initial in ("S", "R", "B")
+                else "?"
+            )
             draw.text(
                 (360, cy),
-                outcome_text,
+                mode_text,
                 font=font_match_hero,
-                fill=outcome_color,
+                fill=COLOR_TEXT_PRIMARY,
                 anchor="mm",
             )
 

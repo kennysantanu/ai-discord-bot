@@ -592,12 +592,12 @@ class ProfileCardRendererTests(unittest.TestCase):
     def test_recent_matches_render_rows_colors_and_missing_values(self) -> None:
         base = _full_fixture()
         matches = (
-            RecentMatch("Seven", True, 12, 1, 9, 41_500, 1_865),
-            RecentMatch("Infernus", False, 3, 7, 6, 28_000, 3_725),
-            RecentMatch("Mo & Krill", None, 5, None, 3, None, None),
-            RecentMatch("", False, None, None, None, 0, 0),
+            RecentMatch("Seven", True, 12, 1, 9, 41_500, 1_865, mode_initial="R"),
+            RecentMatch("Infernus", False, 3, 7, 6, 28_000, 3_725, mode_initial="S"),
+            RecentMatch("Mo & Krill", None, 5, None, 3, None, None, mode_initial="B"),
+            RecentMatch("", False, None, None, None, 0, 0, mode_initial="X"),
             RecentMatch("Haze", True, 7, 4, 8, 30_100, 1_500),
-            RecentMatch("ShouldNotAppear", True, 1, 1, 1, 10_000, 900),
+            RecentMatch("ShouldNotAppear", True, 1, 1, 1, 10_000, 900, mode_initial="R"),
         )
         data = ProfileCardData(**{**base.__dict__, "recent_matches": matches})
 
@@ -613,8 +613,82 @@ class ProfileCardRendererTests(unittest.TestCase):
 
         self.assertTrue(png.startswith(PNG_SIGNATURE))
         self.assertGreater(len(png), 10_240)
+        self.assertFalse(hasattr(card_mod, "COLOR_MATCH_WIN_BG"))
+        self.assertFalse(hasattr(card_mod, "COLOR_MATCH_LOSS_BG"))
+        win_border_rgb = ImageColor.getrgb(card_mod.COLOR_MATCH_WIN_BORDER)
+        loss_border_rgb = ImageColor.getrgb(card_mod.COLOR_MATCH_LOSS_BORDER)
+        win_top_rgb = ImageColor.getrgb(card_mod.COLOR_MATCH_WIN_GRADIENT_TOP)
+        loss_top_rgb = ImageColor.getrgb(card_mod.COLOR_MATCH_LOSS_GRADIENT_TOP)
+        neutral_bg_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE)
+        neutral_border_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE_BORDER)
+        panel_rgb = ImageColor.getrgb(card_mod.COLOR_PANEL)
+        panel_border_rgb = ImageColor.getrgb(card_mod.COLOR_PANEL_BORDER)
         with Image.open(io.BytesIO(png)) as img:
             self.assertEqual(img.size, (CARD_WIDTH, CARD_HEIGHT))
+            row_kinds = ("win", "loss", "neutral", "loss", "win")
+            for idx, kind in enumerate(row_kinds):
+                ry = 1036 + idx * 66
+                top_px = img.getpixel((836, ry + 2))
+                mid_px = img.getpixel((836, ry + 28))
+                bot_px = img.getpixel((836, ry + 54))
+                left_glow = img.getpixel((44, ry + 28))
+                right_glow = img.getpixel((856, ry + 28))
+                self.assertEqual(img.getpixel((24, ry + 28)), panel_border_rgb, msg=f"row {idx} panel border")
+
+                if kind == "win":
+                    for border_pt in ((450, ry), (450, ry + 56), (48, ry + 28), (852, ry + 28)):
+                        self.assertEqual(img.getpixel(border_pt), win_border_rgb, msg=f"row {idx} border {border_pt}")
+                    self.assertGreater(top_px[1], top_px[0], msg=f"row {idx} top green")
+                    self.assertGreater(top_px[1], top_px[2], msg=f"row {idx} top green")
+                    self.assertGreater(bot_px[1], bot_px[0], msg=f"row {idx} bottom green")
+                    self.assertGreater(bot_px[1], bot_px[2], msg=f"row {idx} bottom green")
+                    self.assertNotEqual(top_px, bot_px, msg=f"row {idx} gradient")
+                    self.assertGreater(sum(top_px), sum(bot_px), msg=f"row {idx} top brighter")
+                    self.assertGreater(sum(img.getpixel((836, ry + 1))), sum(win_top_rgb), msg=f"row {idx} top gloss")
+                    glow_samples = [left_glow, right_glow]
+                    if idx == 0:
+                        glow_samples.append(img.getpixel((450, ry - 4)))
+                    if idx == 4:
+                        glow_samples.append(img.getpixel((450, ry + 56 + 4)))
+                    for glow_px in glow_samples:
+                        self.assertNotEqual(glow_px, panel_rgb, msg=f"row {idx} win glow")
+                        self.assertGreater(glow_px[1] - panel_rgb[1], 0, msg=f"row {idx} win glow green lift")
+                        self.assertGreater(
+                            glow_px[1] - panel_rgb[1],
+                            glow_px[0] - panel_rgb[0],
+                            msg=f"row {idx} win glow green dominant",
+                        )
+                elif kind == "loss":
+                    for border_pt in ((450, ry), (450, ry + 56), (48, ry + 28), (852, ry + 28)):
+                        self.assertEqual(img.getpixel(border_pt), loss_border_rgb, msg=f"row {idx} border {border_pt}")
+                    self.assertGreater(top_px[0], top_px[1], msg=f"row {idx} top red")
+                    self.assertGreater(top_px[0], top_px[2], msg=f"row {idx} top red")
+                    self.assertGreater(bot_px[0], bot_px[1], msg=f"row {idx} bottom red")
+                    self.assertGreater(bot_px[0], bot_px[2], msg=f"row {idx} bottom red")
+                    self.assertNotEqual(top_px, bot_px, msg=f"row {idx} gradient")
+                    self.assertGreater(sum(top_px), sum(bot_px), msg=f"row {idx} top brighter")
+                    self.assertGreater(sum(img.getpixel((836, ry + 1))), sum(loss_top_rgb), msg=f"row {idx} top gloss")
+                    for glow_px in (left_glow, right_glow):
+                        self.assertNotEqual(glow_px, panel_rgb, msg=f"row {idx} loss glow")
+                        self.assertGreater(glow_px[0] - panel_rgb[0], 0, msg=f"row {idx} loss glow red lift")
+                        self.assertGreater(
+                            glow_px[0] - panel_rgb[0],
+                            glow_px[1] - panel_rgb[1],
+                            msg=f"row {idx} loss glow red dominant",
+                        )
+                        self.assertGreater(
+                            glow_px[0] - panel_rgb[0],
+                            glow_px[2] - panel_rgb[2],
+                            msg=f"row {idx} loss glow red dominant",
+                        )
+                else:
+                    for border_pt in ((450, ry), (450, ry + 56), (48, ry + 28), (852, ry + 28)):
+                        self.assertEqual(img.getpixel(border_pt), neutral_border_rgb, msg=f"row {idx} neutral border")
+                    self.assertEqual(top_px, neutral_bg_rgb, msg=f"row {idx} neutral top")
+                    self.assertEqual(mid_px, neutral_bg_rgb, msg=f"row {idx} neutral mid")
+                    self.assertEqual(bot_px, neutral_bg_rgb, msg=f"row {idx} neutral bot")
+                    self.assertEqual(left_glow, panel_rgb, msg=f"row {idx} neutral left")
+                    self.assertEqual(right_glow, panel_rgb, msg=f"row {idx} neutral right")
 
         texts = [text for _, text, _, _ in drawn_calls]
         self.assertIn("RECENT MATCHES", texts)
@@ -641,7 +715,16 @@ class ProfileCardRendererTests(unittest.TestCase):
             (CARD_WIDTH - 72, card_mod.COLOR_TEXT_MUTED, "rt"),
         )
 
-        # First row: win in green, K/D/A, formatted net worth, M:SS duration
+        # Column at x=360 renders mode initials (R, S, B, ?) in primary text color, never W or L
+        mode_col_draws = [
+            (xy[1], text, fill, anchor)
+            for xy, text, fill, anchor in drawn_calls
+            if xy[0] == 360
+        ]
+        self.assertEqual(len(mode_col_draws), 5)
+        self.assertFalse(any(text in ("W", "L") for _, text, _, _ in mode_col_draws))
+
+        # First row: Ranked mode initial R, K/D/A, formatted net worth, M:SS duration
         self.assertIn("Seven", texts)
         self.assertIn("12/1/9", texts)
         self.assertIn("41,500", texts)
@@ -655,48 +738,59 @@ class ProfileCardRendererTests(unittest.TestCase):
         self.assertEqual(seven_cols["12/1/9"], header_entries["K/D/A"][0])
         self.assertEqual(seven_cols["41,500"], header_entries["SOULS"][0])
         self.assertEqual(seven_cols["31:05"], header_entries["TIME"][0])
-        seven_outcome = next(
-            (text, fill)
-            for xy, text, fill, _ in drawn_calls
-            if xy[1] == seven_y and text in ("W", "L", "?", "-")
+        seven_mode = next(
+            (text, fill, anchor)
+            for xy, text, fill, anchor in drawn_calls
+            if xy == (360, seven_y)
         )
-        self.assertEqual(seven_outcome, ("W", card_mod.COLOR_POSITIVE))
+        self.assertEqual(seven_mode, ("R", card_mod.COLOR_TEXT_PRIMARY, "mm"))
 
-        # Second row: loss in red, H:MM:SS duration
+        # Second row: Standard mode initial S, H:MM:SS duration
         self.assertIn("Infernus", texts)
         self.assertIn("3/7/6", texts)
         self.assertIn("28,000", texts)
         self.assertIn("1:02:05", texts)
         infernus_y = next(xy[1] for xy, text, _, _ in drawn_calls if text == "Infernus")
-        infernus_outcome = next(
-            (text, fill)
-            for xy, text, fill, _ in drawn_calls
-            if xy[1] == infernus_y and text in ("W", "L", "?", "-")
+        infernus_mode = next(
+            (text, fill, anchor)
+            for xy, text, fill, anchor in drawn_calls
+            if xy == (360, infernus_y)
         )
-        self.assertEqual(infernus_outcome, ("L", card_mod.COLOR_NEGATIVE))
+        self.assertEqual(infernus_mode, ("S", card_mod.COLOR_TEXT_PRIMARY, "mm"))
 
-        # Third row: won=None draws grey ? (not a win), missing numbers draw ?
+        # Third row: Street Brawl mode initial B, missing numbers draw ?
         mo_y = next(xy[1] for xy, text, _, _ in drawn_calls if text == "Mo & Krill")
-        mo_row = [(xy[0], text, fill) for xy, text, fill, _ in drawn_calls if xy[1] == mo_y]
-        outcome_entry = next((text, fill) for x, text, fill in mo_row if x == 360)
-        self.assertIn(outcome_entry[0], ("?", "-"))
-        self.assertEqual(outcome_entry[1], card_mod.COLOR_TEXT_MUTED)
-        self.assertNotEqual(outcome_entry[1], card_mod.COLOR_POSITIVE)
-        mo_texts = [text for _, text, _ in mo_row]
+        mo_row = [(xy[0], text, fill, anchor) for xy, text, fill, anchor in drawn_calls if xy[1] == mo_y]
+        mo_mode = next((text, fill, anchor) for x, text, fill, anchor in mo_row if x == 360)
+        self.assertEqual(mo_mode, ("B", card_mod.COLOR_TEXT_PRIMARY, "mm"))
+        mo_texts = [text for _, text, _, _ in mo_row]
         self.assertIn("5/?/3", mo_texts)
         self.assertGreaterEqual(mo_texts.count("?"), 2)
 
-        # Fourth row: missing hero draws "unknown", missing K/D/A draws "?/?/?", zero values render as 0 / 0:00
+        # Fourth row: invalid mode_initial renders ?, missing hero draws "unknown",
+        # missing K/D/A draws "?/?/?", zero values render as 0 / 0:00
         unknown_y = next(
             xy[1] for xy, text, _, _ in drawn_calls if text == "unknown" and xy[1] > 1000
         )
+        unknown_mode = next(
+            (text, fill, anchor)
+            for xy, text, fill, anchor in drawn_calls
+            if xy == (360, unknown_y)
+        )
+        self.assertEqual(unknown_mode, ("?", card_mod.COLOR_TEXT_PRIMARY, "mm"))
         unknown_texts = [text for xy, text, _, _ in drawn_calls if xy[1] == unknown_y]
         self.assertIn("?/?/?", unknown_texts)
         self.assertIn("0", unknown_texts)
         self.assertIn("0:00", unknown_texts)
 
-        # Fifth row keeps the 24px inner bottom margin inside the panel
+        # Fifth row: default/missing mode_initial renders ? and keeps the 24px inner bottom margin
         haze_y = next(xy[1] for xy, text, _, _ in drawn_calls if text == "Haze")
+        haze_mode = next(
+            (text, fill, anchor)
+            for xy, text, fill, anchor in drawn_calls
+            if xy == (360, haze_y)
+        )
+        self.assertEqual(haze_mode, ("?", card_mod.COLOR_TEXT_PRIMARY, "mm"))
         self.assertGreater(haze_y, 1002)
         self.assertEqual((CARD_HEIGHT - 24) - (haze_y + 28), 24)
 
@@ -711,8 +805,8 @@ class ProfileCardRendererTests(unittest.TestCase):
         transparent_png = transparent_buf.getvalue()
 
         matches = (
-            RecentMatch("Seven", True, 12, 1, 9, 41_500, 1_865, hero_icon_png=solid_red),
-            RecentMatch("Infernus", False, 3, 7, 6, 28_000, 1_900, hero_icon_png=transparent_png),
+            RecentMatch("Seven", True, 12, 1, 9, 41_500, 1_865, hero_icon_png=solid_red, mode_initial="R"),
+            RecentMatch("Infernus", False, 3, 7, 6, 28_000, 1_900, hero_icon_png=transparent_png, mode_initial="S"),
         )
         data = ProfileCardData(**{**base.__dict__, "recent_matches": matches})
 
@@ -721,26 +815,33 @@ class ProfileCardRendererTests(unittest.TestCase):
         row0_icon_x = 68
         row0_icon_y = 1036 + (56 - 36) // 2
         row1_icon_y = 1036 + 66 + (56 - 36) // 2
-        surface_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE)
         backing_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE_BORDER)
 
         with Image.open(io.BytesIO(png)) as img:
-            # Row 0: opaque portrait fills circle center and is clipped outside the circle
+            # Row 0: opaque portrait fills circle center and is clipped outside the circle over win row gradient
             self.assertEqual(img.getpixel((row0_icon_x + 18, row0_icon_y + 18)), (220, 40, 40))
-            self.assertEqual(img.getpixel((row0_icon_x, row0_icon_y)), surface_rgb)
+            row0_corner = img.getpixel((row0_icon_x, row0_icon_y))
+            self.assertEqual(row0_corner, img.getpixel((836, row0_icon_y)))
+            self.assertGreater(row0_corner[1], row0_corner[0])
+            self.assertGreater(row0_corner[1], row0_corner[2])
+            self.assertNotEqual(row0_corner, (220, 40, 40))
             # Row 1: transparent portrait pixels inside circle composite over circle backing, not black
             self.assertEqual(img.getpixel((row0_icon_x + 18, row1_icon_y + 18)), (40, 200, 90))
             self.assertEqual(img.getpixel((row0_icon_x + 18, row1_icon_y + 4)), backing_rgb)
-            self.assertEqual(img.getpixel((row0_icon_x, row1_icon_y)), surface_rgb)
+            row1_corner = img.getpixel((row0_icon_x, row1_icon_y))
+            self.assertEqual(row1_corner, img.getpixel((836, row1_icon_y)))
+            self.assertGreater(row1_corner[0], row1_corner[1])
+            self.assertGreater(row1_corner[0], row1_corner[2])
 
         seven_xy = next(xy for xy, text in drawn if text == "Seven")
         self.assertGreater(seven_xy[0], row0_icon_x + 36)
         self.assertEqual(seven_xy[0], 116)
         self.assertEqual(seven_xy[1], 1036 + 28)
 
-        # W/L and numeric columns stay in place, and no fallback initial is drawn for portrait rows
+        # Mode initial and numeric columns stay in place, and no fallback initial is drawn for portrait rows
         row0_texts = [(xy[0], text) for xy, text in drawn if xy[1] == seven_xy[1]]
-        self.assertIn((360, "W"), row0_texts)
+        self.assertIn((360, "R"), row0_texts)
+        self.assertNotIn((360, "W"), row0_texts)
         self.assertIn((528, "12/1/9"), row0_texts)
         self.assertIn((690, "41,500"), row0_texts)
         self.assertIn((CARD_WIDTH - 72, "31:05"), row0_texts)
@@ -784,12 +885,18 @@ class ProfileCardRendererTests(unittest.TestCase):
         icon_x = 68
         row0_icon_y = 1036 + (56 - 36) // 2
         row1_icon_y = 1036 + 66 + (56 - 36) // 2
-        surface_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE)
         circle_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE_BORDER)
 
         with Image.open(io.BytesIO(png_missing)) as img:
-            self.assertEqual(img.getpixel((icon_x, row0_icon_y)), surface_rgb)
+            row0_corner = img.getpixel((icon_x, row0_icon_y))
+            self.assertEqual(row0_corner, img.getpixel((836, row0_icon_y)))
+            self.assertGreater(row0_corner[0], row0_corner[1])
+            self.assertGreater(row0_corner[0], row0_corner[2])
             self.assertEqual(img.getpixel((icon_x + 6, row0_icon_y + 18)), circle_rgb)
+            row1_corner = img.getpixel((icon_x, row1_icon_y))
+            self.assertEqual(row1_corner, img.getpixel((836, row1_icon_y)))
+            self.assertGreater(row1_corner[1], row1_corner[0])
+            self.assertGreater(row1_corner[1], row1_corner[2])
 
         self.assertIn(
             ((icon_x + 18, row0_icon_y + 18), "I", card_mod.COLOR_TEXT_MUTED, "mm"),
@@ -820,6 +927,39 @@ class ProfileCardRendererTests(unittest.TestCase):
         self.assertNotIn("SOULS", texts)
         self.assertNotIn("TIME", texts)
         self.assertNotEqual(png_empty, png_with_match)
+
+        neutral_bg_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE)
+        neutral_border_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE_BORDER)
+        panel_rgb = ImageColor.getrgb(card_mod.COLOR_PANEL)
+        ry = 1036
+        with Image.open(io.BytesIO(png_empty)) as img:
+            self.assertEqual(img.getpixel((836, ry + 28)), neutral_bg_rgb)
+            self.assertEqual(img.getpixel((450, ry)), neutral_border_rgb)
+            for pt in ((450, ry - 4), (450, ry + 56 + 4), (44, ry + 28), (856, ry + 28)):
+                self.assertEqual(img.getpixel(pt), panel_rgb, msg=f"empty row surround {pt}")
+
+    def test_unknown_recent_match_row_keeps_neutral_fill_border_and_surround(self) -> None:
+        base = _full_fixture()
+        unknown_only = ProfileCardData(
+            **{
+                **base.__dict__,
+                "recent_matches": (
+                    RecentMatch("Mo & Krill", None, 5, 4, 3, 25_000, 1_500, mode_initial="B"),
+                ),
+            }
+        )
+        png = render_profile_card(unknown_only)
+        neutral_bg_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE)
+        neutral_border_rgb = ImageColor.getrgb(card_mod.COLOR_SURFACE_BORDER)
+        panel_rgb = ImageColor.getrgb(card_mod.COLOR_PANEL)
+        ry = 1036
+        with Image.open(io.BytesIO(png)) as img:
+            for pt in ((836, ry + 2), (836, ry + 28), (836, ry + 54)):
+                self.assertEqual(img.getpixel(pt), neutral_bg_rgb)
+            for pt in ((450, ry), (450, ry + 56), (48, ry + 28), (852, ry + 28)):
+                self.assertEqual(img.getpixel(pt), neutral_border_rgb)
+            for pt in ((450, ry - 4), (450, ry + 56 + 4), (44, ry + 28), (856, ry + 28)):
+                self.assertEqual(img.getpixel(pt), panel_rgb, msg=f"unknown row surround {pt}")
 
     def test_matches_last_30d_renders_in_header_and_omits_when_none(self) -> None:
         base = _full_fixture()

@@ -1249,6 +1249,20 @@ def _format_match_outcome(row: dict[str, Any]) -> str:
     return "W" if match_result == player_team else "L"
 
 
+def _profile_match_mode_initial(game_mode: Any, match_mode: Any) -> str:
+    """Map Deadlock game_mode/match_mode codes to a single-letter card label."""
+    if not _is_int(game_mode):
+        return "?"
+    if game_mode == GAME_MODE_STREET_BRAWL:
+        return "B"
+    if game_mode == GAME_MODE_NORMAL and _is_int(match_mode):
+        if match_mode == MATCH_MODE_RANKED:
+            return "R"
+        if match_mode == MATCH_MODE_UNRANKED:
+            return "S"
+    return "?"
+
+
 # ---------------------------------------------------------------------------
 # Cog implementation
 # ---------------------------------------------------------------------------
@@ -2639,6 +2653,10 @@ class Deadlock(commands.Cog):
                     assists=assists if _is_int(assists) and assists >= 0 else None,
                     net_worth=net_worth if _is_int(net_worth) and net_worth >= 0 else None,
                     duration_s=duration_s if _is_int(duration_s) and duration_s >= 0 else None,
+                    mode_initial=_profile_match_mode_initial(
+                        row.get("game_mode"),
+                        row.get("match_mode"),
+                    ),
                 )
             )
 
