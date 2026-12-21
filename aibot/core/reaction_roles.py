@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -15,6 +15,9 @@ from aibot.core.db import transaction
 
 MAX_TITLE_LENGTH = 256
 MAX_DESCRIPTION_LENGTH = 4096
+MAX_EMBED_TOTAL_LENGTH = 6000
+EMBED_FOOTER_PREFIX = "Reaction Roles · "
+EMBED_FIELD_VALUE_SOFT_LIMIT = 1000
 MIN_BINDINGS = 1
 MAX_BINDINGS = 20
 MAX_CREATE_KEY_LENGTH = 64
@@ -1034,6 +1037,72 @@ def get_binding_by_emoji_key(
 # ---------------------------------------------------------------------------
 
 
+def build_board_embed_fields(
+    bindings: Sequence[StagedBinding],
+    *,
+    emoji_displays: Mapping[str, str] | None = None,
+    animated_emoji_ids: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    """Build Discord embed fields for ordered board bindings."""
+    animated_set = {str(eid) for eid in animated_emoji_ids}
+    lines: list[str] = []
+    for item in sorted(bindings, key=lambda b: b.position):
+        if emoji_displays is not None and item.emoji_value in emoji_displays:
+            display = emoji_displays[item.emoji_value]
+        else:
+            parsed = parse_custom_emoji_value(item.emoji_value)
+            if parsed is None:
+                display = item.emoji_value
+            else:
+                name, eid = parsed
+                prefix = "a" if eid in animated_set else ""
+                display = f"<{prefix}:{name}:{eid}>"
+        lines.append(f"{display} — <@&{item.role_id}>")
+
+    fields: list[dict[str, Any]] = []
+    chunk: list[str] = []
+    chunk_len = 0
+    for line in lines:
+        add_len = len(line) + (1 if chunk else 0)
+        if chunk and chunk_len + add_len > EMBED_FIELD_VALUE_SOFT_LIMIT:
+            fields.append(
+                {
+                    "name": "Roles" if not fields else "\u200b",
+                    "value": "\n".join(chunk),
+                    "inline": False,
+                }
+            )
+            chunk = [line]
+            chunk_len = len(line)
+        else:
+            chunk.append(line)
+            chunk_len += add_len
+    if chunk:
+        fields.append(
+            {
+                "name": "Roles" if not fields else "\u200b",
+                "value": "\n".join(chunk),
+                "inline": False,
+            }
+        )
+    return fields
+
+
+def compute_board_embed_length(
+    *,
+    title: str,
+    description: str,
+    bindings: Sequence[StagedBinding],
+    create_key: str,
+    animated_emoji_ids: Iterable[str] = (),
+) -> int:
+    """Compute the exact Discord total embed character count for a board payload."""
+    fields = build_board_embed_fields(bindings, animated_emoji_ids=animated_emoji_ids)
+    fields_len = sum(len(f["name"]) + len(f["value"]) for f in fields)
+    footer_len = len(EMBED_FOOTER_PREFIX) + len(create_key)
+    return len(title) + len(description) + fields_len + footer_len
+
+
 def _validate_board_payload(
     conn: sqlite3.Connection,
     guild_id: str,
@@ -1042,6 +1111,7 @@ def _validate_board_payload(
     title: str,
     description: str,
     bindings: Sequence[BindingInput],
+    create_key: str,
     validate_channel: bool,
     require_fresh_catalog: bool,
     now: datetime | None = None,
@@ -1172,6 +1242,21 @@ def _validate_board_payload(
             "Binding positions must be distinct and contiguous starting at 0.",
         )
 
+    if not field_errors:
+        animated_ids = {eid for eid, e in emojis_by_id.items() if e.animated}
+        embed_total = compute_board_embed_length(
+            title=clean_title,
+            description=clean_description,
+            bindings=validated,
+            create_key=create_key,
+            animated_emoji_ids=animated_ids,
+        )
+        if embed_total > MAX_EMBED_TOTAL_LENGTH:
+            field_errors["description"] = (
+                f"Total embed length ({embed_total} characters) exceeds Discord's "
+                f"{MAX_EMBED_TOTAL_LENGTH}-character limit. Shorten the title or description."
+            )
+
     if field_errors:
         first_msg = next(iter(field_errors.values()))
         raise ReactionRoleValidationError(first_msg, field_errors=field_errors)
@@ -1222,6 +1307,7 @@ def create_board(
             title=title,
             description=description,
             bindings=bindings,
+            create_key=clean_key,
             validate_channel=True,
             require_fresh_catalog=require_fresh_catalog,
             now=now,
@@ -1317,6 +1403,7 @@ def stage_board_edit(
             title=title,
             description=description,
             bindings=bindings,
+            create_key=board.create_key,
             validate_channel=False,
             require_fresh_catalog=require_fresh_catalog,
             now=now,
@@ -1507,7 +1594,8 @@ def request_board_delete(
         new_revision = board.revision + 1
         conn.execute(
             "UPDATE reaction_role_boards "
-            "SET delete_requested = 1, enabled = 0, revision = ?, updated_at = ? "
+            "SET delete_requested = 1, enabled = 0, state = 'deleting', "
+            "warning_code = NULL, warning_detail = NULL, revision = ?, updated_at = ? "
             "WHERE id = ?",
             (new_revision, ts, board.id),
         )
@@ -2407,33 +2495,74 @@ def record_reaction_remove(
         }
 
 
+def list_source_member_roles_for_board(
+    conn: sqlite3.Connection,
+    board_id: int,
+    *,
+    emoji_key: str | None = None,
+) -> list[tuple[str, str]]:
+    """Return sorted distinct ``(member_id, role_id)`` pairs holding sources on a board."""
+    if emoji_key is not None:
+        rows = conn.execute(
+            "SELECT DISTINCT s.member_id, s.role_id "
+            "FROM reaction_role_sources s "
+            "JOIN reaction_role_bindings b ON b.id = s.binding_id "
+            "WHERE b.board_id = ? AND b.emoji_key = ? "
+            "ORDER BY s.member_id ASC, s.role_id ASC",
+            (int(board_id), emoji_key),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT DISTINCT s.member_id, s.role_id "
+            "FROM reaction_role_sources s "
+            "JOIN reaction_role_bindings b ON b.id = s.binding_id "
+            "WHERE b.board_id = ? "
+            "ORDER BY s.member_id ASC, s.role_id ASC",
+            (int(board_id),),
+        ).fetchall()
+    return [(str(r["member_id"]), str(r["role_id"])) for r in rows]
+
+
 def record_reaction_clear(
     conn: sqlite3.Connection,
     *,
     board_id: int,
     emoji_key: str | None = None,
+    member_id: int | str | None = None,
+    role_id: int | str | None = None,
     now: datetime | str | None = None,
 ) -> list[tuple[str, str]]:
-    """Bulk opt-out for all known sources on one emoji or the whole board, in any state."""
+    """Bulk opt-out for known sources on one emoji or the whole board, in any state."""
     ts = _utc_iso(now)
     queued: list[tuple[str, str]] = []
+    norm_member = _normalize_id(member_id) if member_id is not None else None
+    norm_role = _normalize_id(role_id) if role_id is not None else None
+    if (member_id is not None and norm_member is None) or (
+        role_id is not None and norm_role is None
+    ):
+        return []
+
+    clauses = ["b.board_id = ?"]
+    params: list[Any] = [int(board_id)]
+    if emoji_key is not None:
+        clauses.append("b.emoji_key = ?")
+        params.append(emoji_key)
+    if norm_member is not None:
+        clauses.append("s.member_id = ?")
+        params.append(norm_member)
+    if norm_role is not None:
+        clauses.append("s.role_id = ?")
+        params.append(norm_role)
+    where_sql = " AND ".join(clauses)
+
     with transaction(conn):
-        if emoji_key is not None:
-            rows = conn.execute(
-                "SELECT s.binding_id, s.member_id, s.role_id "
-                "FROM reaction_role_sources s "
-                "JOIN reaction_role_bindings b ON b.id = s.binding_id "
-                "WHERE b.board_id = ? AND b.emoji_key = ?",
-                (int(board_id), emoji_key),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT s.binding_id, s.member_id, s.role_id "
-                "FROM reaction_role_sources s "
-                "JOIN reaction_role_bindings b ON b.id = s.binding_id "
-                "WHERE b.board_id = ?",
-                (int(board_id),),
-            ).fetchall()
+        rows = conn.execute(
+            "SELECT s.binding_id, s.member_id, s.role_id "
+            "FROM reaction_role_sources s "
+            "JOIN reaction_role_bindings b ON b.id = s.binding_id "
+            f"WHERE {where_sql}",
+            tuple(params),
+        ).fetchall()
 
         if not rows:
             return []
@@ -2450,16 +2579,87 @@ def record_reaction_clear(
                 seen.add(pair)
                 affected_pairs.append(pair)
 
-        for member_id, role_id in affected_pairs:
+        for pair_member_id, pair_role_id in affected_pairs:
             if _apply_last_source_opt_out(
                 conn,
-                member_id=member_id,
-                role_id=role_id,
+                member_id=pair_member_id,
+                role_id=pair_role_id,
                 ts=ts,
             ):
-                queued.append((member_id, role_id))
+                queued.append((pair_member_id, pair_role_id))
 
     return queued
+
+
+def check_or_drop_pending_add(
+    conn: sqlite3.Connection,
+    *,
+    guild_id: int | str,
+    member_id: int | str,
+    role_id: int | str,
+    now: datetime | str | None = None,
+) -> bool:
+    """Return True if a pending add still has an eligible surviving source, else drop it."""
+    norm_guild = _normalize_id(guild_id)
+    norm_member = _normalize_id(member_id)
+    norm_role = _normalize_id(role_id)
+    if norm_guild is None or norm_member is None or norm_role is None:
+        return False
+
+    ts = _utc_iso(now)
+    with transaction(conn):
+        mr = conn.execute(
+            "SELECT confirmed, pending_action FROM reaction_role_member_roles "
+            "WHERE guild_id = ? AND member_id = ? AND role_id = ?",
+            (norm_guild, norm_member, norm_role),
+        ).fetchone()
+        if mr is None or mr["pending_action"] != "add":
+            return False
+
+        surviving = conn.execute(
+            "SELECT 1 "
+            "FROM reaction_role_sources s "
+            "JOIN reaction_role_bindings b ON b.id = s.binding_id "
+            "JOIN reaction_role_boards bd ON bd.id = b.board_id "
+            "WHERE s.member_id = ? AND s.role_id = ? "
+            "AND bd.guild_id = ? "
+            "AND bd.enabled = 1 "
+            "AND bd.delete_requested = 0 "
+            "AND bd.message_id IS NOT NULL "
+            "AND (bd.state IN ('active', 'syncing') "
+            "  OR (bd.state = 'error' AND bd.applied_revision > 0)) "
+            "LIMIT 1",
+            (norm_member, norm_role, norm_guild),
+        ).fetchone()
+        if surviving is not None:
+            return True
+
+        if int(mr["confirmed"]) == 0:
+            conn.execute(
+                "DELETE FROM reaction_role_member_roles "
+                "WHERE guild_id = ? AND member_id = ? AND role_id = ?",
+                (norm_guild, norm_member, norm_role),
+            )
+        else:
+            any_source = conn.execute(
+                "SELECT 1 FROM reaction_role_sources "
+                "WHERE member_id = ? AND role_id = ? LIMIT 1",
+                (norm_member, norm_role),
+            ).fetchone()
+            if any_source is None:
+                conn.execute(
+                    "DELETE FROM reaction_role_member_roles "
+                    "WHERE guild_id = ? AND member_id = ? AND role_id = ?",
+                    (norm_guild, norm_member, norm_role),
+                )
+            else:
+                conn.execute(
+                    "UPDATE reaction_role_member_roles "
+                    "SET pending_action = NULL, pending_joined_at = NULL, updated_at = ? "
+                    "WHERE guild_id = ? AND member_id = ? AND role_id = ?",
+                    (ts, norm_guild, norm_member, norm_role),
+                )
+        return False
 
 
 def finalize_role_grant(
@@ -2622,12 +2822,14 @@ def apply_catchup_observations(
     eligible_binding_ids: set[int],
     touched_pairs: set[tuple[int, str]],
     live_members: dict[str, tuple[set[str], str | None]],
+    all_complete_binding_ids: set[int] | None = None,
     now: datetime | str | None = None,
 ) -> dict[str, Any]:
     """Commit catch-up scan observations for a board under serialization."""
     ts = _utc_iso(now)
     queued_grants: list[tuple[str, str]] = []
     queued_removals: list[tuple[str, str]] = []
+    board_completed = False
 
     with transaction(conn):
         row = conn.execute(
@@ -2635,14 +2837,24 @@ def apply_catchup_observations(
             (int(board_id),),
         ).fetchone()
         if row is None:
-            return {"applied": False, "queued_grants": [], "queued_removals": []}
+            return {
+                "applied": False,
+                "board_completed": False,
+                "queued_grants": [],
+                "queued_removals": [],
+            }
         board = _row_to_board(row)
         if (
             board.revision != int(expected_revision)
             or board.message_id != expected_message_id
             or board.delete_requested
         ):
-            return {"applied": False, "queued_grants": [], "queued_removals": []}
+            return {
+                "applied": False,
+                "board_completed": False,
+                "queued_grants": [],
+                "queued_removals": [],
+            }
 
         bindings = [
             _row_to_binding(r)
@@ -2730,7 +2942,13 @@ def apply_catchup_observations(
                     if res["needs_grant"]:
                         queued_grants.append((member_id, binding.role_id))
 
-        if all_binding_ids.issubset(complete_binding_ids):
+        effective_complete = (
+            complete_binding_ids
+            if all_complete_binding_ids is None
+            else (all_complete_binding_ids | complete_binding_ids)
+        )
+        if all_binding_ids.issubset(effective_complete):
+            board_completed = True
             conn.execute(
                 "UPDATE reaction_role_boards "
                 "SET needs_catchup = 0, catchup_revision = ?, updated_at = ? "
@@ -2740,6 +2958,7 @@ def apply_catchup_observations(
 
     return {
         "applied": True,
+        "board_completed": board_completed,
         "queued_grants": queued_grants,
         "queued_removals": queued_removals,
     }
@@ -2780,7 +2999,8 @@ def list_rejoin_candidates(
         "AND bd.guild_id = mr.guild_id "
         "AND bd.enabled = 1 "
         "AND bd.delete_requested = 0 "
-        "AND bd.state IN ('active', 'syncing') "
+        "AND (bd.state IN ('active', 'syncing') "
+        "  OR (bd.state = 'error' AND bd.applied_revision > 0)) "
         "AND bd.message_id IS NOT NULL "
         "AND bd.needs_catchup = 0 "
         "ORDER BY mr.member_id ASC, mr.role_id ASC",
@@ -2811,6 +3031,34 @@ def member_has_uncaught_sources(
         (norm_guild, norm_member),
     ).fetchone()
     return row is not None
+
+
+def record_rejoin_membership_observed(
+    conn: sqlite3.Connection,
+    *,
+    guild_id: int | str,
+    member_id: int | str,
+    role_id: int | str,
+    joined_at: str | None,
+    now: datetime | str | None = None,
+) -> bool:
+    """Record the member's current membership when a confirmed module role is already held."""
+    norm_guild = _normalize_id(guild_id)
+    norm_member = _normalize_id(member_id)
+    norm_role = _normalize_id(role_id)
+    if norm_guild is None or norm_member is None or norm_role is None or not joined_at:
+        return False
+    ts = _utc_iso(now)
+    with transaction(conn):
+        cur = conn.execute(
+            "UPDATE reaction_role_member_roles "
+            "SET joined_at = ?, updated_at = ? "
+            "WHERE guild_id = ? AND member_id = ? AND role_id = ? "
+            "AND ownership = 'module' AND confirmed = 1 AND pending_action IS NULL "
+            "AND (joined_at IS NULL OR joined_at != ?)",
+            (joined_at, ts, norm_guild, norm_member, norm_role, joined_at),
+        )
+        return cur.rowcount > 0
 
 
 def queue_rejoin_restore(
@@ -2855,7 +3103,9 @@ def queue_rejoin_restore(
             "JOIN reaction_role_boards bd ON bd.id = b.board_id "
             "WHERE s.member_id = ? AND s.role_id = ? "
             "AND bd.guild_id = ? AND bd.enabled = 1 AND bd.delete_requested = 0 "
-            "AND bd.state IN ('active', 'syncing') AND bd.message_id IS NOT NULL "
+            "AND (bd.state IN ('active', 'syncing') "
+            "  OR (bd.state = 'error' AND bd.applied_revision > 0)) "
+            "AND bd.message_id IS NOT NULL "
             "AND bd.needs_catchup = 0 "
             "LIMIT 1",
             (norm_member, norm_role, norm_guild),

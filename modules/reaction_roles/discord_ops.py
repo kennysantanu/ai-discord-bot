@@ -13,14 +13,16 @@ from discord.enums import ReactionType
 
 from aibot.core.reaction_roles import (
     ALLOWED_ROLE_PERMISSION_NAMES,
+    EMBED_FOOTER_PREFIX,
     GuildEmojiRecord,
     GuildRoleRecord,
     StagedBinding,
+    build_board_embed_fields,
     emoji_key_from_discord,
     parse_custom_emoji_value,
 )
 
-FOOTER_PREFIX = "Reaction Roles · "
+FOOTER_PREFIX = EMBED_FOOTER_PREFIX
 POST_TIMEOUT_SECONDS = 15.0
 HISTORY_CLOCK_SKEW_SECONDS = 30.0
 NONCE_HEX_BYTES = 12  # 24 hex chars (Discord limit is 25)
@@ -399,38 +401,11 @@ def build_board_embed_dict(
     create_key: str,
 ) -> dict[str, Any]:
     """Build a Discord embed payload dict with the stable footer marker."""
-    lines: list[str] = []
-    for item in sorted(bindings, key=lambda b: b.position):
-        display = format_emoji_display(item.emoji_value, guild)
-        lines.append(f"{display} — <@&{item.role_id}>")
-
-    fields: list[dict[str, Any]] = []
-    chunk: list[str] = []
-    chunk_len = 0
-    for line in lines:
-        add_len = len(line) + (1 if chunk else 0)
-        if chunk and chunk_len + add_len > 1000:
-            fields.append(
-                {
-                    "name": "Roles" if not fields else "\u200b",
-                    "value": "\n".join(chunk),
-                    "inline": False,
-                }
-            )
-            chunk = [line]
-            chunk_len = len(line)
-        else:
-            chunk.append(line)
-            chunk_len += add_len
-    if chunk:
-        fields.append(
-            {
-                "name": "Roles" if not fields else "\u200b",
-                "value": "\n".join(chunk),
-                "inline": False,
-            }
-        )
-
+    emoji_displays = {
+        item.emoji_value: format_emoji_display(item.emoji_value, guild)
+        for item in bindings
+    }
+    fields = build_board_embed_fields(bindings, emoji_displays=emoji_displays)
     return {
         "title": title,
         "description": description,

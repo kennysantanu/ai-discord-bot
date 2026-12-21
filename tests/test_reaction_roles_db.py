@@ -25,6 +25,7 @@ from aibot.core.reaction_roles import (
     StagedBinding,
     acknowledge_board_toggle,
     complete_board_deletion,
+    compute_board_embed_length,
     count_sources_for_member_role,
     create_board,
     emoji_key_from_discord,
@@ -638,6 +639,112 @@ class TestReactionRolesStorage(unittest.TestCase):
         )
         self.assertEqual(deleted_count, 1)
         self.assertEqual(list_bindings(self.conn, board.id)[0].warning_code, "role_missing")
+
+    def test_embed_total_6000_char_limit_enforced_on_create_and_edit(self) -> None:
+        long_role_id = "1234567890123456789"
+        long_emojis = [
+            GuildEmojiRecord(
+                emoji_id=str(4000000000000000000 + i),
+                name=f"custom_emoji_name_pad_{i:02d}_abcdefg",
+                animated=True,
+                available=True,
+                usable=True,
+            )
+            for i in range(20)
+        ]
+        sync_guild_roles_and_emojis(
+            self.conn,
+            self.guild_id,
+            roles=[
+                GuildRoleRecord(
+                    role_id=long_role_id,
+                    name="LongRole",
+                    color=0,
+                    position=5,
+                    eligible=True,
+                ),
+            ],
+            emojis=long_emojis,
+            members_intent_status="off",
+            ready=True,
+            started_at=(self.now - timedelta(minutes=5)).isoformat(),
+            now=self.now,
+        )
+        bindings = [
+            BindingInput(
+                position=i,
+                emoji_input=f"<a:{e.name}:{e.emoji_id}>",
+                role_id=long_role_id,
+            )
+            for i, e in enumerate(long_emojis)
+        ]
+        staged_preview = tuple(
+            StagedBinding(
+                position=i,
+                emoji_key=f"custom:{e.emoji_id}",
+                emoji_value=f"{e.name}:{e.emoji_id}",
+                role_id=long_role_id,
+            )
+            for i, e in enumerate(long_emojis)
+        )
+        create_key = "k" * 64
+        title = "T" * 256
+        base_len = compute_board_embed_length(
+            title=title,
+            description="",
+            bindings=staged_preview,
+            create_key=create_key,
+            animated_emoji_ids={e.emoji_id for e in long_emojis},
+        )
+        max_desc_for_6000 = 6000 - base_len
+        self.assertLess(max_desc_for_6000, 4096)
+
+        # 6001 chars total is rejected before posting.
+        with self.assertRaises(ReactionRoleValidationError) as ctx_create:
+            create_board(
+                self.conn,
+                guild_id=self.guild_id,
+                channel_id=self.channel_id,
+                title=title,
+                description="D" * (max_desc_for_6000 + 1),
+                bindings=bindings,
+                create_key=create_key,
+                actor="admin",
+                now=self.now,
+            )
+        self.assertIn("description", ctx_create.exception.field_errors)
+        self.assertIn("6000", ctx_create.exception.field_errors["description"])
+
+        # Exactly 6000 chars total is accepted.
+        board, dup = create_board(
+            self.conn,
+            guild_id=self.guild_id,
+            channel_id=self.channel_id,
+            title=title,
+            description="D" * max_desc_for_6000,
+            bindings=bindings,
+            create_key=create_key,
+            actor="admin",
+            now=self.now,
+        )
+        self.assertFalse(dup)
+        self.assertEqual(board.revision, 1)
+
+        # Editing to 6001 chars total is also rejected.
+        with self.assertRaises(ReactionRoleValidationError) as ctx_edit:
+            stage_board_edit(
+                self.conn,
+                board_id=board.id,
+                guild_id=self.guild_id,
+                expected_revision=1,
+                title=title,
+                description="D" * (max_desc_for_6000 + 1),
+                bindings=bindings,
+                actor="admin",
+                now=self.now,
+            )
+        self.assertIn("description", ctx_edit.exception.field_errors)
+        self.assertIn("6000", ctx_edit.exception.field_errors["description"])
 
 
 if __name__ == "__main__":

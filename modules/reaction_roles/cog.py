@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import time
 from typing import Any
 
+import aiohttp
 import discord
 from discord.enums import ReactionType
 from discord.ext import commands
@@ -23,6 +26,7 @@ from aibot.core.reaction_roles import (
     StagedBinding,
     acknowledge_board_toggle,
     apply_catchup_observations,
+    check_or_drop_pending_add,
     claim_board_for_apply,
     complete_board_deletion,
     emoji_key_from_discord,
@@ -39,6 +43,7 @@ from aibot.core.reaction_roles import (
     list_boards,
     list_pending_member_roles,
     list_rejoin_candidates,
+    list_source_member_roles_for_board,
     list_sources_for_binding,
     member_has_uncaught_sources,
     parse_custom_emoji_value,
@@ -50,6 +55,7 @@ from aibot.core.reaction_roles import (
     record_reaction_add,
     record_reaction_clear,
     record_reaction_remove,
+    record_rejoin_membership_observed,
     set_catalog_readiness,
     sync_guild_emojis_only,
     sync_guild_roles_and_emojis,
@@ -82,6 +88,8 @@ DEFAULT_CATCHUP_PAGE_BUDGET = 20
 DEFAULT_ROLE_WRITE_BATCH_LIMIT = 10
 RETRY_BACKOFF_BASE_SECONDS = 2.0
 RETRY_BACKOFF_MAX_SECONDS = 60.0
+BOARD_RETRY_BACKOFF_BASE_SECONDS = 4.0
+BOARD_RETRY_BACKOFF_MAX_SECONDS = 60.0
 
 
 @dataclass
@@ -91,6 +99,25 @@ class _ActiveScan:
     touched_pairs: set[tuple[int, str]] = field(default_factory=set)
     invalidated_bindings: set[int] = field(default_factory=set)
     invalidated_all: bool = False
+
+
+@dataclass
+class _CatchupProgress:
+    revision: int
+    message_id: str
+    completed_binding_ids: set[int] = field(default_factory=set)
+
+
+def _board_allows_applied_opt_in(board: BoardRecord) -> bool:
+    return board.state in ("active", "syncing") or (
+        board.state == "error" and board.applied_revision > 0
+    )
+
+
+def _board_allows_catchup(board: BoardRecord) -> bool:
+    return board.state in ("active", "paused", "syncing") or (
+        board.state == "error" and board.applied_revision > 0
+    )
 
 
 def _utc_now() -> datetime:
@@ -152,12 +179,14 @@ class ReactionRoles(commands.Cog):
         catalog_interval: float = CATALOG_REFRESH_INTERVAL_SECONDS,
         catchup_page_budget: int = DEFAULT_CATCHUP_PAGE_BUDGET,
         role_write_batch_limit: int = DEFAULT_ROLE_WRITE_BATCH_LIMIT,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.bot = bot
         self.worker_interval = worker_interval
         self.catalog_interval = catalog_interval
         self.catchup_page_budget = catchup_page_budget
         self.role_write_batch_limit = role_write_batch_limit
+        self._monotonic = monotonic
 
         self._stop_event = asyncio.Event()
         self._worker_task: asyncio.Task[None] | None = None
@@ -170,7 +199,9 @@ class ReactionRoles(commands.Cog):
         self._board_locks: dict[int, asyncio.Lock] = {}
         self._member_role_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._active_scans: dict[int, _ActiveScan] = {}
+        self._catchup_progress: dict[int, _CatchupProgress] = {}
         self._role_write_backoff: dict[tuple[str, str], tuple[int, float]] = {}
+        self._board_op_backoff: dict[tuple[int, str], tuple[int, float, int]] = {}
         self._recently_removed: set[tuple[str, str]] = set()
         self._board_error_revision: dict[int, int] = {}
 
@@ -446,7 +477,7 @@ class ReactionRoles(commands.Cog):
                 self._is_feature_enabled()
                 and fresh_board.enabled
                 and not fresh_board.delete_requested
-                and fresh_board.state in ("active", "syncing")
+                and _board_allows_applied_opt_in(fresh_board)
             )
 
             role = guild.get_role(int(fresh_binding.role_id))
@@ -573,18 +604,34 @@ class ReactionRoles(commands.Cog):
         scan = self._active_scans.get(board.id)
         if scan is not None:
             scan.invalidated_bindings.add(binding.id)
+        progress = self._catchup_progress.get(board.id)
+        if progress is not None:
+            progress.completed_binding_ids.discard(binding.id)
 
-        queued = record_reaction_clear(
+        pairs = list_source_member_roles_for_board(
             self.conn,
-            board_id=board.id,
+            board.id,
             emoji_key=emoji_key,
         )
-        if board.enabled and not board.delete_requested and board.state in ("active", "syncing"):
+        queued: list[tuple[str, str]] = []
+        for member_id, role_id in pairs:
+            async with self._member_role_lock(member_id, role_id):
+                queued.extend(
+                    record_reaction_clear(
+                        self.conn,
+                        board_id=board.id,
+                        emoji_key=emoji_key,
+                        member_id=member_id,
+                        role_id=role_id,
+                    )
+                )
+
+        if board.enabled and not board.delete_requested and _board_allows_applied_opt_in(board):
             update_board_status(self.conn, board.id, needs_seed_repair=True)
 
         if queued:
             await self.drain_pending_role_writes(limit=self.role_write_batch_limit)
-        if board.enabled and not board.delete_requested and board.state in ("active", "syncing"):
+        if board.enabled and not board.delete_requested and _board_allows_applied_opt_in(board):
             await self._repair_board_seeds(board.id)
 
     @commands.Cog.listener()
@@ -604,14 +651,28 @@ class ReactionRoles(commands.Cog):
         scan = self._active_scans.get(board.id)
         if scan is not None:
             scan.invalidated_all = True
+        self._catchup_progress.pop(board.id, None)
 
-        queued = record_reaction_clear(self.conn, board_id=board.id, emoji_key=None)
-        if board.enabled and not board.delete_requested and board.state in ("active", "syncing"):
+        pairs = list_source_member_roles_for_board(self.conn, board.id)
+        queued: list[tuple[str, str]] = []
+        for member_id, role_id in pairs:
+            async with self._member_role_lock(member_id, role_id):
+                queued.extend(
+                    record_reaction_clear(
+                        self.conn,
+                        board_id=board.id,
+                        emoji_key=None,
+                        member_id=member_id,
+                        role_id=role_id,
+                    )
+                )
+
+        if board.enabled and not board.delete_requested and _board_allows_applied_opt_in(board):
             update_board_status(self.conn, board.id, needs_seed_repair=True)
 
         if queued:
             await self.drain_pending_role_writes(limit=self.role_write_batch_limit)
-        if board.enabled and not board.delete_requested and board.state in ("active", "syncing"):
+        if board.enabled and not board.delete_requested and _board_allows_applied_opt_in(board):
             await self._repair_board_seeds(board.id)
 
     # ------------------------------------------------------------------
@@ -641,7 +702,7 @@ class ReactionRoles(commands.Cog):
             started_at=getattr(self.bot, "started_at", None),
             version=__version__,
         )
-        self._last_catalog_refresh = time.monotonic()
+        self._last_catalog_refresh = self._monotonic()
         self._sync_custom_emoji_binding_metadata(guild)
         return True
 
@@ -731,6 +792,8 @@ class ReactionRoles(commands.Cog):
         if not self._is_gateway_ready() or not self._is_feature_enabled():
             return
         self._lifecycle_sync_pending = False
+        self._board_op_backoff.clear()
+        self._catchup_progress.clear()
         self.publish_catalogs()
 
         gid = self.guild_id
@@ -740,7 +803,7 @@ class ReactionRoles(commands.Cog):
             if (
                 board.message_id is not None
                 and not board.delete_requested
-                and board.state in ("active", "paused", "syncing")
+                and _board_allows_catchup(board)
             ):
                 update_board_status(self.conn, board.id, needs_catchup=True)
 
@@ -755,7 +818,7 @@ class ReactionRoles(commands.Cog):
         if gid is None:
             return
 
-        now_mono = time.monotonic()
+        now_mono = self._monotonic()
         if now_mono - self._last_catalog_refresh >= self.catalog_interval:
             self.publish_catalogs()
 
@@ -824,6 +887,59 @@ class ReactionRoles(commands.Cog):
                 return None
         return None
 
+    async def _resolve_role(self, guild: Any, role_id: int) -> tuple[Any | None, bool]:
+        """Return ``(role, confirmed_missing)`` without ever fabricating an unchecked role."""
+        role = guild.get_role(role_id) if hasattr(guild, "get_role") else None
+        if role is not None:
+            return (role, False)
+        fetch_roles = getattr(guild, "fetch_roles", None)
+        if callable(fetch_roles):
+            try:
+                roles = await fetch_roles()
+            except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError):
+                return (None, False)
+            for fetched in roles or ():
+                if getattr(fetched, "id", None) == role_id:
+                    return (fetched, False)
+            return (None, True)
+        return (None, False)
+
+    def _is_board_op_backed_off(
+        self,
+        board_id: int,
+        op: str,
+        *,
+        revision: int,
+        has_pending_retry: bool = False,
+    ) -> bool:
+        if has_pending_retry:
+            return False
+        entry = self._board_op_backoff.get((board_id, op))
+        if entry is None:
+            return False
+        _attempts, retry_after, recorded_rev = entry
+        if recorded_rev != revision:
+            self._board_op_backoff.pop((board_id, op), None)
+            return False
+        return self._monotonic() < retry_after
+
+    def _record_board_op_backoff(self, board_id: int, op: str, *, revision: int) -> None:
+        key = (board_id, op)
+        prev = self._board_op_backoff.get(key)
+        attempts = (prev[0] + 1) if (prev is not None and prev[2] == revision) else 1
+        delay = min(
+            BOARD_RETRY_BACKOFF_BASE_SECONDS * (2 ** (attempts - 1)),
+            BOARD_RETRY_BACKOFF_MAX_SECONDS,
+        )
+        self._board_op_backoff[key] = (attempts, self._monotonic() + delay, revision)
+
+    def _clear_board_op_backoff(self, board_id: int, op: str | None = None) -> None:
+        if op is None:
+            for key in [k for k in self._board_op_backoff if k[0] == board_id]:
+                self._board_op_backoff.pop(key, None)
+        else:
+            self._board_op_backoff.pop((board_id, op), None)
+
     def _validate_live_staged_bindings(
         self,
         guild: Any,
@@ -868,10 +984,13 @@ class ReactionRoles(commands.Cog):
                 return
 
             if board.has_pending_edit:
-                await self._reconcile_board_edit(board)
-                return
-
-            if board.revision != board.applied_revision:
+                promoted = await self._reconcile_board_edit(board)
+                if promoted:
+                    return
+                board = get_board(self.conn, board_id, guild_id=self.guild_id)
+                if board is None or board.delete_requested or board.state == "invalid":
+                    return
+            elif board.revision != board.applied_revision:
                 was_enabled = board.enabled
                 acked = acknowledge_board_toggle(
                     self.conn,
@@ -895,17 +1014,22 @@ class ReactionRoles(commands.Cog):
                     warning_detail=None,
                     retry_acked_id=board.retry_request_id,
                 )
+                self._clear_board_op_backoff(board.id)
                 board = get_board(self.conn, board_id, guild_id=self.guild_id)
                 if board is None:
                     return
 
-            if board.needs_seed_repair and board.state not in ("invalid", "deleting"):
+            if (
+                board.needs_seed_repair
+                and board.state not in ("invalid", "deleting")
+                and board.applied_revision > 0
+            ):
                 await self._repair_board_seeds_locked(board)
                 board = get_board(self.conn, board_id, guild_id=self.guild_id)
                 if board is None:
                     return
 
-            if board.needs_catchup and board.state in ("active", "paused", "syncing"):
+            if board.needs_catchup and _board_allows_catchup(board):
                 await self.run_board_catchup(board.id)
 
     async def _reconcile_board_delete(self, board: BoardRecord) -> None:
@@ -1051,11 +1175,16 @@ class ReactionRoles(commands.Cog):
 
         # Handle uncertain prior post via history recovery BEFORE any re-post.
         if board.post_attempt_state == "uncertain" and board.post_history_after:
-            if board.state == "error" and not board.has_pending_retry:
-                # Automatic recovery can repeat lookup on startup/reconnect or when pending retry.
-                pass
+            if self._is_board_op_backed_off(
+                board.id,
+                "post_recovery",
+                revision=board.revision,
+                has_pending_retry=board.has_pending_retry,
+            ):
+                return
             channel, ch_err = await self._resolve_channel(guild, board.channel_id)
             if ch_err == "deleted":
+                self._clear_board_op_backoff(board.id, "post_recovery")
                 invalidate_board(
                     self.conn,
                     board.id,
@@ -1064,6 +1193,7 @@ class ReactionRoles(commands.Cog):
                 )
                 return
             if channel is None:
+                self._record_board_op_backoff(board.id, "post_recovery", revision=board.revision)
                 update_board_status(
                     self.conn,
                     board.id,
@@ -1083,6 +1213,7 @@ class ReactionRoles(commands.Cog):
                     history_after=board.post_history_after,
                 )
             except (ChannelAccessError, discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
+                self._record_board_op_backoff(board.id, "post_recovery", revision=board.revision)
                 update_board_status(
                     self.conn,
                     board.id,
@@ -1093,6 +1224,7 @@ class ReactionRoles(commands.Cog):
                 )
                 return
 
+            self._clear_board_op_backoff(board.id, "post_recovery")
             if found is not None:
                 record_confirmed_post_message(self.conn, board.id, message_id=found.id)
                 refreshed = get_board(self.conn, board.id, guild_id=self.guild_id)
@@ -1131,7 +1263,7 @@ class ReactionRoles(commands.Cog):
             board.post_attempt_state is None
             and board.state == "error"
             and not board.has_pending_retry
-            and board.applied_revision == board.revision
+            and self._board_error_revision.get(board.id) == board.revision
         ):
             return
 
@@ -1146,6 +1278,7 @@ class ReactionRoles(commands.Cog):
             )
             return
         if channel is None:
+            self._board_error_revision[board.id] = board.revision
             update_board_status(
                 self.conn,
                 board.id,
@@ -1163,6 +1296,7 @@ class ReactionRoles(commands.Cog):
             ("view_channel", "send_messages", "embed_links"),
         )
         if missing_perms:
+            self._board_error_revision[board.id] = board.revision
             update_board_status(
                 self.conn,
                 board.id,
@@ -1178,6 +1312,7 @@ class ReactionRoles(commands.Cog):
             guild, board.staged_edit.bindings
         )
         if not valid_bindings:
+            self._board_error_revision[board.id] = board.revision
             update_board_status(
                 self.conn,
                 board.id,
@@ -1188,6 +1323,8 @@ class ReactionRoles(commands.Cog):
                 retry_acked_id=board.retry_request_id,
             )
             return
+
+        self._board_error_revision.pop(board.id, None)
 
         expected_revision = board.revision
         history_after = compute_history_after_snowflake()
@@ -1251,20 +1388,20 @@ class ReactionRoles(commands.Cog):
                 await self._repair_board_seeds_locked(updated)
                 await self.run_board_catchup(updated.id)
 
-    async def _reconcile_board_edit(self, board: BoardRecord) -> None:
+    async def _reconcile_board_edit(self, board: BoardRecord) -> bool:
         guild = self._get_guild()
         if guild is None or getattr(guild, "unavailable", False):
-            return
+            return False
         bot_uid = self._bot_user_id()
         if bot_uid is None or board.staged_edit is None or board.message_id is None:
-            return
+            return False
 
         if (
             board.state == "error"
             and not board.has_pending_retry
             and self._board_error_revision.get(board.id) == board.revision
         ):
-            return
+            return False
 
         expected_revision = board.revision
         if not claim_board_for_apply(
@@ -1274,7 +1411,7 @@ class ReactionRoles(commands.Cog):
             new_state="syncing",
             for_deletion=False,
         ):
-            return
+            return False
 
         channel, ch_err = await self._resolve_channel(guild, board.channel_id)
         if ch_err == "deleted":
@@ -1284,7 +1421,7 @@ class ReactionRoles(commands.Cog):
                 warning_code="channel_deleted",
                 warning_detail="The tracked Discord channel was deleted.",
             )
-            return
+            return False
         if channel is None:
             self._board_error_revision[board.id] = expected_revision
             update_board_status(
@@ -1296,7 +1433,7 @@ class ReactionRoles(commands.Cog):
                 warning_detail="Channel is currently inaccessible.",
                 retry_acked_id=board.retry_request_id,
             )
-            return
+            return False
 
         missing_perms = check_channel_permissions(
             channel,
@@ -1314,7 +1451,7 @@ class ReactionRoles(commands.Cog):
                 warning_detail=f"Missing channel permission(s): {', '.join(missing_perms)}.",
                 retry_acked_id=board.retry_request_id,
             )
-            return
+            return False
 
         valid_bindings, binding_err = self._validate_live_staged_bindings(
             guild, board.staged_edit.bindings
@@ -1330,7 +1467,7 @@ class ReactionRoles(commands.Cog):
                 warning_detail=binding_err,
                 retry_acked_id=board.retry_request_id,
             )
-            return
+            return False
 
         try:
             message = await channel.fetch_message(int(board.message_id))
@@ -1342,7 +1479,7 @@ class ReactionRoles(commands.Cog):
                     warning_code="message_deleted",
                     warning_detail="The tracked Discord message was deleted.",
                 )
-                return
+                return False
             self._board_error_revision[board.id] = expected_revision
             update_board_status(
                 self.conn,
@@ -1353,7 +1490,7 @@ class ReactionRoles(commands.Cog):
                 warning_detail="Could not fetch tracked message.",
                 retry_acked_id=board.retry_request_id,
             )
-            return
+            return False
         except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
             self._board_error_revision[board.id] = expected_revision
             update_board_status(
@@ -1365,7 +1502,7 @@ class ReactionRoles(commands.Cog):
                 warning_detail=f"Could not fetch tracked message: {exc}",
                 retry_acked_id=board.retry_request_id,
             )
-            return
+            return False
 
         # Identify newly added bindings (not currently bound) and check existing non-bot reactions.
         current_keys = {b.emoji_key for b in list_bindings(self.conn, board.id)}
@@ -1378,7 +1515,13 @@ class ReactionRoles(commands.Cog):
                 bot_user_id=bot_uid,
                 added_emoji_keys=added_keys,
             )
-        except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError, Exception) as exc:
+        except (
+            discord.Forbidden,
+            discord.HTTPException,
+            asyncio.TimeoutError,
+            OSError,
+            aiohttp.ClientError,
+        ) as exc:
             # Treat incomplete promotion-time check as a retryable failure before promotion.
             self._board_error_revision[board.id] = expected_revision
             update_board_status(
@@ -1390,7 +1533,7 @@ class ReactionRoles(commands.Cog):
                 warning_detail=f"Could not verify existing reactions before updating bindings: {exc}",
                 retry_acked_id=board.retry_request_id,
             )
-            return
+            return False
 
         embed = build_board_embed(
             title=board.staged_edit.title,
@@ -1409,7 +1552,7 @@ class ReactionRoles(commands.Cog):
                     warning_code="message_deleted",
                     warning_detail="The tracked Discord message was deleted.",
                 )
-                return
+                return False
             self._board_error_revision[board.id] = expected_revision
             update_board_status(
                 self.conn,
@@ -1420,7 +1563,7 @@ class ReactionRoles(commands.Cog):
                 warning_detail="Failed to edit tracked message.",
                 retry_acked_id=board.retry_request_id,
             )
-            return
+            return False
         except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
             self._board_error_revision[board.id] = expected_revision
             update_board_status(
@@ -1432,7 +1575,7 @@ class ReactionRoles(commands.Cog):
                 warning_detail=f"Failed to edit tracked message: {exc}",
                 retry_acked_id=board.retry_request_id,
             )
-            return
+            return False
 
         # Re-check revision atomically inside promote_board_bindings.
         promoted, _obsolete = promote_board_bindings(
@@ -1446,14 +1589,16 @@ class ReactionRoles(commands.Cog):
         )
         if not promoted:
             # Superseded by a newer Save, Pause, or Delete while edit was in flight.
-            return
+            return False
         self._board_error_revision.pop(board.id, None)
+        self._clear_board_op_backoff(board.id)
 
         updated = get_board(self.conn, board.id, guild_id=self.guild_id)
         if updated is not None:
             await self._repair_board_seeds_locked(updated, message_hint=message)
             # Run catch-up for every applied revision even if seeding needs repair.
             await self.run_board_catchup(updated.id)
+        return True
 
     async def _repair_board_seeds(self, board_id: int) -> None:
         async with self._board_lock(board_id):
@@ -1468,6 +1613,14 @@ class ReactionRoles(commands.Cog):
         *,
         message_hint: Any | None = None,
     ) -> bool:
+        if self._is_board_op_backed_off(
+            board.id,
+            "seed_repair",
+            revision=board.revision,
+            has_pending_retry=board.has_pending_retry,
+        ):
+            return False
+
         guild = self._get_guild()
         bot_uid = self._bot_user_id()
         if guild is None or bot_uid is None or board.message_id is None:
@@ -1475,6 +1628,7 @@ class ReactionRoles(commands.Cog):
 
         channel, ch_err = await self._resolve_channel(guild, board.channel_id)
         if ch_err == "deleted":
+            self._clear_board_op_backoff(board.id, "seed_repair")
             invalidate_board(
                 self.conn,
                 board.id,
@@ -1483,12 +1637,14 @@ class ReactionRoles(commands.Cog):
             )
             return False
         if channel is None:
+            self._record_board_op_backoff(board.id, "seed_repair", revision=board.revision)
             update_board_status(
                 self.conn,
                 board.id,
                 needs_seed_repair=True,
                 warning_code="seed_repair_pending",
                 warning_detail="Channel is inaccessible; reaction seeding will retry.",
+                retry_acked_id=board.retry_request_id if board.has_pending_retry else None,
             )
             return False
 
@@ -1498,20 +1654,25 @@ class ReactionRoles(commands.Cog):
                 message = await channel.fetch_message(int(board.message_id))
             except discord.NotFound as exc:
                 if classify_not_found(exc) in ("message", "channel"):
+                    self._clear_board_op_backoff(board.id, "seed_repair")
                     invalidate_board(
                         self.conn,
                         board.id,
                         warning_code="message_deleted",
                         warning_detail="The tracked Discord message was deleted.",
                     )
+                else:
+                    self._record_board_op_backoff(board.id, "seed_repair", revision=board.revision)
                 return False
             except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError):
+                self._record_board_op_backoff(board.id, "seed_repair", revision=board.revision)
                 update_board_status(
                     self.conn,
                     board.id,
                     needs_seed_repair=True,
                     warning_code="seed_repair_pending",
                     warning_detail="Could not fetch message to verify reaction seeds.",
+                    retry_acked_id=board.retry_request_id if board.has_pending_retry else None,
                 )
                 return False
 
@@ -1559,6 +1720,7 @@ class ReactionRoles(commands.Cog):
                     failure_detail = f"Failed to seed reaction {binding.emoji_value}: {exc}"
 
         if had_failure:
+            self._record_board_op_backoff(board.id, "seed_repair", revision=board.revision)
             update_board_status(
                 self.conn,
                 board.id,
@@ -1566,9 +1728,11 @@ class ReactionRoles(commands.Cog):
                 needs_seed_repair=True,
                 warning_code="seed_repair_pending",
                 warning_detail=failure_detail,
+                retry_acked_id=board.retry_request_id if board.has_pending_retry else None,
             )
             return False
 
+        self._clear_board_op_backoff(board.id, "seed_repair")
         update_board_status(
             self.conn,
             board.id,
@@ -1578,6 +1742,7 @@ class ReactionRoles(commands.Cog):
             warning_detail=(
                 None if board.warning_code == "seed_repair_pending" else board.warning_detail
             ),
+            retry_acked_id=board.retry_request_id if board.has_pending_retry else None,
         )
         return True
 
@@ -1592,7 +1757,15 @@ class ReactionRoles(commands.Cog):
             board is None
             or board.message_id is None
             or board.delete_requested
-            or board.state not in ("active", "paused", "syncing")
+            or not _board_allows_catchup(board)
+        ):
+            return False
+
+        if self._is_board_op_backed_off(
+            board.id,
+            "catchup",
+            revision=board.revision,
+            has_pending_retry=board.has_pending_retry,
         ):
             return False
 
@@ -1603,6 +1776,8 @@ class ReactionRoles(commands.Cog):
 
         channel, ch_err = await self._resolve_channel(guild, board.channel_id)
         if ch_err == "deleted":
+            self._clear_board_op_backoff(board.id, "catchup")
+            self._catchup_progress.pop(board.id, None)
             invalidate_board(
                 self.conn,
                 board.id,
@@ -1611,19 +1786,40 @@ class ReactionRoles(commands.Cog):
             )
             return False
         if channel is None:
+            self._record_board_op_backoff(board.id, "catchup", revision=board.revision)
+            if board.has_pending_retry:
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    retry_acked_id=board.retry_request_id,
+                )
             return False
 
         missing_perms = check_channel_permissions(
             channel, guild.me, ("view_channel", "read_message_history")
         )
         if missing_perms:
+            self._record_board_op_backoff(board.id, "catchup", revision=board.revision)
             update_board_status(
                 self.conn,
                 board.id,
                 warning_code="catchup_missing_permissions",
                 warning_detail=f"Missing permission(s) for reaction catch-up: {', '.join(missing_perms)}.",
+                retry_acked_id=board.retry_request_id if board.has_pending_retry else None,
             )
             return False
+
+        progress = self._catchup_progress.get(board.id)
+        if (
+            progress is None
+            or progress.revision != board.revision
+            or progress.message_id != board.message_id
+        ):
+            progress = _CatchupProgress(
+                revision=board.revision,
+                message_id=board.message_id,
+            )
+            self._catchup_progress[board.id] = progress
 
         # Stamp scan start BEFORE fetching the message!
         scan_started_at = _utc_iso()
@@ -1635,14 +1831,25 @@ class ReactionRoles(commands.Cog):
                 message = await channel.fetch_message(int(board.message_id))
             except discord.NotFound as exc:
                 if classify_not_found(exc) in ("message", "channel"):
+                    self._clear_board_op_backoff(board.id, "catchup")
+                    self._catchup_progress.pop(board.id, None)
                     invalidate_board(
                         self.conn,
                         board.id,
                         warning_code="message_deleted",
                         warning_detail="The tracked Discord message was deleted.",
                     )
+                else:
+                    self._record_board_op_backoff(board.id, "catchup", revision=board.revision)
                 return False
             except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError):
+                self._record_board_op_backoff(board.id, "catchup", revision=board.revision)
+                if board.has_pending_retry:
+                    update_board_status(
+                        self.conn,
+                        board.id,
+                        retry_acked_id=board.retry_request_id,
+                    )
                 return False
 
             bindings = list_bindings(self.conn, board.id)
@@ -1656,10 +1863,15 @@ class ReactionRoles(commands.Cog):
             complete_binding_ids: set[int] = set()
             eligible_binding_ids: set[int] = set()
             pages_used = 0
+            had_binding_error = False
 
             for binding in bindings:
                 if scan.invalidated_all:
+                    self._catchup_progress.pop(board.id, None)
                     return False
+
+                if binding.id in progress.completed_binding_ids:
+                    continue
 
                 role = guild.get_role(int(binding.role_id))
                 if board.enabled and role is not None:
@@ -1688,11 +1900,7 @@ class ReactionRoles(commands.Cog):
                     complete_binding_ids.add(binding.id)
                     continue
 
-                if pages_used >= self.catchup_page_budget:
-                    break
-
-                binding_obs: dict[str, int] = {}
-                binding_complete = True
+                groups_to_scan: list[tuple[Any, int]] = []
                 for r_type, kind_bit in (
                     (ReactionType.normal, KIND_NORMAL),
                     (ReactionType.burst, KIND_BURST),
@@ -1701,9 +1909,21 @@ class ReactionRoles(commands.Cog):
                     raw_count = getattr(reaction, count_attr, None)
                     if raw_count is not None and int(raw_count) == 0:
                         continue
-                    if pages_used >= self.catchup_page_budget:
-                        binding_complete = False
-                        break
+                    groups_to_scan.append((r_type, kind_bit))
+
+                if not groups_to_scan:
+                    observed_by_binding[binding.id] = {}
+                    complete_binding_ids.add(binding.id)
+                    continue
+
+                # Defer this binding to the next pass if adding its groups would overflow
+                # the pass budget, while always scanning at least one binding per pass.
+                if pages_used > 0 and pages_used + len(groups_to_scan) > self.catchup_page_budget:
+                    break
+
+                binding_obs: dict[str, int] = {}
+                binding_complete = True
+                for r_type, kind_bit in groups_to_scan:
                     try:
                         pages_used += 1
                         async for user in reaction.users(limit=None, type=r_type):
@@ -1714,6 +1934,7 @@ class ReactionRoles(commands.Cog):
                             binding_obs[uid_str] = binding_obs.get(uid_str, 0) | kind_bit
                     except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError):
                         binding_complete = False
+                        had_binding_error = True
                         break
 
                 if binding_complete:
@@ -1721,20 +1942,28 @@ class ReactionRoles(commands.Cog):
                     complete_binding_ids.add(binding.id)
 
             if scan.invalidated_all:
+                self._catchup_progress.pop(board.id, None)
                 return False
 
             complete_binding_ids -= scan.invalidated_bindings
+            progress.completed_binding_ids -= scan.invalidated_bindings
 
             # Resolve live guild members for newly discovered reactors on eligible ordinary bindings.
             candidate_member_ids: set[str] = set()
+            existing_pairs_by_binding: dict[int, set[tuple[str, str]]] = {}
             for binding in bindings:
+                if binding.id not in complete_binding_ids:
+                    continue
+                sources = list_sources_for_binding(self.conn, binding.id)
+                existing_pairs_by_binding[binding.id] = {
+                    (s.member_id, s.role_id) for s in sources
+                }
                 if (
                     board.enabled
-                    and binding.id in complete_binding_ids
                     and binding.id in eligible_binding_ids
                     and not binding.require_fresh_add
                 ):
-                    existing_mids = {s.member_id for s in list_sources_for_binding(self.conn, binding.id)}
+                    existing_mids = {s.member_id for s in sources}
                     for mid in observed_by_binding.get(binding.id, ()):
                         if mid not in existing_mids and (binding.id, mid) not in scan.touched_pairs:
                             candidate_member_ids.add(mid)
@@ -1746,30 +1975,72 @@ class ReactionRoles(commands.Cog):
                     continue
                 live_members[mid] = (_member_role_ids(member), _member_joined_at_iso(member))
 
-            if scan.invalidated_all:
-                return False
-            complete_binding_ids -= scan.invalidated_bindings
+            pairs_to_lock: set[tuple[str, str]] = set()
+            for binding in bindings:
+                if binding.id not in complete_binding_ids:
+                    continue
+                pairs_to_lock |= existing_pairs_by_binding.get(binding.id, set())
+                for mid in observed_by_binding.get(binding.id, ()):
+                    if mid in live_members:
+                        pairs_to_lock.add((mid, binding.role_id))
 
-            outcome = apply_catchup_observations(
-                self.conn,
-                board_id=board.id,
-                expected_revision=board.revision,
-                expected_message_id=board.message_id,
-                scan_started_at=scan_started_at,
-                observed_by_binding=observed_by_binding,
-                complete_binding_ids=complete_binding_ids,
-                eligible_binding_ids=eligible_binding_ids,
-                touched_pairs=set(scan.touched_pairs),
-                live_members=live_members,
-            )
+            async with AsyncExitStack() as lock_stack:
+                for member_id, role_id in sorted(pairs_to_lock):
+                    await lock_stack.enter_async_context(
+                        self._member_role_lock(member_id, role_id)
+                    )
+
+                if scan.invalidated_all:
+                    self._catchup_progress.pop(board.id, None)
+                    return False
+                complete_binding_ids -= scan.invalidated_bindings
+                progress.completed_binding_ids -= scan.invalidated_bindings
+
+                outcome = apply_catchup_observations(
+                    self.conn,
+                    board_id=board.id,
+                    expected_revision=board.revision,
+                    expected_message_id=board.message_id,
+                    scan_started_at=scan_started_at,
+                    observed_by_binding=observed_by_binding,
+                    complete_binding_ids=complete_binding_ids,
+                    eligible_binding_ids=eligible_binding_ids,
+                    touched_pairs=set(scan.touched_pairs),
+                    live_members=live_members,
+                    all_complete_binding_ids=set(progress.completed_binding_ids),
+                )
             if not outcome["applied"]:
+                self._catchup_progress.pop(board.id, None)
                 return False
+
+            progress.completed_binding_ids |= complete_binding_ids
+            if outcome["board_completed"]:
+                self._catchup_progress.pop(board.id, None)
+
+            if had_binding_error:
+                self._record_board_op_backoff(board.id, "catchup", revision=board.revision)
+            else:
+                self._clear_board_op_backoff(board.id, "catchup")
+                if board.warning_code == "catchup_missing_permissions":
+                    update_board_status(
+                        self.conn,
+                        board.id,
+                        warning_code=None,
+                        warning_detail=None,
+                        retry_acked_id=board.retry_request_id if board.has_pending_retry else None,
+                    )
+                elif board.has_pending_retry:
+                    update_board_status(
+                        self.conn,
+                        board.id,
+                        retry_acked_id=board.retry_request_id,
+                    )
         finally:
             self._active_scans.pop(board.id, None)
 
         if outcome["queued_grants"] or outcome["queued_removals"]:
             await self.drain_pending_role_writes(limit=self.role_write_batch_limit)
-        return True
+        return not had_binding_error
 
     # ------------------------------------------------------------------
     # Role write execution & draining
@@ -1783,7 +2054,7 @@ class ReactionRoles(commands.Cog):
         batch_limit = self.role_write_batch_limit if limit is None else limit
         pending = list_pending_member_roles(self.conn, gid, limit=batch_limit)
         processed = 0
-        now_mono = time.monotonic()
+        now_mono = self._monotonic()
 
         for record in pending:
             key = (record.member_id, record.role_id)
@@ -1803,7 +2074,7 @@ class ReactionRoles(commands.Cog):
         prev = self._role_write_backoff.get(key)
         attempts = (prev[0] + 1) if prev is not None else 1
         delay = min(RETRY_BACKOFF_BASE_SECONDS * (2 ** (attempts - 1)), RETRY_BACKOFF_MAX_SECONDS)
-        self._role_write_backoff[key] = (attempts, time.monotonic() + delay)
+        self._role_write_backoff[key] = (attempts, self._monotonic() + delay)
 
     def _clear_role_backoff(self, member_id: str, role_id: str) -> None:
         self._role_write_backoff.pop((member_id, role_id), None)
@@ -1845,18 +2116,36 @@ class ReactionRoles(commands.Cog):
         if me is None:
             return
 
-        role = guild.get_role(int(role_id))
         if record.pending_action == "add":
-            if role is not None:
-                eligible, reason = evaluate_role_eligibility(guild, role)
-                if not eligible:
-                    self._warn_bindings_for_role(
-                        role_id,
-                        "role_ineligible",
-                        reason or "Role is not eligible for self-assignment.",
-                    )
-                    self._record_role_backoff(member_id, role_id)
-                    return
+            if not check_or_drop_pending_add(
+                self.conn,
+                guild_id=guild.id,
+                member_id=member_id,
+                role_id=role_id,
+            ):
+                self._clear_role_backoff(member_id, role_id)
+                return
+
+            role, role_missing = await self._resolve_role(guild, int(role_id))
+            if role_missing:
+                end_pending_action_missing_role(
+                    self.conn, guild_id=guild.id, role_id=role_id
+                )
+                self._clear_role_backoff(member_id, role_id)
+                return
+            if role is None:
+                self._record_role_backoff(member_id, role_id)
+                return
+
+            eligible, reason = evaluate_role_eligibility(guild, role)
+            if not eligible:
+                self._warn_bindings_for_role(
+                    role_id,
+                    "role_ineligible",
+                    reason or "Role is not eligible for self-assignment.",
+                )
+                self._record_role_backoff(member_id, role_id)
+                return
 
             member = member_hint
             if member is None:
@@ -1880,6 +2169,15 @@ class ReactionRoles(commands.Cog):
                 self._record_role_backoff(member_id, role_id)
                 return
 
+            if not check_or_drop_pending_add(
+                self.conn,
+                guild_id=guild.id,
+                member_id=member_id,
+                role_id=role_id,
+            ):
+                self._clear_role_backoff(member_id, role_id)
+                return
+
             joined_at = _member_joined_at_iso(member)
             if role_id in _member_role_ids(member):
                 finalize_role_grant(
@@ -1888,9 +2186,8 @@ class ReactionRoles(commands.Cog):
                 self._clear_role_backoff(member_id, role_id)
                 return
 
-            target_role = role if role is not None else discord.Object(id=int(role_id))
             try:
-                await member.add_roles(target_role, reason="Reaction role opt-in")
+                await member.add_roles(role, reason="Reaction role opt-in")
             except discord.NotFound as exc:
                 kind = classify_not_found(exc)
                 if kind == "member":
@@ -1925,6 +2222,7 @@ class ReactionRoles(commands.Cog):
             return
 
         if record.pending_action == "remove":
+            role = guild.get_role(int(role_id))
             # Opt-out removal checks bot permission & hierarchy to remove the role.
             guild_perms = getattr(me, "guild_permissions", None)
             if not bool(getattr(guild_perms, "manage_roles", False)):
@@ -2014,6 +2312,16 @@ class ReactionRoles(commands.Cog):
 
         for cand in candidates:
             async with self._member_role_lock(member_id, cand.role_id):
+                if cand.role_id in _member_role_ids(member):
+                    record_rejoin_membership_observed(
+                        self.conn,
+                        guild_id=gid,
+                        member_id=member_id,
+                        role_id=cand.role_id,
+                        joined_at=new_joined_at,
+                    )
+                    continue
+
                 role = guild.get_role(int(cand.role_id))
                 if role is None:
                     continue
@@ -2024,9 +2332,6 @@ class ReactionRoles(commands.Cog):
                         "role_ineligible",
                         reason or "Role is not eligible for self-assignment.",
                     )
-                    continue
-
-                if cand.role_id in _member_role_ids(member):
                     continue
 
                 queued = queue_rejoin_restore(

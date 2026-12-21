@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 
 try:
+    import aiohttp
     import discord
     from discord.enums import ReactionType
 
@@ -22,6 +23,8 @@ try:
         KIND_BURST,
         KIND_NORMAL,
         BindingInput,
+        StagedBinding,
+        compute_board_embed_length,
         create_board,
         enable_board,
         finalize_role_grant,
@@ -39,10 +42,12 @@ try:
         request_board_delete,
         request_board_retry,
         stage_board_edit,
+        update_board_status,
     )
     from aibot.core.registry import MANIFESTS, seed_features, set_desired
     from modules.reaction_roles.cog import ReactionRoles
     from modules.reaction_roles.discord_ops import (
+        build_board_embed,
         compute_unlocked_channels,
         evaluate_role_eligibility,
         footer_marker,
@@ -867,7 +872,7 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
 
         # Restore access: restart/recovery adopts exact bot message (ignoring look-alike) & finishes seeding!
         self.channel._bot_perms = orig_perms
-        await self.cog.reconcile_board(board_unc.id)
+        await self.cog.run_lifecycle_sync()
         recovered = get_board(self.conn, board_unc.id)
         assert recovered is not None
         self.assertEqual(recovered.message_id, str(remote_created_id))
@@ -1662,6 +1667,871 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         # Catch-up STILL ran and granted m_opt's missed reaction on 👍!
         self.assertEqual(after.catchup_revision, 2)
         self.assertEqual(m_opt.add_calls, [3001])
+
+    async def test_catchup_budget_overflow_with_normal_and_burst_completes_and_unblocks_rejoin(self) -> None:
+        role_c = _FakeRole(3003, "Gamma", position=3)
+        self.guild.roles.append(role_c)
+        self.cog.publish_catalogs()
+        self.cog.catchup_page_budget = 3
+
+        board = self._create_and_apply_board(
+            [
+                BindingInput(0, "👍", "3001"),
+                BindingInput(1, "🔥", "3002"),
+                BindingInput(2, "⭐", "3003"),
+            ],
+            create_key="ck_budget_ovf_01",
+        )
+        await self.cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+
+        # Create confirmed members who will rejoin and need sweep + deferred join restore.
+        t1 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        t2 = datetime(2026, 5, 1, tzinfo=timezone.utc)
+        m_sweep = _FakeMember(9001, roles=[self.guild.default_role], joined_at=t1, guild=self.guild)
+        m_join = _FakeMember(9002, roles=[self.guild.default_role], joined_at=t1, guild=self.guild)
+        for m in (m_sweep, m_join):
+            self.guild.members[m.id] = m
+            await self.cog.on_raw_reaction_add(
+                _raw_payload(
+                    guild_id=self.guild.id,
+                    channel_id=self.channel.id,
+                    message_id=msg.id,
+                    user_id=m.id,
+                    emoji_name="👍",
+                    member=m,
+                )
+            )
+
+        # Simulate rejoin (lost roles, newer joined_at) and 6 missed normal+burst reactors across 3 bindings.
+        m_sweep.roles = [self.guild.default_role]
+        m_sweep.joined_at = t2
+        m_join.roles = [self.guild.default_role]
+        m_join.joined_at = t2
+
+        reactors = [
+            _FakeMember(9010 + i, roles=[self.guild.default_role], guild=self.guild)
+            for i in range(6)
+        ]
+        for m in reactors:
+            self.guild.members[m.id] = m
+
+        rxn_thumb = _FakeReaction(
+            "👍", normal_users=[m_sweep, m_join, reactors[0]], burst_users=[reactors[1]], me=True
+        )
+        rxn_fire = _FakeReaction(
+            "🔥", normal_users=[reactors[2]], burst_users=[reactors[3]], me=True
+        )
+        rxn_star = _FakeReaction(
+            "⭐", normal_users=[reactors[4]], burst_users=[reactors[5]], me=True
+        )
+        msg.reactions = [rxn_thumb, rxn_fire, rxn_star]
+
+        update_board_status(self.conn, board.id, needs_catchup=True)
+        self.cog._rejoin_sweep_pending = True
+
+        # Join while catch-up is pending is deferred.
+        await self.cog.on_member_join(m_join)
+        self.assertIn("9002", self.cog._deferred_rejoin_members)
+
+        # Pass 1: scans 👍 (2 groups); defers 🔥 (2+2 > 3).
+        await self.cog.run_worker_pass()
+        self.assertEqual(reactors[0].add_calls, [3001])
+        self.assertEqual(reactors[1].add_calls, [3001])
+        self.assertEqual(reactors[2].add_calls, [])
+        self.assertTrue(get_board(self.conn, board.id).needs_catchup)
+        self.assertTrue(self.cog._rejoin_sweep_pending)
+        self.assertIn("9002", self.cog._deferred_rejoin_members)
+
+        # Pass 2: skips 👍, scans 🔥 (2 groups); defers ⭐.
+        await self.cog.run_worker_pass()
+        self.assertEqual(reactors[2].add_calls, [3002])
+        self.assertEqual(reactors[3].add_calls, [3002])
+        self.assertEqual(reactors[4].add_calls, [])
+        self.assertTrue(get_board(self.conn, board.id).needs_catchup)
+
+        # Pass 3: skips 👍 and 🔥, scans ⭐ (2 groups) -> completes catch-up and unblocks sweep + join!
+        await self.cog.run_worker_pass()
+        self.assertEqual(reactors[4].add_calls, [3003])
+        self.assertEqual(reactors[5].add_calls, [3003])
+        done = get_board(self.conn, board.id)
+        assert done is not None
+        self.assertFalse(done.needs_catchup)
+        self.assertEqual(done.catchup_revision, done.revision)
+        self.assertFalse(self.cog._rejoin_sweep_pending)
+        self.assertNotIn("9002", self.cog._deferred_rejoin_members)
+        self.assertEqual(m_sweep.add_calls, [3001, 3001])
+        self.assertEqual(m_join.add_calls, [3001, 3001])
+
+        # Each reaction group was read once across all passes, and pass 4 does zero reads.
+        self.assertEqual(len(rxn_thumb.users_calls), 2)
+        self.assertEqual(len(rxn_fire.users_calls), 2)
+        self.assertEqual(len(rxn_star.users_calls), 2)
+        await self.cog.run_worker_pass()
+        self.assertEqual(len(rxn_thumb.users_calls), 2)
+        self.assertEqual(len(rxn_fire.users_calls), 2)
+        self.assertEqual(len(rxn_star.users_calls), 2)
+
+        # Budget smaller than a single binding's normal+burst (budget=1) also completes.
+        self.cog.catchup_page_budget = 1
+        update_board_status(self.conn, board.id, needs_catchup=True)
+        for _ in range(3):
+            await self.cog.run_worker_pass()
+        self.assertFalse(get_board(self.conn, board.id).needs_catchup)
+
+    async def test_clear_and_catchup_racing_in_flight_first_grant_keep_role_tracked_and_removable(self) -> None:
+        board = self._create_and_apply_board(
+            [BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
+            create_key="ck_clear_race_01",
+        )
+        await self.cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+
+        # 1. Clear-emoji while first grant is in flight: serialized so landed role is tracked and removed.
+        m1 = _FakeMember(9101, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9101] = m1
+        add_started = asyncio.Event()
+        add_release = asyncio.Event()
+
+        async def _hold_first_grant(_m, _r) -> None:
+            add_started.set()
+            await add_release.wait()
+
+        m1.add_hook = _hold_first_grant
+        add_task = asyncio.create_task(
+            self.cog.on_raw_reaction_add(
+                _raw_payload(
+                    guild_id=self.guild.id,
+                    channel_id=self.channel.id,
+                    message_id=msg.id,
+                    user_id=9101,
+                    emoji_name="👍",
+                    member=m1,
+                )
+            )
+        )
+        await asyncio.wait_for(add_started.wait(), timeout=2.0)
+
+        clear_task = asyncio.create_task(
+            self.cog.on_raw_reaction_clear_emoji(
+                SimpleNamespace(
+                    guild_id=self.guild.id,
+                    channel_id=self.channel.id,
+                    message_id=msg.id,
+                    emoji=SimpleNamespace(name="👍", id=None),
+                )
+            )
+        )
+        await asyncio.sleep(0.02)
+        add_release.set()
+        await asyncio.gather(add_task, clear_task)
+
+        self.assertEqual(m1.add_calls, [3001])
+        self.assertEqual(m1.remove_calls, [3001])
+        self.assertNotIn(self.role_a, m1.roles)
+        self.assertIsNone(get_member_role(self.conn, "9101", "3001"))
+
+        # 2. Clear-all while first grant is in flight (with batch limit 0 to inspect queued state before drain).
+        m2 = _FakeMember(9102, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9102] = m2
+        add_started.clear()
+        add_release.clear()
+        m2.add_hook = _hold_first_grant
+        orig_limit = self.cog.role_write_batch_limit
+        self.cog.role_write_batch_limit = 0
+        try:
+            add_task2 = asyncio.create_task(
+                self.cog.on_raw_reaction_add(
+                    _raw_payload(
+                        guild_id=self.guild.id,
+                        channel_id=self.channel.id,
+                        message_id=msg.id,
+                        user_id=9102,
+                        emoji_name="🔥",
+                        member=m2,
+                    )
+                )
+            )
+            await asyncio.wait_for(add_started.wait(), timeout=2.0)
+            clear_all_task = asyncio.create_task(
+                self.cog.on_raw_reaction_clear(
+                    SimpleNamespace(
+                        guild_id=self.guild.id,
+                        channel_id=self.channel.id,
+                        message_id=msg.id,
+                    )
+                )
+            )
+            await asyncio.sleep(0.02)
+            add_release.set()
+            await asyncio.gather(add_task2, clear_all_task)
+
+            # Role is tracked as confirmed module-owned with pending remove (never untracked/preexisting).
+            mr2 = get_member_role(self.conn, "9102", "3002")
+            assert mr2 is not None
+            self.assertEqual(mr2.ownership, "module")
+            self.assertTrue(mr2.confirmed)
+            self.assertEqual(mr2.pending_action, "remove")
+        finally:
+            self.cog.role_write_batch_limit = orig_limit
+
+        await self.cog.drain_pending_role_writes()
+        self.assertEqual(m2.remove_calls, [3002])
+        self.assertNotIn(self.role_b, m2.roles)
+        self.assertIsNone(get_member_role(self.conn, "9102", "3002"))
+
+        # 3. Catch-up racing an in-flight retried first grant keeps the landed role removable.
+        m3 = _FakeMember(9103, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9103] = m3
+        binding_thumb = [b for b in list_bindings(self.conn, board.id) if b.emoji_key == "unicode:👍"][0]
+        record_reaction_add(
+            self.conn,
+            guild_id=self.guild.id,
+            binding_id=binding_thumb.id,
+            member_id="9103",
+            kind_bit=KIND_NORMAL,
+            member_has_role=False,
+            member_joined_at="2026-01-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=datetime(2025, 1, 1, tzinfo=timezone.utc),
+        )
+        add_started.clear()
+        add_release.clear()
+        m3.add_hook = _hold_first_grant
+        msg.reactions = [_FakeReaction("👍", normal_users=[], me=True)]
+
+        drain_task = asyncio.create_task(self.cog.drain_pending_role_writes())
+        await asyncio.wait_for(add_started.wait(), timeout=2.0)
+        catchup_task = asyncio.create_task(self.cog.run_board_catchup(board.id))
+        await asyncio.sleep(0.02)
+        add_release.set()
+        await asyncio.gather(drain_task, catchup_task)
+
+        self.assertEqual(m3.add_calls, [3001])
+        self.assertEqual(m3.remove_calls, [3001])
+        self.assertNotIn(self.role_a, m3.roles)
+        self.assertIsNone(get_member_role(self.conn, "9103", "3001"))
+
+    async def test_failed_edit_keeps_applied_bindings_active_for_opt_in_catchup_and_rejoin(self) -> None:
+        board = self._create_and_apply_board(
+            [BindingInput(0, "👍", "3001")],
+            create_key="ck_edit_err_01",
+        )
+        await self.cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+
+        # Pre-confirm member m_rejoin before edit failure.
+        t1 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        t2 = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        m_rejoin = _FakeMember(9201, roles=[self.guild.default_role], joined_at=t1, guild=self.guild)
+        self.guild.members[9201] = m_rejoin
+        await self.cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9201,
+                emoji_name="👍",
+                member=m_rejoin,
+            )
+        )
+        self.assertEqual(m_rejoin.add_calls, [3001])
+
+        # Stage edit rev 2 and fail message.edit -> board enters state='error' with applied_revision=1.
+        stage_board_edit(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=1,
+            title="Roles v2",
+            description="Edit that fails",
+            bindings=[BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
+            actor="admin",
+        )
+
+        async def _fail_edit(_m, _embed) -> None:
+            raise _make_http_error(500, "edit failed")
+
+        msg.edit_hook = _fail_edit
+        await self.cog.reconcile_board(board.id)
+        errored = get_board(self.conn, board.id)
+        assert errored is not None
+        self.assertEqual(errored.state, "error")
+        self.assertEqual(errored.applied_revision, 1)
+
+        # New opt-in on applied binding STILL grants role!
+        m_new = _FakeMember(9202, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9202] = m_new
+        await self.cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9202,
+                emoji_name="👍",
+                member=m_new,
+            )
+        )
+        self.assertEqual(m_new.add_calls, [3001])
+        self.assertTrue(get_member_role(self.conn, "9202", "3001").confirmed)
+
+        # Catch-up STILL runs on the errored board's applied bindings and grants missed opt-in.
+        m_missed = _FakeMember(9203, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9203] = m_missed
+        msg.reactions = [_FakeReaction("👍", normal_users=[m_rejoin, m_new, m_missed], me=True)]
+        update_board_status(self.conn, board.id, needs_catchup=True)
+        await self.cog.run_worker_pass()
+        self.assertEqual(m_missed.add_calls, [3001])
+        self.assertFalse(get_board(self.conn, board.id).needs_catchup)
+
+        # Rejoin restore STILL works on the errored board's applied bindings.
+        m_rejoin.roles = [self.guild.default_role]
+        m_rejoin.joined_at = t2
+        restored = await self.cog.reconcile_member_rejoin(m_rejoin)
+        self.assertEqual(restored, 1)
+        self.assertEqual(m_rejoin.add_calls, [3001, 3001])
+
+    async def test_delete_error_board_attempts_and_completes_deletion_and_retries_safely(self) -> None:
+        # 1. Board in error state from a failed edit -> staging delete starts and completes deletion.
+        board = self._create_and_apply_board(create_key="ck_del_err_01")
+        await self.cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+
+        stage_board_edit(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=1,
+            title="Broken edit",
+            description="Fails",
+            bindings=[BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
+            actor="admin",
+        )
+
+        async def _fail_edit(_m, _embed) -> None:
+            raise _make_http_error(500, "edit failed")
+
+        msg.edit_hook = _fail_edit
+        await self.cog.reconcile_board(board.id)
+        errored = get_board(self.conn, board.id)
+        assert errored is not None
+        self.assertEqual(errored.state, "error")
+
+        staged_del, changed = request_board_delete(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=errored.revision,
+            actor="admin",
+        )
+        self.assertTrue(changed)
+        self.assertEqual(staged_del.state, "deleting")
+
+        # First delete attempt fails with Forbidden -> enters error and waits for explicit Retry.
+        delete_attempts = 0
+
+        async def _fail_delete_once(_m) -> None:
+            nonlocal delete_attempts
+            delete_attempts += 1
+            if delete_attempts == 1:
+                raise _make_forbidden("cannot delete yet")
+
+        msg.delete_hook = _fail_delete_once
+        await self.cog.reconcile_board(board.id)
+        self.assertEqual(delete_attempts, 1)
+        del_err = get_board(self.conn, board.id)
+        assert del_err is not None
+        self.assertEqual(del_err.state, "error")
+
+        # Subsequent pass without Retry does NOT re-attempt deletion.
+        await self.cog.reconcile_board(board.id)
+        self.assertEqual(delete_attempts, 1)
+
+        # Explicit Retry completes deletion.
+        request_board_retry(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=del_err.revision,
+        )
+        await self.cog.reconcile_board(board.id)
+        self.assertEqual(delete_attempts, 2)
+        self.assertTrue(msg.deleted)
+        self.assertIsNone(get_board(self.conn, board.id))
+
+        # 2. Board in error state before posting (lookup_empty) -> staging delete removes it.
+        board2 = self._create_and_apply_board(create_key="ck_del_err_02")
+        update_board_status(self.conn, board2.id, state="error", warning_code="post_not_found")
+        request_board_delete(
+            self.conn,
+            board_id=board2.id,
+            guild_id=self.guild.id,
+            expected_revision=1,
+            actor="admin",
+        )
+        await self.cog.reconcile_board(board2.id)
+        self.assertIsNone(get_board(self.conn, board2.id))
+
+    async def test_pending_add_dropped_after_pause_unbind_and_delete_start(self) -> None:
+        now_t = [100.0]
+        cog = ReactionRoles(self.bot, worker_interval=60.0, monotonic=lambda: now_t[0])
+        cog._gateway_connected = True
+
+        board = self._create_and_apply_board(
+            [BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
+            create_key="ck_pend_add_01",
+        )
+        await cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+
+        # 1. Provisional first grant backs off -> Pause before retry drops pending add without granting.
+        m_pause = _FakeMember(9301, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9301] = m_pause
+
+        async def _fail_500(_m, _r) -> None:
+            raise _make_http_error(500, "transient")
+
+        m_pause.add_hook = _fail_500
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9301,
+                emoji_name="👍",
+                member=m_pause,
+            )
+        )
+        self.assertEqual(len(m_pause.add_calls), 1)
+        self.assertEqual(get_member_role(self.conn, "9301", "3001").pending_action, "add")
+
+        # Also queue a backed-off rejoin restore for a confirmed member m_rejoin.
+        t1 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        t2 = datetime(2026, 7, 1, tzinfo=timezone.utc)
+        m_rejoin = _FakeMember(9302, roles=[self.guild.default_role], joined_at=t1, guild=self.guild)
+        self.guild.members[9302] = m_rejoin
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9302,
+                emoji_name="🔥",
+                member=m_rejoin,
+            )
+        )
+        self.assertEqual(m_rejoin.add_calls, [3002])
+        m_rejoin.roles = [self.guild.default_role]
+        m_rejoin.joined_at = t2
+        m_rejoin.add_hook = _fail_500
+        await cog.reconcile_member_rejoin(m_rejoin)
+        self.assertEqual(len(m_rejoin.add_calls), 2)
+        self.assertEqual(get_member_role(self.conn, "9302", "3002").pending_action, "add")
+
+        # Pause board before retry!
+        pause_board(self.conn, board_id=board.id, guild_id=self.guild.id, actor="admin")
+        m_pause.add_hook = None
+        m_rejoin.add_hook = None
+        now_t[0] += 30.0
+        await cog.drain_pending_role_writes()
+
+        # Neither grant landed!
+        self.assertEqual(len(m_pause.add_calls), 1)
+        self.assertNotIn(self.role_a, m_pause.roles)
+        self.assertIsNone(get_member_role(self.conn, "9301", "3001"))
+
+        self.assertEqual(len(m_rejoin.add_calls), 2)
+        self.assertNotIn(self.role_b, m_rejoin.roles)
+        mr_rejoin = get_member_role(self.conn, "9302", "3002")
+        assert mr_rejoin is not None
+        self.assertTrue(mr_rejoin.confirmed)
+        self.assertIsNone(mr_rejoin.pending_action)
+
+        # 2. Unbind before retry -> pending add dropped without granting.
+        enable_board(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=get_board(self.conn, board.id).revision,
+            actor="admin",
+        )
+        await cog.reconcile_board(board.id)
+
+        m_unbind = _FakeMember(9304, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9304] = m_unbind
+        m_unbind.add_hook = _fail_500
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9304,
+                emoji_name="🔥",
+                member=m_unbind,
+            )
+        )
+        self.assertEqual(len(m_unbind.add_calls), 1)
+
+        stage_board_edit(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=get_board(self.conn, board.id).revision,
+            title="Roles",
+            description="Unbound fire",
+            bindings=[BindingInput(0, "👍", "3001")],
+            actor="admin",
+        )
+        await cog.reconcile_board(board.id)
+        m_unbind.add_hook = None
+        now_t[0] += 30.0
+        await cog.drain_pending_role_writes()
+        self.assertEqual(len(m_unbind.add_calls), 1)
+        self.assertNotIn(self.role_b, m_unbind.roles)
+        self.assertIsNone(get_member_role(self.conn, "9304", "3002"))
+
+        # 3. Delete starts before retry -> pending add dropped without granting.
+        m_del = _FakeMember(9303, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9303] = m_del
+        m_del.add_hook = _fail_500
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9303,
+                emoji_name="👍",
+                member=m_del,
+            )
+        )
+        self.assertEqual(len(m_del.add_calls), 1)
+
+        request_board_delete(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=get_board(self.conn, board.id).revision,
+            actor="admin",
+        )
+        m_del.add_hook = None
+        now_t[0] += 30.0
+        await cog.drain_pending_role_writes()
+        self.assertEqual(len(m_del.add_calls), 1)
+        self.assertNotIn(self.role_a, m_del.roles)
+        self.assertIsNone(get_member_role(self.conn, "9303", "3001"))
+
+    async def test_persistent_board_failures_back_off_and_recover(self) -> None:
+        now_t = [100.0]
+        cog = ReactionRoles(self.bot, worker_interval=60.0, monotonic=lambda: now_t[0])
+        cog._gateway_connected = True
+
+        # 1. Seed repair failing with HTTP 400 (e.g. deleted custom emoji) backs off and recovers.
+        board = self._create_and_apply_board(
+            [BindingInput(0, "<:party:4001>", "3001")],
+            create_key="ck_bo_seed_01",
+        )
+        await cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+        msg.reactions = []
+
+        seed_attempts = 0
+        seed_should_fail = True
+
+        async def _seed_hook(_m, _emoji) -> None:
+            nonlocal seed_attempts
+            seed_attempts += 1
+            if seed_should_fail:
+                raise _make_http_error(400, "Unknown Emoji")
+
+        msg.add_reaction_hook = _seed_hook
+        update_board_status(self.conn, board.id, needs_seed_repair=True)
+
+        # Pass 1 (t=100): attempts once, backs off 4s.
+        await cog.run_worker_pass()
+        self.assertEqual(seed_attempts, 1)
+        self.assertTrue(get_board(self.conn, board.id).needs_seed_repair)
+
+        # Pass 2 (t=102, 2s later): skipped due to backoff!
+        now_t[0] = 102.0
+        await cog.run_worker_pass()
+        self.assertEqual(seed_attempts, 1)
+
+        # Pass 3 (t=105, past 4s backoff): retries once, backs off 8s.
+        now_t[0] = 105.0
+        await cog.run_worker_pass()
+        self.assertEqual(seed_attempts, 2)
+
+        # Pass 4 (t=110, 5s later < 8s): skipped!
+        now_t[0] = 110.0
+        await cog.run_worker_pass()
+        self.assertEqual(seed_attempts, 2)
+
+        # Condition clears; Pass 5 (t=114, past 8s backoff) recovers!
+        seed_should_fail = False
+        now_t[0] = 114.0
+        await cog.run_worker_pass()
+        self.assertEqual(seed_attempts, 3)
+        self.assertFalse(get_board(self.conn, board.id).needs_seed_repair)
+
+        # 2. Uncertain post history recovery backs off on persistent failure and recovers when cleared.
+        board_unc = self._create_and_apply_board(create_key="ck_bo_hist_01")
+        remote_id = discord.utils.time_snowflake(datetime.now(timezone.utc)) + 500
+
+        async def _timeout_post(_route, req_json):
+            embeds = [discord.Embed.from_dict(e) for e in req_json["embeds"]]
+            real_msg = _FakeMessage(remote_id, self.bot.user.id, embeds=embeds)
+            self.channel.messages[remote_id] = real_msg
+            self.channel.history_messages = [real_msg]
+            raise asyncio.TimeoutError("timeout")
+
+        self.bot.http.hook = _timeout_post
+        await cog.reconcile_board(board_unc.id)
+        self.bot.http.hook = None
+
+        self.channel.history_error = _make_http_error(500, "history failed")
+        hist_before = len(self.channel.history_calls)
+        await cog.run_worker_pass()
+        self.assertEqual(len(self.channel.history_calls), hist_before + 1)
+
+        # Next pass 2s later does NOT retry history lookup.
+        now_t[0] += 2.0
+        await cog.run_worker_pass()
+        self.assertEqual(len(self.channel.history_calls), hist_before + 1)
+
+        # Clear error and advance past backoff -> recovers message!
+        self.channel.history_error = None
+        now_t[0] += 10.0
+        await cog.run_worker_pass()
+        self.assertEqual(get_board(self.conn, board_unc.id).message_id, str(remote_id))
+
+        # 3. Persistent catch-up failure backs off and recovers when cleared.
+        fetch_calls = 0
+        orig_fetch = self.channel.fetch_message
+
+        async def _counting_fetch(mid: int):
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return await orig_fetch(mid)
+
+        self.channel.fetch_message = _counting_fetch
+        self.channel.fetch_error = _make_http_error(500, "fetch failed")
+        update_board_status(self.conn, board.id, needs_catchup=True)
+
+        await cog.run_worker_pass()
+        self.assertEqual(fetch_calls, 1)
+        now_t[0] += 2.0
+        await cog.run_worker_pass()
+        self.assertEqual(fetch_calls, 1)
+
+        self.channel.fetch_error = None
+        now_t[0] += 10.0
+        await cog.run_worker_pass()
+        self.assertEqual(fetch_calls, 2)
+        self.assertFalse(get_board(self.conn, board.id).needs_catchup)
+
+    async def test_pending_add_enforces_eligibility_when_role_not_cached(self) -> None:
+        board = self._create_and_apply_board(
+            [BindingInput(0, "👍", "3001")],
+            create_key="ck_uncached_01",
+        )
+        await self.cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        binding = list_bindings(self.conn, board.id)[0]
+
+        m = _FakeMember(9401, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9401] = m
+        record_reaction_add(
+            self.conn,
+            guild_id=self.guild.id,
+            binding_id=binding.id,
+            member_id="9401",
+            kind_bit=KIND_NORMAL,
+            member_has_role=False,
+            member_joined_at="2026-01-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+        )
+
+        # Remove role_a from guild role cache.
+        self.guild.roles.remove(self.role_a)
+        self.assertIsNone(self.guild.get_role(3001))
+
+        # 1. Without fetch_roles available, fails closed (never calls add_roles(discord.Object)).
+        await self.cog.drain_pending_role_writes()
+        self.assertEqual(m.add_calls, [])
+        self.cog._role_write_backoff.clear()
+
+        # 2. When fetch_roles returns an ineligible role (kick_members), rejects and warns.
+        unsafe_fetched = _FakeRole(
+            3001,
+            "AlphaEscalated",
+            position=5,
+            permissions=discord.Permissions(kick_members=True).value,
+        )
+
+        async def _fetch_unsafe():
+            return [self.guild.default_role, self.guild.bot_role, unsafe_fetched]
+
+        self.guild.fetch_roles = _fetch_unsafe
+        await self.cog.drain_pending_role_writes()
+        self.assertEqual(m.add_calls, [])
+        self.assertEqual(list_bindings(self.conn, board.id)[0].warning_code, "role_ineligible")
+        self.cog._role_write_backoff.clear()
+
+        # 3. When fetch_roles returns an eligible role, grants using the fetched role object.
+        safe_fetched = _FakeRole(3001, "AlphaSafe", position=5)
+
+        async def _fetch_safe():
+            return [self.guild.default_role, self.guild.bot_role, safe_fetched]
+
+        self.guild.fetch_roles = _fetch_safe
+        await self.cog.drain_pending_role_writes()
+        self.assertEqual(m.add_calls, [3001])
+        self.assertIn(safe_fetched, m.roles)
+        self.assertTrue(get_member_role(self.conn, "9401", "3001").confirmed)
+
+    async def test_promotion_reaction_check_surfaces_programming_errors_and_retries_network_errors(self) -> None:
+        board = self._create_and_apply_board(
+            [BindingInput(0, "👍", "3001")],
+            create_key="ck_promo_err_01",
+        )
+        await self.cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+
+        stage_board_edit(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=1,
+            title="Roles v2",
+            description="Add fire",
+            bindings=[BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
+            actor="admin",
+        )
+
+        # 1. Expected network error (aiohttp.ClientError) is retryable and fails closed.
+        async def _network_err(_rxn, _rtype) -> None:
+            raise aiohttp.ClientError("connection reset")
+
+        msg.reactions = [
+            _FakeReaction("👍", me=True),
+            _FakeReaction("🔥", normal_users=[_FakeMember(9501)], users_hook=_network_err),
+        ]
+        await self.cog.reconcile_board(board.id)
+        after_net = get_board(self.conn, board.id)
+        assert after_net is not None
+        self.assertEqual(after_net.state, "error")
+        self.assertEqual(after_net.warning_code, "reaction_check_failed")
+        self.assertEqual(after_net.applied_revision, 1)
+
+        # 2. Unexpected programming error (TypeError) surfaces instead of being swallowed.
+        async def _bug_err(_rxn, _rtype) -> None:
+            raise TypeError("unexpected internal bug")
+
+        msg.reactions[1].users_hook = _bug_err
+        request_board_retry(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=2,
+        )
+        with self.assertRaises(TypeError):
+            await self.cog.reconcile_board(board.id)
+        after_bug = get_board(self.conn, board.id)
+        assert after_bug is not None
+        self.assertEqual(after_bug.applied_revision, 1)
+
+    async def test_rejoin_with_existing_role_updates_joined_at_so_manual_removal_not_restored(self) -> None:
+        board = self._create_and_apply_board(create_key="ck_rejoin_obs_01")
+        await self.cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+
+        t1 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        t2 = datetime(2026, 4, 1, tzinfo=timezone.utc)
+        t3 = datetime(2026, 8, 1, tzinfo=timezone.utc)
+        m = _FakeMember(9601, roles=[self.guild.default_role], joined_at=t1, guild=self.guild)
+        self.guild.members[9601] = m
+
+        await self.cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9601,
+                emoji_name="👍",
+                member=m,
+            )
+        )
+        self.assertEqual(m.add_calls, [3001])
+
+        # Member rejoins at t2 ALREADY holding role_a.
+        m.joined_at = t2
+        m.roles = [self.guild.default_role, self.role_a]
+        self.assertEqual(await self.cog.reconcile_member_rejoin(m), 0)
+        mr = get_member_role(self.conn, "9601", "3001")
+        assert mr is not None
+        self.assertEqual(mr.joined_at, t2.isoformat(timespec="microseconds"))
+
+        # Moderator manually removes role_a during membership t2 -> must NOT restore!
+        m.roles = [self.guild.default_role]
+        self.assertEqual(await self.cog.reconcile_member_rejoin(m), 0)
+        self.assertEqual(await self.cog.run_rejoin_sweep(), 0)
+        self.assertEqual(m.add_calls, [3001])
+
+        # Subsequent leave+rejoin at t3 without role_a DOES restore.
+        m.joined_at = t3
+        self.assertEqual(await self.cog.reconcile_member_rejoin(m), 1)
+        self.assertEqual(m.add_calls, [3001, 3001])
+
+    async def test_embed_length_matches_discord_embed_len(self) -> None:
+        long_emojis = [
+            _FakeEmoji(4000000000000000000 + i, f"custom_emoji_name_pad_{i:02d}_abcdefg", animated=True)
+            for i in range(20)
+        ]
+        self.guild.emojis.extend(long_emojis)
+        staged = tuple(
+            StagedBinding(
+                position=i,
+                emoji_key=f"custom:{e.id}",
+                emoji_value=f"{e.name}:{e.id}",
+                role_id="1234567890123456789",
+            )
+            for i, e in enumerate(long_emojis)
+        )
+        create_key = "k" * 64
+        title = "T" * 256
+        base_len = compute_board_embed_length(
+            title=title,
+            description="",
+            bindings=staged,
+            create_key=create_key,
+            animated_emoji_ids={str(e.id) for e in long_emojis},
+        )
+        desc = "D" * (6000 - base_len)
+        embed = build_board_embed(
+            title=title,
+            description=desc,
+            bindings=staged,
+            guild=self.guild,
+            create_key=create_key,
+        )
+        self.assertEqual(len(embed), 6000)
 
 
 if __name__ == "__main__":
