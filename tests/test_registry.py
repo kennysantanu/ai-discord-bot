@@ -82,7 +82,7 @@ class TestValidateRegistry(unittest.TestCase):
         with self.assertRaises(RegistryError):
             validate_registry((manifest,))
 
-    def test_extension_without_commands_rejected(self) -> None:
+    def test_listener_only_extension_accepted(self) -> None:
         manifest = FeatureManifest(
             key="a",
             name="A",
@@ -90,8 +90,17 @@ class TestValidateRegistry(unittest.TestCase):
             extension="modules.a.cog",
             commands=(),
         )
-        with self.assertRaises(RegistryError):
-            validate_registry((manifest,))
+        validate_registry((manifest,))
+
+    def test_default_manifests_include_reaction_roles_default_off(self) -> None:
+        by_key = {m.key: m for m in MANIFESTS}
+        self.assertIn("deadlock", by_key)
+        self.assertIn("reaction_roles", by_key)
+        rr = by_key["reaction_roles"]
+        self.assertFalse(rr.default_enabled)
+        self.assertEqual(rr.commands, ())
+        self.assertEqual(rr.extension, "modules.reaction_roles.cog")
+        self.assertEqual(rr.requires_intents, ("guild_reactions", "guild_messages"))
 
     def test_unknown_dependency_rejected(self) -> None:
         manifest = FeatureManifest(

@@ -80,6 +80,9 @@ class TestMigration002AndHeartbeat(unittest.IsolatedAsyncioTestCase):
                 "version",
                 "gateway_connected",
                 "last_reconcile_at",
+                "reaction_roles_catalog_updated_at",
+                "reaction_roles_catalog_ready",
+                "members_intent_status",
             },
         )
 

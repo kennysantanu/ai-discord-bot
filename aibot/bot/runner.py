@@ -115,12 +115,26 @@ def _is_privileged_intent_rejection(exc: BaseException) -> bool:
 
 def _message_content_is_only_privileged_intent(bot: Any) -> bool:
     """Return True when Message Content is the sole requested privileged intent on ``bot``."""
+    return _matches_expected_privileged_intents(
+        bot,
+        expect_message_content=True,
+        expect_members=False,
+    )
+
+
+def _matches_expected_privileged_intents(
+    bot: Any,
+    *,
+    expect_message_content: bool,
+    expect_members: bool,
+) -> bool:
+    """Return True when ``bot.intents`` requests only the expected privileged intent bits."""
     intents = getattr(bot, "intents", None)
     if intents is None:
         return False
     return (
-        bool(getattr(intents, "message_content", False))
-        and not bool(getattr(intents, "members", False))
+        bool(getattr(intents, "message_content", False)) is expect_message_content
+        and bool(getattr(intents, "members", False)) is expect_members
         and not bool(getattr(intents, "presences", False))
     )
 
@@ -201,8 +215,21 @@ async def run_bot(config: Config, conn: sqlite3.Connection) -> int:
         except (NotImplementedError, RuntimeError, ValueError):
             pass
 
+    attempts: tuple[tuple[bool, bool, str], ...]
+    if config.reaction_roles_member_intent:
+        attempts = (
+            (True, True, "enabled"),
+            (True, False, "dropped"),
+            (False, False, "dropped"),
+        )
+    else:
+        attempts = (
+            (True, False, "off"),
+            (False, False, "off"),
+        )
+
     try:
-        for enable_message_content in (True, False):
+        for idx, (enable_message_content, enable_members, members_status) in enumerate(attempts):
             if process_stop.is_set():
                 break
             bot = AIBot(
@@ -210,23 +237,39 @@ async def run_bot(config: Config, conn: sqlite3.Connection) -> int:
                 conn,
                 MANIFESTS,
                 enable_message_content=enable_message_content,
+                enable_members=enable_members,
+                members_intent_status=members_status,
             )
             try:
                 await _run_bot_attempt(bot, config, conn, process_stop)
                 break
             except Exception as exc:
+                has_next = idx + 1 < len(attempts)
                 if (
-                    enable_message_content
+                    has_next
                     and _is_privileged_intent_rejection(exc)
-                    and _message_content_is_only_privileged_intent(bot)
-                ):
-                    logger.warning(
-                        "channel_context_unavailable",
-                        extra={
-                            "category": "channel_context_unavailable",
-                            "reason": "message_content_denied",
-                        },
+                    and _matches_expected_privileged_intents(
+                        bot,
+                        expect_message_content=enable_message_content,
+                        expect_members=enable_members,
                     )
+                ):
+                    if enable_members:
+                        logger.warning(
+                            "members_intent_unavailable",
+                            extra={
+                                "category": "members_intent_unavailable",
+                                "reason": "members_intent_denied",
+                            },
+                        )
+                    else:
+                        logger.warning(
+                            "channel_context_unavailable",
+                            extra={
+                                "category": "channel_context_unavailable",
+                                "reason": "message_content_denied",
+                            },
+                        )
                     if process_stop.is_set():
                         break
                     continue

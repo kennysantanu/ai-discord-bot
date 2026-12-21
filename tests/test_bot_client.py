@@ -205,6 +205,61 @@ class TestGuildGuard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(dm_like.response.calls), 1)
         self.assertEqual(len(foreign.response.calls), 1)
 
+    async def test_reaction_roles_enable_passes_with_real_bot_and_panel_capabilities(self) -> None:
+        try:
+            import discord  # noqa: F401
+            from aibot.panel.app import panel_capabilities
+        except ModuleNotFoundError:
+            self.skipTest("bot or panel dependencies are not installed")
+
+        from aibot.core.registry import (
+            BASE_INTENTS,
+            MANIFESTS,
+            REQUIRED_INTENTS,
+            seed_features,
+            validate_toggle,
+        )
+
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            migrate(conn)
+            seed_features(conn, MANIFESTS)
+
+            panel_caps = panel_capabilities(MANIFESTS)
+            self.assertEqual(panel_caps.intents, REQUIRED_INTENTS)
+            self.assertTrue(BASE_INTENTS.issubset(panel_caps.intents))
+            validate_toggle(conn, "reaction_roles", True, panel_caps, manifests=MANIFESTS)
+
+            cfg = Config(
+                env="test",
+                db_path=Path(":memory:"),
+                guild_id=424242,
+                discord_token=None,
+                log_level="INFO",
+            )
+            bot_default = AIBot(cfg, conn, MANIFESTS, enable_message_content=True, enable_members=False)
+            bot_minimal = AIBot(cfg, conn, MANIFESTS, enable_message_content=False, enable_members=False)
+            try:
+                for bot, expect_mc in ((bot_default, True), (bot_minimal, False)):
+                    self.assertTrue(bot.intents.guilds)
+                    self.assertTrue(bot.intents.guild_messages)
+                    self.assertTrue(bot.intents.guild_reactions)
+                    self.assertTrue(bot.intents.emojis_and_stickers)
+                    self.assertFalse(bot.intents.dm_messages)
+                    self.assertEqual(bot.intents.message_content, expect_mc)
+                    self.assertFalse(bot.intents.members)
+                    self.assertFalse(bot._connection._chunk_guilds)
+                    expected_intents = BASE_INTENTS | ({"message_content"} if expect_mc else set())
+                    self.assertEqual(bot.capabilities.intents, expected_intents)
+                    validate_toggle(conn, "reaction_roles", True, bot.capabilities, manifests=MANIFESTS)
+            finally:
+                await bot_default.close()
+                await bot_minimal.close()
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

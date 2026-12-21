@@ -11,11 +11,15 @@ import sqlite3
 from aibot.core.db import transaction
 from aibot.core.manifest import FeatureManifest
 from modules.deadlock.manifest import MANIFEST as _DEADLOCK_MANIFEST
+from modules.reaction_roles.manifest import MANIFEST as _REACTION_ROLES_MANIFEST
 
 
 MAX_KEY_LENGTH = 64
 MAX_ACTOR_LENGTH = 128
-REQUIRED_INTENTS: frozenset[str] = frozenset({"guilds", "message_content"})
+BASE_INTENTS: frozenset[str] = frozenset(
+    {"guilds", "guild_messages", "guild_reactions", "emojis_and_stickers"}
+)
+REQUIRED_INTENTS: frozenset[str] = BASE_INTENTS | frozenset({"message_content"})
 _APPLIED_STATUSES = frozenset({"applied", "disabled", "failed"})
 
 
@@ -48,7 +52,7 @@ class FeatureState:
     reason: str | None
 
 
-MANIFESTS: tuple[FeatureManifest, ...] = (_DEADLOCK_MANIFEST,)
+MANIFESTS: tuple[FeatureManifest, ...] = (_DEADLOCK_MANIFEST, _REACTION_ROLES_MANIFEST)
 
 
 def validate_registry(manifests: Iterable[FeatureManifest]) -> None:
@@ -81,10 +85,6 @@ def validate_registry(manifests: Iterable[FeatureManifest]) -> None:
         if has_commands and not has_extension:
             raise RegistryError(
                 f"feature '{manifest.key}' declares commands without an extension"
-            )
-        if has_extension and not has_commands:
-            raise RegistryError(
-                f"feature '{manifest.key}' declares an extension without commands"
             )
 
         for command in manifest.commands:

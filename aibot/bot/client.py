@@ -8,13 +8,15 @@ from datetime import datetime, timezone
 import sqlite3
 from typing import Any
 
+from aibot import __version__
 from aibot.core.channels import channel_allowed
 from aibot.core.config import Config, ConfigError
 from aibot.core.logging import get_logger
 from aibot.core.migrate import migrate
+from aibot.core.reaction_roles import record_members_intent_status
 from aibot.core.registry import (
+    BASE_INTENTS,
     MANIFESTS,
-    REQUIRED_INTENTS,
     Capabilities,
     FeatureManifest,
     seed_features,
@@ -213,27 +215,31 @@ class AIBot(_BotBase):
         manifests: Iterable[FeatureManifest] = MANIFESTS,
         *,
         enable_message_content: bool = True,
+        enable_members: bool = False,
+        members_intent_status: str | None = None,
     ) -> None:
         if discord is None or commands is None or _AIBotCommandTree is None:
             raise RuntimeError("discord.py is required to instantiate AIBot")
         if config.guild_id is None:
             raise ConfigError("AIBOT_GUILD_ID is required to instantiate AIBot")
 
-        active_intents = (
-            REQUIRED_INTENTS
-            if enable_message_content
-            else REQUIRED_INTENTS - {"message_content"}
-        )
+        active_intent_set = set(BASE_INTENTS)
+        if enable_message_content:
+            active_intent_set.add("message_content")
+        if enable_members:
+            active_intent_set.add("members")
+        active_intents = frozenset(active_intent_set)
+
         intents = discord.Intents.none()
         for intent_name in active_intents:
             setattr(intents, intent_name, True)
-        intents.guild_messages = True
         intents.dm_messages = False
 
         super().__init__(
             command_prefix=_never_prefix,
             intents=intents,
             max_messages=None,
+            chunk_guilds_at_startup=False,
             allowed_mentions=discord.AllowedMentions.none(),
             tree_cls=_AIBotCommandTree,
             help_command=None,
@@ -249,6 +255,11 @@ class AIBot(_BotBase):
         self.started_at: str = datetime.now(timezone.utc).isoformat()
         self.setup_complete: asyncio.Event = asyncio.Event()
         self.message_content_enabled: bool = bool(intents.message_content)
+        self.members_intent_enabled: bool = bool(intents.members)
+        if members_intent_status is not None:
+            self.members_intent_status: str = members_intent_status
+        else:
+            self.members_intent_status = "enabled" if self.members_intent_enabled else "off"
 
         from aibot.bot.chat import MentionChat
         from aibot.core.chat_provider import ChatProvider
@@ -354,6 +365,13 @@ class AIBot(_BotBase):
         validate_registry(self.manifests)
         migrate(self.conn)
         seed_features(self.conn, self.manifests)
+        record_members_intent_status(
+            self.conn,
+            status=self.members_intent_status,
+            guild_id=self.config.guild_id,
+            started_at=self.started_at,
+            version=__version__,
+        )
         await purge_global_commands(self)
         await reconcile_once(self, self.conn, self.manifests, self.capabilities)
         self.setup_complete.set()

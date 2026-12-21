@@ -71,6 +71,7 @@ class Config:
     chat_key_file_is_default: bool = False
     searxng_origin: str | None = None
     privacy_host_ips: frozenset[str] = field(default_factory=frozenset, repr=False)
+    reaction_roles_member_intent: bool = False
 
 
 def canonical_privacy_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
@@ -360,6 +361,21 @@ def load_config(
             extra={"category": "invalid_searxng_origin"},
         )
 
+    if require_panel and not require_bot:
+        reaction_roles_member_intent = False
+    else:
+        raw_member_intent = _get_stripped(source, "AIBOT_REACTION_ROLES_MEMBER_INTENT")
+        if raw_member_intent is None or raw_member_intent == "":
+            reaction_roles_member_intent = False
+        elif raw_member_intent.lower() in {"1", "true", "yes"}:
+            reaction_roles_member_intent = True
+        elif raw_member_intent.lower() in {"0", "false", "no"}:
+            reaction_roles_member_intent = False
+        else:
+            raise ConfigError(
+                f"AIBOT_REACTION_ROLES_MEMBER_INTENT must be 0 or 1, got {raw_member_intent!r}"
+            )
+
     if require_bot:
         missing: list[str] = []
         if discord_token is None:
@@ -384,4 +400,5 @@ def load_config(
         chat_key_file_is_default=chat_key_file_is_default,
         searxng_origin=searxng_origin,
         privacy_host_ips=privacy_host_ips,
+        reaction_roles_member_intent=reaction_roles_member_intent,
     )

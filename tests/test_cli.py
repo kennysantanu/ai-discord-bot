@@ -58,13 +58,13 @@ class TestCli(unittest.TestCase):
             self.assertEqual(first.returncode, 0, msg=first.stderr)
             self.assertEqual(
                 first.stdout.strip(),
-                f"migrated={expected_migrated} features=1 version={latest}",
+                f"migrated={expected_migrated} features=2 version={latest}",
             )
             self.assertEqual(first.stderr, "")
 
             second = self._run_cli("migrate", env_overrides={"AIBOT_DB_PATH": str(db_path)})
             self.assertEqual(second.returncode, 0, msg=second.stderr)
-            self.assertEqual(second.stdout.strip(), f"migrated=[] features=1 version={latest}")
+            self.assertEqual(second.stdout.strip(), f"migrated=[] features=2 version={latest}")
             self.assertEqual(second.stderr, "")
 
     def test_migrate_error_exits_one_without_traceback(self) -> None:

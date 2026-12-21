@@ -83,6 +83,23 @@ class TestConfig(unittest.TestCase):
         self.assertIsNone(cfg.session_secret)
         self.assertEqual(cfg.chat_key_file, Path("data/chat.key"))
         self.assertTrue(cfg.chat_key_file_is_default)
+        self.assertFalse(cfg.reaction_roles_member_intent)
+
+    def test_reaction_roles_member_intent_env_parsing(self) -> None:
+        self.assertTrue(
+            load_config({"AIBOT_REACTION_ROLES_MEMBER_INTENT": "1"}).reaction_roles_member_intent
+        )
+        self.assertFalse(
+            load_config({"AIBOT_REACTION_ROLES_MEMBER_INTENT": "0"}).reaction_roles_member_intent
+        )
+        self.assertFalse(
+            load_config(
+                {"AIBOT_REACTION_ROLES_MEMBER_INTENT": "1"},
+                require_panel=True,
+            ).reaction_roles_member_intent
+        )
+        with self.assertRaises(ConfigError):
+            load_config({"AIBOT_REACTION_ROLES_MEMBER_INTENT": "maybe"})
 
     def test_env_parsing_and_whitespace_stripping(self) -> None:
         cfg = load_config(

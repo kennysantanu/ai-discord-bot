@@ -25,7 +25,7 @@ try:
         update_chat_profiles,
         update_chat_settings,
     )
-    from aibot.core.registry import REQUIRED_INTENTS, Capabilities
+    from aibot.core.registry import BASE_INTENTS, REQUIRED_INTENTS, Capabilities
 
     HAS_BOT_DEPS = True
 except ModuleNotFoundError:
@@ -55,6 +55,8 @@ class _FakeRunnerBot:
         manifests,
         *,
         enable_message_content: bool = True,
+        enable_members: bool = False,
+        members_intent_status: str | None = None,
         on_start=None,
         extra_privileged: tuple[str, ...] = (),
         provider=None,
@@ -63,22 +65,30 @@ class _FakeRunnerBot:
         self.conn = conn
         self.manifests = tuple(manifests)
         self.enable_message_content = enable_message_content
+        self.enable_members = enable_members
+        self.members_intent_status = (
+            members_intent_status
+            if members_intent_status is not None
+            else ("enabled" if enable_members else "off")
+        )
         self.intents = SimpleNamespace(
             guilds=True,
             guild_messages=True,
+            guild_reactions=True,
+            emojis_and_stickers=True,
             dm_messages=False,
             message_content=bool(enable_message_content),
-            members="members" in extra_privileged,
+            members=bool(enable_members) or ("members" in extra_privileged),
             presences="presences" in extra_privileged,
         )
-        active_intents = (
-            REQUIRED_INTENTS
-            if enable_message_content
-            else REQUIRED_INTENTS - {"message_content"}
-        )
+        active_intents = set(BASE_INTENTS)
+        if enable_message_content:
+            active_intents.add("message_content")
+        if enable_members:
+            active_intents.add("members")
         self.capabilities = Capabilities(
             has_llm=False,
-            intents=active_intents,
+            intents=frozenset(active_intents),
             available_extensions=frozenset(),
         )
         self.message_content_enabled = bool(enable_message_content)
@@ -253,12 +263,22 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sent_messages[1].content, "Alex: hello degraded")
             mention_msg.reply.assert_awaited_once()
 
-        def _make_bot(config, conn, manifests, *, enable_message_content=True):
+        def _make_bot(
+            config,
+            conn,
+            manifests,
+            *,
+            enable_message_content=True,
+            enable_members=False,
+            members_intent_status=None,
+        ):
             bot = _FakeRunnerBot(
                 config,
                 conn,
                 manifests,
                 enable_message_content=enable_message_content,
+                enable_members=enable_members,
+                members_intent_status=members_intent_status,
                 on_start=_on_start,
             )
             created.append(bot)
@@ -276,8 +296,8 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(created), 2)
         self.assertTrue(created[0].enable_message_content)
         self.assertFalse(created[1].enable_message_content)
-        self.assertEqual(created[0].capabilities.intents, frozenset({"guilds", "message_content"}))
-        self.assertEqual(created[1].capabilities.intents, frozenset({"guilds"}))
+        self.assertEqual(created[0].capabilities.intents, REQUIRED_INTENTS)
+        self.assertEqual(created[1].capabilities.intents, BASE_INTENTS)
         self.assertNotIn("message_content", created[1].capabilities.intents)
         self.assertTrue(created[0].closed)
         self.assertTrue(created[1].closed)
@@ -294,12 +314,22 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
             if bot.enable_message_content:
                 raise _FakeConnectionClosed(4014)
 
-        def _make_bot(config, conn, manifests, *, enable_message_content=True):
+        def _make_bot(
+            config,
+            conn,
+            manifests,
+            *,
+            enable_message_content=True,
+            enable_members=False,
+            members_intent_status=None,
+        ):
             bot = _FakeRunnerBot(
                 config,
                 conn,
                 manifests,
                 enable_message_content=enable_message_content,
+                enable_members=enable_members,
+                members_intent_status=members_intent_status,
                 on_start=_on_start,
             )
             created.append(bot)
@@ -316,18 +346,134 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(logs.records), 1)
         self.assertEqual(logs.records[0].reason, "message_content_denied")
 
+    async def test_member_intent_option_uses_three_attempt_fallback_preferring_message_content(
+        self,
+    ) -> None:
+        created: list[_FakeRunnerBot] = []
+        member_cfg = Config(
+            env="test",
+            db_path=self.config.db_path,
+            guild_id=7,
+            discord_token=Secret("fixture-token"),
+            log_level="WARNING",
+            reaction_roles_member_intent=True,
+        )
+
+        async def _always_reject(_bot: _FakeRunnerBot) -> None:
+            raise discord.PrivilegedIntentsRequired(None)
+
+        def _make_bot(
+            config,
+            conn,
+            manifests,
+            *,
+            enable_message_content=True,
+            enable_members=False,
+            members_intent_status=None,
+        ):
+            bot = _FakeRunnerBot(
+                config,
+                conn,
+                manifests,
+                enable_message_content=enable_message_content,
+                enable_members=enable_members,
+                members_intent_status=members_intent_status,
+                on_start=_always_reject,
+            )
+            created.append(bot)
+            return bot
+
+        with (
+            mock.patch.object(runner_mod, "AIBot", side_effect=_make_bot),
+            self.assertLogs("aibot.bot.runner", level="WARNING") as logs,
+        ):
+            with self.assertRaises(discord.PrivilegedIntentsRequired):
+                await runner_mod.run_bot(member_cfg, self.conn)
+
+        self.assertEqual(
+            [
+                (b.enable_message_content, b.enable_members, b.members_intent_status)
+                for b in created
+            ],
+            [
+                (True, True, "enabled"),
+                (True, False, "dropped"),
+                (False, False, "dropped"),
+            ],
+        )
+        self.assertTrue(all(b.closed for b in created))
+        self.assertEqual(
+            [r.reason for r in logs.records],
+            ["members_intent_denied", "message_content_denied"],
+        )
+
+        # Succeeding on attempt 2 preserves Message Content while marking Members dropped.
+        created.clear()
+
+        async def _reject_only_members(bot: _FakeRunnerBot) -> None:
+            if bot.enable_members:
+                raise discord.PrivilegedIntentsRequired(None)
+
+        def _make_mc_succeed(
+            config,
+            conn,
+            manifests,
+            *,
+            enable_message_content=True,
+            enable_members=False,
+            members_intent_status=None,
+        ):
+            bot = _FakeRunnerBot(
+                config,
+                conn,
+                manifests,
+                enable_message_content=enable_message_content,
+                enable_members=enable_members,
+                members_intent_status=members_intent_status,
+                on_start=_reject_only_members,
+            )
+            created.append(bot)
+            return bot
+
+        with (
+            mock.patch.object(runner_mod, "AIBot", side_effect=_make_mc_succeed),
+            self.assertLogs("aibot.bot.runner", level="WARNING"),
+        ):
+            rc = await runner_mod.run_bot(member_cfg, self.conn)
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            [
+                (b.enable_message_content, b.enable_members, b.members_intent_status)
+                for b in created
+            ],
+            [
+                (True, True, "enabled"),
+                (True, False, "dropped"),
+            ],
+        )
+
     async def test_does_not_loop_past_two_attempts_if_second_attempt_fails(self) -> None:
         created: list[_FakeRunnerBot] = []
 
         async def _always_reject(_bot: _FakeRunnerBot) -> None:
             raise discord.PrivilegedIntentsRequired(None)
 
-        def _make_bot(config, conn, manifests, *, enable_message_content=True):
+        def _make_bot(
+            config,
+            conn,
+            manifests,
+            *,
+            enable_message_content=True,
+            enable_members=False,
+            members_intent_status=None,
+        ):
             bot = _FakeRunnerBot(
                 config,
                 conn,
                 manifests,
                 enable_message_content=enable_message_content,
+                enable_members=enable_members,
+                members_intent_status=members_intent_status,
                 on_start=_always_reject,
             )
             created.append(bot)
@@ -346,18 +492,28 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
     async def test_does_not_fallback_when_other_privileged_intents_requested_or_non_4014_error(
         self,
     ) -> None:
-        # Case 1: members privileged intent also requested -> no fallback.
+        # Case 1: unexpected members privileged intent requested when option is off -> no fallback.
         created: list[_FakeRunnerBot] = []
 
         async def _reject(_bot: _FakeRunnerBot) -> None:
             raise discord.PrivilegedIntentsRequired(None)
 
-        def _make_with_members(config, conn, manifests, *, enable_message_content=True):
+        def _make_with_members(
+            config,
+            conn,
+            manifests,
+            *,
+            enable_message_content=True,
+            enable_members=False,
+            members_intent_status=None,
+        ):
             bot = _FakeRunnerBot(
                 config,
                 conn,
                 manifests,
                 enable_message_content=enable_message_content,
+                enable_members=enable_members,
+                members_intent_status=members_intent_status,
                 on_start=_reject,
                 extra_privileged=("members",),
             )
@@ -376,12 +532,22 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
         async def _boom(_bot: _FakeRunnerBot) -> None:
             raise RuntimeError("other startup error")
 
-        def _make_boom(config, conn, manifests, *, enable_message_content=True):
+        def _make_boom(
+            config,
+            conn,
+            manifests,
+            *,
+            enable_message_content=True,
+            enable_members=False,
+            members_intent_status=None,
+        ):
             bot = _FakeRunnerBot(
                 config,
                 conn,
                 manifests,
                 enable_message_content=enable_message_content,
+                enable_members=enable_members,
+                members_intent_status=members_intent_status,
                 on_start=_boom,
             )
             created.append(bot)
@@ -416,12 +582,22 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
             cb()
             raise discord.PrivilegedIntentsRequired(None)
 
-        def _make_bot(config, conn, manifests, *, enable_message_content=True):
+        def _make_bot(
+            config,
+            conn,
+            manifests,
+            *,
+            enable_message_content=True,
+            enable_members=False,
+            members_intent_status=None,
+        ):
             bot = _FakeRunnerBot(
                 config,
                 conn,
                 manifests,
                 enable_message_content=enable_message_content,
+                enable_members=enable_members,
+                members_intent_status=members_intent_status,
                 on_start=_on_start,
             )
             created.append(bot)
@@ -446,18 +622,24 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
         try:
             self.assertTrue(normal.intents.message_content)
             self.assertTrue(normal.intents.guild_messages)
+            self.assertTrue(normal.intents.guild_reactions)
+            self.assertTrue(normal.intents.emojis_and_stickers)
             self.assertFalse(normal.intents.dm_messages)
+            self.assertFalse(normal._connection._chunk_guilds)
             self.assertIsNone(normal._connection.max_messages)
             self.assertIsNone(normal._connection._messages)
-            self.assertEqual(normal.capabilities.intents, frozenset({"guilds", "message_content"}))
+            self.assertEqual(normal.capabilities.intents, REQUIRED_INTENTS)
             self.assertTrue(normal.mention_chat.message_content_enabled)
 
             self.assertFalse(degraded.intents.message_content)
             self.assertTrue(degraded.intents.guild_messages)
+            self.assertTrue(degraded.intents.guild_reactions)
+            self.assertTrue(degraded.intents.emojis_and_stickers)
             self.assertFalse(degraded.intents.dm_messages)
+            self.assertFalse(degraded._connection._chunk_guilds)
             self.assertIsNone(degraded._connection.max_messages)
             self.assertIsNone(degraded._connection._messages)
-            self.assertEqual(degraded.capabilities.intents, frozenset({"guilds"}))
+            self.assertEqual(degraded.capabilities.intents, BASE_INTENTS)
             self.assertFalse(degraded.mention_chat.message_content_enabled)
         finally:
             await normal.close()
@@ -492,8 +674,14 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(
                 runner_mod,
                 "AIBot",
-                side_effect=lambda c, cn, m, *, enable_message_content=True: _FakeRunnerBot(
-                    c, cn, m, enable_message_content=enable_message_content, on_start=_immediate_exit
+                side_effect=lambda c, cn, m, *, enable_message_content=True, enable_members=False, members_intent_status=None: _FakeRunnerBot(
+                    c,
+                    cn,
+                    m,
+                    enable_message_content=enable_message_content,
+                    enable_members=enable_members,
+                    members_intent_status=members_intent_status,
+                    on_start=_immediate_exit,
                 ),
             ):
                 rc = await runner_mod.run_bot(cfg, conn)

@@ -348,7 +348,7 @@ async def reconcile_once(
                 continue
 
             assert manifest is not None
-            row_needs_sync = manifest.extension is not None
+            row_needs_sync = manifest.extension is not None and bool(manifest.commands)
             if manifest.extension is not None and not _is_extension_loaded(
                 bot, manifest.extension
             ):
@@ -406,7 +406,11 @@ async def reconcile_once(
                     )
                     continue
 
-            row_needs_sync = manifest is not None and manifest.extension is not None
+            row_needs_sync = (
+                manifest is not None
+                and manifest.extension is not None
+                and bool(manifest.commands)
+            )
             if (
                 manifest is not None
                 and manifest.extension is not None
