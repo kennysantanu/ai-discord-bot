@@ -172,7 +172,6 @@ class TestReactionRolesPanel(unittest.IsolatedAsyncioTestCase):
         finally:
             fresh_conn.close()
 
-    # --- Test 8: Every POST requires session and CSRF; unknown/foreign board_id returns 404 ---
     async def test_all_mutations_require_session_and_csrf_and_foreign_ids_404(self) -> None:
         board, _ = create_board(
             self.conn,
@@ -395,7 +394,6 @@ class TestReactionRolesPanel(unittest.IsolatedAsyncioTestCase):
             self.assertIn("keep already-granted roles", r_detail.text)
             self.assertIn("https://discord.com/channels/1001/2001/99001", r_detail.text)
 
-    # --- Test 13 & Test 18 (panel side): Pause without catalog/revision, staged deletion conflicts ---
     async def test_pause_staged_deletion_conflicts_and_readonly_when_module_off(self) -> None:
         board, _ = create_board(
             self.conn,
@@ -476,7 +474,7 @@ class TestReactionRolesPanel(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r_del.status_code, 303)
             self.assertEqual(get_board(self.conn, board.id).revision, 4)
 
-            # Test 18: While deletion is staged, Save and Enable return 409 even at current revision 4!
+            # While deletion is staged, Save and Enable return 409 even at current revision 4.
             r_save_del = await client.post(
                 f"/reaction-roles/{board.id}",
                 data={

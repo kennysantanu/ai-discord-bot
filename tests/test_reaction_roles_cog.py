@@ -503,7 +503,6 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         )
         return board
 
-    # --- Test 2: Eligibility evaluates permissions the role grants & unlocked channels ---
     async def test_role_eligibility_permissions_overwrites_and_unlocked_channels(self) -> None:
         # @everyone already has mention_everyone (non-allowlisted) at guild level.
         self.guild.default_role.permissions = discord.Permissions(
@@ -625,7 +624,6 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored, 0)
         self.assertEqual(member_rejoin.add_calls, [])
 
-    # --- Test 3: Missed opt-outs reconciled before rejoin restore; RESUME skips new scan/sweep ---
     async def test_missed_opt_out_reconciled_before_rejoin_and_resume_skips_sweep(self) -> None:
         board = self._create_and_apply_board(create_key="ck_rejoin_001")
         await self.cog.reconcile_board(board.id)
@@ -683,7 +681,6 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.cog._rejoin_sweep_pending)
         self.assertEqual(len(msg.reactions[0].users_calls), users_before)
 
-    # --- Test 5: Interleaved SQLite writer commits independently ---
     async def test_interleaved_sqlite_writer_commits_independently(self) -> None:
         board = self._create_and_apply_board(create_key="ck_tx_001")
         await self.cog.reconcile_board(board.id)
@@ -732,7 +729,6 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         ).fetchone()
         self.assertEqual(row["value_json"], '"ok"')
 
-    # --- Test 6: Definitive member or role 404 ends pending work ---
     async def test_definitive_member_and_role_404_end_pending_work(self) -> None:
         board = self._create_and_apply_board(
             [BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
@@ -822,7 +818,6 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         b_fire = [b for b in list_bindings(self.conn, board.id) if b.role_id == "3002"][0]
         self.assertEqual(b_fire.warning_code, "role_missing")
 
-    # --- Test 7: Uncertain post recovery, nonce payload, no pre-send history fetch ---
     async def test_uncertain_post_recovery_nonce_payload_and_retry(self) -> None:
         # 1. Ordinary post performs NO pre-send history fetch and sends enforce_nonce payload.
         board_ok = self._create_and_apply_board(create_key="ck_post_ok_01")
@@ -909,7 +904,6 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(retry_payload["embeds"][0]["footer"]["text"], footer_marker("ck_post_miss_01"))
         self.assertIsNotNone(get_board(self.conn, board_miss.id).message_id)
 
-    # --- Test 9, 13, 15: Pending/failed edit routing, Pause wins during apply, superseding Save wins ---
     async def test_pending_edit_unreact_pause_wins_and_superseding_save_wins(self) -> None:
         board = self._create_and_apply_board(create_key="ck_races_001")
         await self.cog.reconcile_board(board.id)
@@ -953,7 +947,7 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         apply_task = asyncio.create_task(self.cog.reconcile_board(board.id))
         await asyncio.wait_for(edit_started.wait(), timeout=2.0)
 
-        # Test 9: Unreact during pending edit removes last-source role against applied binding!
+        # Unreact during pending edit removes last-source role against applied binding.
         await self.cog.on_raw_reaction_remove(
             _raw_payload(
                 guild_id=self.guild.id,
@@ -965,7 +959,7 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(m1.remove_calls, [3001])
 
-        # Test 15: Superseding Save (rev 3) arrives between Discord edit and promotion!
+        # Superseding Save (rev 3) arrives between Discord edit and promotion.
         stage_board_edit(
             self.conn,
             board_id=board.id,
@@ -985,7 +979,7 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after_stale.applied_revision, 1)
         self.assertEqual([b.emoji_key for b in list_bindings(self.conn, board.id)], ["unicode:👍"])
 
-        # Now run rev 3: Pause arrives while rev 3 is editing (Test 13)!
+        # Pause arrives while rev 3 is editing.
         edit_started.clear()
         edit_release.clear()
         apply_v3 = asyncio.create_task(self.cog.reconcile_board(board.id))
@@ -1013,7 +1007,6 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final_board.state, "paused")
         self.assertEqual(final_board.catchup_revision, 4)
 
-    # --- Test 10 & Test 16: Add/remove between scan pages & clear invalidates scan ---
     async def test_scan_concurrency_add_remove_and_clear_invalidation(self) -> None:
         board = self._create_and_apply_board(
             [BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
@@ -1091,7 +1084,7 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
                 emoji_name="👍",
             )
         )
-        # Test 16: clear-emoji on 🔥 while scan is in progress!
+        # Clear-emoji on 🔥 while scan is in progress.
         await self.cog.on_raw_reaction_clear_emoji(
             SimpleNamespace(
                 guild_id=self.guild.id,
@@ -1120,7 +1113,6 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         await self.cog.run_board_catchup(board.id)
         self.assertEqual(m_clear_cand.add_calls, [3002])
 
-    # --- Test 11: Catch-up ordinary vs fresh-add flag (remap, unbind+rebind, pre-existing burst/normal, L-B) ---
     async def test_catchup_ordinary_vs_fresh_add_and_incomplete_promotion_check(self) -> None:
         board = self._create_and_apply_board(
             [BindingInput(0, "👍", "3001")],
@@ -1161,7 +1153,7 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
             actor="admin",
         )
 
-        # L-B: If promotion-time reaction check fails, treat as retryable failure BEFORE promotion!
+        # If promotion-time reaction check fails, treat as retryable failure before promotion.
         async def _fail_check(_rxn, _rtype) -> None:
             raise _make_http_error(500, "users failed")
 
@@ -1229,7 +1221,6 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(by_key_v3["unicode:🔥"].require_fresh_add)
         self.assertTrue(by_key_v3["unicode:👍"].require_fresh_add)
 
-    # --- Test 12: Ownership & reaction kinds (preexisting never removed; burst then normal) ---
     async def test_opt_out_ownership_and_reaction_kinds_no_rest_scan(self) -> None:
         board = self._create_and_apply_board(create_key="ck_kinds_001")
         await self.cog.reconcile_board(board.id)
@@ -1273,7 +1264,6 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(m_mod.remove_calls, [3001])
         self.assertEqual(len(rxn.users_calls), calls_before)
 
-    # --- Test 14 & Test 18: Configuration retirement, multi-board source, staged deletion ---
     async def test_board_deletion_deletes_message_keeps_role_and_handles_retry(self) -> None:
         b1 = self._create_and_apply_board(create_key="ck_del_b1")
         b2 = self._create_and_apply_board(create_key="ck_del_b2")
@@ -1337,7 +1327,6 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         assert mr_shared is not None
         self.assertEqual(mr_shared.ownership, "module")
 
-    # --- Test 17: Re-add survives an in-flight removal (landed & uncertain) ---
     async def test_readd_survives_in_flight_removal_landed_and_uncertain(self) -> None:
         board = self._create_and_apply_board(create_key="ck_readd_001")
         await self.cog.reconcile_board(board.id)
