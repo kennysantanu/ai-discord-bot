@@ -21,6 +21,7 @@ from aibot.core.logging import get_logger
 from aibot.core.reaction_roles import (
     KIND_BURST,
     KIND_NORMAL,
+    MAX_EMBED_TOTAL_LENGTH,
     BindingRecord,
     BoardRecord,
     StagedBinding,
@@ -73,6 +74,7 @@ from modules.reaction_roles.discord_ops import (
     collect_guild_emoji_records,
     collect_guild_role_records,
     compute_history_after_snowflake,
+    compute_live_board_embed_length,
     create_board_message_with_nonce,
     evaluate_role_eligibility,
     find_board_message_in_history,
@@ -85,6 +87,7 @@ logger = get_logger(__name__)
 WORKER_INTERVAL_SECONDS = 2.0
 CATALOG_REFRESH_INTERVAL_SECONDS = 60.0
 DEFAULT_CATCHUP_PAGE_BUDGET = 20
+DEFAULT_CATCHUP_PAGE_SIZE = 100
 DEFAULT_ROLE_WRITE_BATCH_LIMIT = 10
 RETRY_BACKOFF_BASE_SECONDS = 2.0
 RETRY_BACKOFF_MAX_SECONDS = 60.0
@@ -102,10 +105,20 @@ class _ActiveScan:
 
 
 @dataclass
+class _BindingScanCursor:
+    scan_started_at: str
+    pending_groups: list[tuple[Any, int]] = field(default_factory=list)
+    after_user_id: int | None = None
+    observed: dict[str, int] = field(default_factory=dict)
+    touched_pairs: set[tuple[int, str]] = field(default_factory=set)
+
+
+@dataclass
 class _CatchupProgress:
     revision: int
     message_id: str
     completed_binding_ids: set[int] = field(default_factory=set)
+    in_progress_bindings: dict[int, _BindingScanCursor] = field(default_factory=dict)
 
 
 def _board_allows_applied_opt_in(board: BoardRecord) -> bool:
@@ -178,6 +191,7 @@ class ReactionRoles(commands.Cog):
         worker_interval: float = WORKER_INTERVAL_SECONDS,
         catalog_interval: float = CATALOG_REFRESH_INTERVAL_SECONDS,
         catchup_page_budget: int = DEFAULT_CATCHUP_PAGE_BUDGET,
+        catchup_page_size: int = DEFAULT_CATCHUP_PAGE_SIZE,
         role_write_batch_limit: int = DEFAULT_ROLE_WRITE_BATCH_LIMIT,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -185,6 +199,7 @@ class ReactionRoles(commands.Cog):
         self.worker_interval = worker_interval
         self.catalog_interval = catalog_interval
         self.catchup_page_budget = catchup_page_budget
+        self.catchup_page_size = catchup_page_size
         self.role_write_batch_limit = role_write_batch_limit
         self._monotonic = monotonic
 
@@ -193,6 +208,7 @@ class ReactionRoles(commands.Cog):
         self._gateway_connected: bool = False
         self._lifecycle_sync_pending: bool = False
         self._rejoin_sweep_pending: bool = False
+        self._rejoin_sweep_checked_members: set[str] = set()
         self._deferred_rejoin_members: set[str] = set()
         self._last_catalog_refresh: float = 0.0
 
@@ -442,6 +458,11 @@ class ReactionRoles(commands.Cog):
         scan = self._active_scans.get(board.id)
         if scan is not None:
             scan.touched_pairs.add((binding.id, member_id))
+        progress = self._catchup_progress.get(board.id)
+        if progress is not None:
+            cursor = progress.in_progress_bindings.get(binding.id)
+            if cursor is not None:
+                cursor.touched_pairs.add((binding.id, member_id))
 
         async with self._member_role_lock(member_id, binding.role_id):
             guild = self._get_guild()
@@ -561,6 +582,11 @@ class ReactionRoles(commands.Cog):
         scan = self._active_scans.get(board.id)
         if scan is not None:
             scan.touched_pairs.add((binding.id, member_id))
+        progress = self._catchup_progress.get(board.id)
+        if progress is not None:
+            cursor = progress.in_progress_bindings.get(binding.id)
+            if cursor is not None:
+                cursor.touched_pairs.add((binding.id, member_id))
 
         async with self._member_role_lock(member_id, binding.role_id):
             result = record_reaction_remove(
@@ -607,6 +633,7 @@ class ReactionRoles(commands.Cog):
         progress = self._catchup_progress.get(board.id)
         if progress is not None:
             progress.completed_binding_ids.discard(binding.id)
+            progress.in_progress_bindings.pop(binding.id, None)
 
         pairs = list_source_member_roles_for_board(
             self.conn,
@@ -808,6 +835,7 @@ class ReactionRoles(commands.Cog):
                 update_board_status(self.conn, board.id, needs_catchup=True)
 
         self._rejoin_sweep_pending = True
+        self._rejoin_sweep_checked_members.clear()
         await self.run_worker_pass()
 
     async def run_worker_pass(self) -> None:
@@ -842,15 +870,19 @@ class ReactionRoles(commands.Cog):
                     if member is not None:
                         await self.reconcile_member_rejoin(member)
 
-        # Run recorded-candidate rejoin sweep only after all boards finish catch-up.
+        # Run recorded-candidate rejoin sweep per member as each member's boards catch up.
         if self._rejoin_sweep_pending:
+            await self.run_rejoin_sweep(checked_members=self._rejoin_sweep_checked_members)
             still_catching_up = any(
-                b.needs_catchup and not b.delete_requested and b.message_id is not None
+                b.needs_catchup
+                and not b.delete_requested
+                and b.message_id is not None
+                and _board_allows_catchup(b)
                 for b in list_boards(self.conn, guild_id=gid)
             )
             if not still_catching_up:
                 self._rejoin_sweep_pending = False
-                await self.run_rejoin_sweep()
+                self._rejoin_sweep_checked_members.clear()
 
     # ------------------------------------------------------------------
     # Board reconciliation (post, recovery, edit, toggle, seed, delete)
@@ -968,6 +1000,28 @@ class ReactionRoles(commands.Cog):
                     return (False, f"Custom emoji {live.name} is unavailable or restricted.")
         return (True, None)
 
+    def _validate_live_staged_embed_length(
+        self,
+        guild: Any,
+        board: BoardRecord,
+    ) -> tuple[bool, str | None]:
+        if board.staged_edit is None:
+            return (True, None)
+        embed_total = compute_live_board_embed_length(
+            title=board.staged_edit.title,
+            description=board.staged_edit.description,
+            bindings=board.staged_edit.bindings,
+            guild=guild,
+            create_key=board.create_key,
+        )
+        if embed_total > MAX_EMBED_TOTAL_LENGTH:
+            return (
+                False,
+                f"Total embed length ({embed_total} characters) exceeds Discord's "
+                f"{MAX_EMBED_TOTAL_LENGTH}-character limit. Shorten the title or description.",
+            )
+        return (True, None)
+
     async def reconcile_board(self, board_id: int) -> None:
         """Reconcile desired state, message lifecycle, seeds, and catch-up for one board."""
         async with self._board_lock(board_id):
@@ -1001,6 +1055,7 @@ class ReactionRoles(commands.Cog):
                 )
                 if acked and was_enabled:
                     self._rejoin_sweep_pending = True
+                    self._rejoin_sweep_checked_members.clear()
                 board = get_board(self.conn, board_id, guild_id=self.guild_id)
                 if board is None:
                     return
@@ -1009,6 +1064,7 @@ class ReactionRoles(commands.Cog):
                 update_board_status(
                     self.conn,
                     board.id,
+                    expected_revision=board.revision,
                     state="active" if board.enabled else "paused",
                     warning_code=None,
                     warning_detail=None,
@@ -1051,9 +1107,54 @@ class ReactionRoles(commands.Cog):
         ):
             return
 
-        message_id = board.message_id
-        # Resolve any uncertain create through history first.
-        if message_id is None and board.post_attempt_state == "uncertain" and board.post_history_after:
+        try:
+            message_id = board.message_id
+            # Resolve any uncertain create through history first.
+            if message_id is None and board.post_attempt_state == "uncertain" and board.post_history_after:
+                channel, ch_err = await self._resolve_channel(guild, board.channel_id)
+                if ch_err == "deleted":
+                    complete_board_deletion(self.conn, board.id)
+                    return
+                if channel is None:
+                    update_board_status(
+                        self.conn,
+                        board.id,
+                        expected_revision=board.revision,
+                        state="error",
+                        warning_code="delete_channel_unavailable",
+                        warning_detail="Channel is currently inaccessible; retry deletion once access is restored.",
+                        retry_acked_id=board.retry_request_id,
+                    )
+                    return
+                try:
+                    found = await find_board_message_in_history(
+                        channel,
+                        bot_member=guild.me,
+                        bot_user_id=bot_uid,
+                        create_key=board.create_key,
+                        history_after=board.post_history_after,
+                    )
+                except (ChannelAccessError, discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
+                    update_board_status(
+                        self.conn,
+                        board.id,
+                        expected_revision=board.revision,
+                        state="error",
+                        warning_code="delete_history_unavailable",
+                        warning_detail=f"Cannot verify prior post in channel history before deleting: {exc}",
+                        retry_acked_id=board.retry_request_id,
+                    )
+                    return
+                if found is None:
+                    complete_board_deletion(self.conn, board.id)
+                    return
+                record_confirmed_post_message(self.conn, board.id, message_id=found.id)
+                message_id = str(found.id)
+
+            if message_id is None:
+                complete_board_deletion(self.conn, board.id)
+                return
+
             channel, ch_err = await self._resolve_channel(guild, board.channel_id)
             if ch_err == "deleted":
                 complete_board_deletion(self.conn, board.id)
@@ -1062,108 +1163,84 @@ class ReactionRoles(commands.Cog):
                 update_board_status(
                     self.conn,
                     board.id,
+                    expected_revision=board.revision,
                     state="error",
                     warning_code="delete_channel_unavailable",
                     warning_detail="Channel is currently inaccessible; retry deletion once access is restored.",
                     retry_acked_id=board.retry_request_id,
                 )
                 return
+
             try:
-                found = await find_board_message_in_history(
-                    channel,
-                    bot_member=guild.me,
-                    bot_user_id=bot_uid,
-                    create_key=board.create_key,
-                    history_after=board.post_history_after,
-                )
-            except (ChannelAccessError, discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
+                msg = await channel.fetch_message(int(message_id))
+            except discord.NotFound as exc:
+                if classify_not_found(exc) in ("message", "channel"):
+                    complete_board_deletion(self.conn, board.id)
+                    return
                 update_board_status(
                     self.conn,
                     board.id,
+                    expected_revision=board.revision,
                     state="error",
-                    warning_code="delete_history_unavailable",
-                    warning_detail=f"Cannot verify prior post in channel history before deleting: {exc}",
+                    warning_code="delete_failed",
+                    warning_detail="Could not confirm message deletion.",
                     retry_acked_id=board.retry_request_id,
                 )
                 return
-            if found is None:
-                complete_board_deletion(self.conn, board.id)
-                return
-            record_confirmed_post_message(self.conn, board.id, message_id=found.id)
-            message_id = str(found.id)
-
-        if message_id is None:
-            complete_board_deletion(self.conn, board.id)
-            return
-
-        channel, ch_err = await self._resolve_channel(guild, board.channel_id)
-        if ch_err == "deleted":
-            complete_board_deletion(self.conn, board.id)
-            return
-        if channel is None:
-            update_board_status(
-                self.conn,
-                board.id,
-                state="error",
-                warning_code="delete_channel_unavailable",
-                warning_detail="Channel is currently inaccessible; retry deletion once access is restored.",
-                retry_acked_id=board.retry_request_id,
-            )
-            return
-
-        try:
-            msg = await channel.fetch_message(int(message_id))
-        except discord.NotFound as exc:
-            if classify_not_found(exc) in ("message", "channel"):
-                complete_board_deletion(self.conn, board.id)
-                return
-            update_board_status(
-                self.conn,
-                board.id,
-                state="error",
-                warning_code="delete_failed",
-                warning_detail="Could not confirm message deletion.",
-                retry_acked_id=board.retry_request_id,
-            )
-            return
-        except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
-            update_board_status(
-                self.conn,
-                board.id,
-                state="error",
-                warning_code="delete_failed",
-                warning_detail=f"Failed to fetch board message for deletion: {exc}",
-                retry_acked_id=board.retry_request_id,
-            )
-            return
-
-        author = getattr(msg, "author", None)
-        if author is not None and getattr(author, "id", None) == bot_uid:
-            try:
-                await msg.delete()
-            except discord.NotFound as exc:
-                if classify_not_found(exc) not in ("message", "channel"):
-                    update_board_status(
-                        self.conn,
-                        board.id,
-                        state="error",
-                        warning_code="delete_failed",
-                        warning_detail="Unexpected 404 deleting board message.",
-                        retry_acked_id=board.retry_request_id,
-                    )
-                    return
             except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
                 update_board_status(
                     self.conn,
                     board.id,
+                    expected_revision=board.revision,
                     state="error",
                     warning_code="delete_failed",
-                    warning_detail=f"Could not delete Discord message: {exc}",
+                    warning_detail=f"Failed to fetch board message for deletion: {exc}",
                     retry_acked_id=board.retry_request_id,
                 )
                 return
 
-        complete_board_deletion(self.conn, board.id)
+            author = getattr(msg, "author", None)
+            if author is not None and getattr(author, "id", None) == bot_uid:
+                try:
+                    await msg.delete()
+                except discord.NotFound as exc:
+                    if classify_not_found(exc) not in ("message", "channel"):
+                        update_board_status(
+                            self.conn,
+                            board.id,
+                            expected_revision=board.revision,
+                            state="error",
+                            warning_code="delete_failed",
+                            warning_detail="Unexpected 404 deleting board message.",
+                            retry_acked_id=board.retry_request_id,
+                        )
+                        return
+                except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
+                    update_board_status(
+                        self.conn,
+                        board.id,
+                        expected_revision=board.revision,
+                        state="error",
+                        warning_code="delete_failed",
+                        warning_detail=f"Could not delete Discord message: {exc}",
+                        retry_acked_id=board.retry_request_id,
+                    )
+                    return
+
+            complete_board_deletion(self.conn, board.id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            update_board_status(
+                self.conn,
+                board.id,
+                expected_revision=board.revision,
+                state="error",
+                warning_code="delete_unexpected_error",
+                warning_detail=f"Unexpected error while deleting board: {exc}",
+                retry_acked_id=board.retry_request_id,
+            )
+            raise
 
     async def _reconcile_board_post(self, board: BoardRecord) -> None:
         guild = self._get_guild()
@@ -1182,77 +1259,97 @@ class ReactionRoles(commands.Cog):
                 has_pending_retry=board.has_pending_retry,
             ):
                 return
-            channel, ch_err = await self._resolve_channel(guild, board.channel_id)
-            if ch_err == "deleted":
-                self._clear_board_op_backoff(board.id, "post_recovery")
-                invalidate_board(
-                    self.conn,
-                    board.id,
-                    warning_code="channel_deleted",
-                    warning_detail="The target Discord channel was deleted.",
-                )
-                return
-            if channel is None:
-                self._record_board_op_backoff(board.id, "post_recovery", revision=board.revision)
-                update_board_status(
-                    self.conn,
-                    board.id,
-                    state="error",
-                    warning_code="history_unavailable",
-                    warning_detail="Channel is inaccessible for post recovery.",
-                    retry_acked_id=board.retry_request_id,
-                )
-                return
-
+            promoted = False
             try:
-                found = await find_board_message_in_history(
-                    channel,
-                    bot_member=guild.me,
-                    bot_user_id=bot_uid,
-                    create_key=board.create_key,
-                    history_after=board.post_history_after,
-                )
-            except (ChannelAccessError, discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
+                channel, ch_err = await self._resolve_channel(guild, board.channel_id)
+                if ch_err == "deleted":
+                    self._clear_board_op_backoff(board.id, "post_recovery")
+                    invalidate_board(
+                        self.conn,
+                        board.id,
+                        warning_code="channel_deleted",
+                        warning_detail="The target Discord channel was deleted.",
+                    )
+                    return
+                if channel is None:
+                    self._record_board_op_backoff(board.id, "post_recovery", revision=board.revision)
+                    update_board_status(
+                        self.conn,
+                        board.id,
+                        expected_revision=board.revision,
+                        state="error",
+                        warning_code="history_unavailable",
+                        warning_detail="Channel is inaccessible for post recovery.",
+                        retry_acked_id=board.retry_request_id,
+                    )
+                    return
+
+                try:
+                    found = await find_board_message_in_history(
+                        channel,
+                        bot_member=guild.me,
+                        bot_user_id=bot_uid,
+                        create_key=board.create_key,
+                        history_after=board.post_history_after,
+                    )
+                except (ChannelAccessError, discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
+                    self._record_board_op_backoff(board.id, "post_recovery", revision=board.revision)
+                    update_board_status(
+                        self.conn,
+                        board.id,
+                        expected_revision=board.revision,
+                        state="error",
+                        warning_code="history_unavailable",
+                        warning_detail=f"Cannot verify prior post in channel history: {exc}",
+                        retry_acked_id=board.retry_request_id,
+                    )
+                    return
+
+                self._clear_board_op_backoff(board.id, "post_recovery")
+                if found is not None:
+                    record_confirmed_post_message(self.conn, board.id, message_id=found.id)
+                    refreshed = get_board(self.conn, board.id, guild_id=self.guild_id)
+                    if refreshed is None or refreshed.delete_requested:
+                        return
+                    if refreshed.revision == board.revision and refreshed.staged_edit is not None:
+                        promoted, _ = promote_board_bindings(
+                            self.conn,
+                            refreshed.id,
+                            refreshed.revision,
+                            staged_bindings=refreshed.staged_edit.bindings,
+                            existing_nonbot_emoji_keys=(),
+                            retry_acked_id=refreshed.retry_request_id,
+                        )
+                else:
+                    # Authorized complete lookup found no match -> mark lookup_empty and stop.
+                    # Explicit Retry is required to dispatch a new POST with a new nonce.
+                    record_post_lookup_empty(
+                        self.conn,
+                        board.id,
+                        expected_revision=board.revision,
+                        retry_acked_id=board.retry_request_id,
+                    )
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
                 self._record_board_op_backoff(board.id, "post_recovery", revision=board.revision)
                 update_board_status(
                     self.conn,
                     board.id,
+                    expected_revision=board.revision,
                     state="error",
-                    warning_code="history_unavailable",
-                    warning_detail=f"Cannot verify prior post in channel history: {exc}",
+                    warning_code="post_unexpected_error",
+                    warning_detail=f"Unexpected error during post recovery: {exc}",
                     retry_acked_id=board.retry_request_id,
                 )
-                return
+                raise
 
-            self._clear_board_op_backoff(board.id, "post_recovery")
-            if found is not None:
-                record_confirmed_post_message(self.conn, board.id, message_id=found.id)
-                refreshed = get_board(self.conn, board.id, guild_id=self.guild_id)
-                if refreshed is None or refreshed.delete_requested:
-                    return
-                if refreshed.revision == board.revision and refreshed.staged_edit is not None:
-                    promoted, _ = promote_board_bindings(
-                        self.conn,
-                        refreshed.id,
-                        refreshed.revision,
-                        staged_bindings=refreshed.staged_edit.bindings,
-                        existing_nonbot_emoji_keys=(),
-                        retry_acked_id=refreshed.retry_request_id,
-                    )
-                    if promoted:
-                        updated = get_board(self.conn, board.id, guild_id=self.guild_id)
-                        if updated is not None:
-                            await self._repair_board_seeds_locked(updated)
-                            await self.run_board_catchup(updated.id)
-                return
-
-            # Authorized complete lookup found no match -> mark lookup_empty and stop.
-            # Explicit Retry is required to dispatch a new POST with a new nonce.
-            record_post_lookup_empty(
-                self.conn,
-                board.id,
-                retry_acked_id=board.retry_request_id,
-            )
+            if promoted:
+                updated = get_board(self.conn, board.id, guild_id=self.guild_id)
+                if updated is not None:
+                    await self._repair_board_seeds_locked(updated)
+                    await self.run_board_catchup(updated.id)
             return
 
         # After lookup_empty, only explicit Retry authorizes a new POST.
@@ -1267,121 +1364,158 @@ class ReactionRoles(commands.Cog):
         ):
             return
 
-        # Validate live channel, permissions, roles, and emoji BEFORE persisting post attempt.
-        channel, ch_err = await self._resolve_channel(guild, board.channel_id)
-        if ch_err == "deleted":
-            invalidate_board(
-                self.conn,
-                board.id,
-                warning_code="channel_deleted",
-                warning_detail="The target Discord channel was deleted.",
-            )
-            return
-        if channel is None:
-            self._board_error_revision[board.id] = board.revision
-            update_board_status(
-                self.conn,
-                board.id,
-                expected_revision=board.revision,
-                state="error",
-                warning_code="channel_unavailable",
-                warning_detail="Channel is currently inaccessible.",
-                retry_acked_id=board.retry_request_id,
-            )
-            return
-
-        missing_perms = check_channel_permissions(
-            channel,
-            guild.me,
-            ("view_channel", "send_messages", "embed_links"),
-        )
-        if missing_perms:
-            self._board_error_revision[board.id] = board.revision
-            update_board_status(
-                self.conn,
-                board.id,
-                expected_revision=board.revision,
-                state="error",
-                warning_code="missing_permissions",
-                warning_detail=f"Missing channel permission(s): {', '.join(missing_perms)}.",
-                retry_acked_id=board.retry_request_id,
-            )
-            return
-
-        valid_bindings, binding_err = self._validate_live_staged_bindings(
-            guild, board.staged_edit.bindings
-        )
-        if not valid_bindings:
-            self._board_error_revision[board.id] = board.revision
-            update_board_status(
-                self.conn,
-                board.id,
-                expected_revision=board.revision,
-                state="error",
-                warning_code="invalid_bindings",
-                warning_detail=binding_err,
-                retry_acked_id=board.retry_request_id,
-            )
-            return
-
-        self._board_error_revision.pop(board.id, None)
-
         expected_revision = board.revision
-        history_after = compute_history_after_snowflake()
-        nonce = generate_nonce()
-        if not record_post_attempt_pre_dispatch(
-            self.conn,
-            board.id,
-            expected_revision,
-            history_after=history_after,
-            nonce=nonce,
-            retry_acked_id=board.retry_request_id,
-        ):
-            return
-
-        embed_dict = build_board_embed_dict(
-            title=board.staged_edit.title,
-            description=board.staged_edit.description,
-            bindings=board.staged_edit.bindings,
-            guild=guild,
-            create_key=board.create_key,
-        )
+        dispatched = False
+        promoted = False
         try:
-            message_id = await create_board_message_with_nonce(
-                self.bot,
-                board.channel_id,
-                embed_dict=embed_dict,
-                nonce=nonce,
+            # Validate live channel, permissions, roles, emoji, and embed length BEFORE persisting post attempt.
+            channel, ch_err = await self._resolve_channel(guild, board.channel_id)
+            if ch_err == "deleted":
+                invalidate_board(
+                    self.conn,
+                    board.id,
+                    warning_code="channel_deleted",
+                    warning_detail="The target Discord channel was deleted.",
+                )
+                return
+            if channel is None:
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="channel_unavailable",
+                    warning_detail="Channel is currently inaccessible.",
+                    retry_acked_id=board.retry_request_id,
+                )
+                return
+
+            missing_perms = check_channel_permissions(
+                channel,
+                guild.me,
+                ("view_channel", "send_messages", "embed_links"),
             )
-        except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
+            if missing_perms:
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="missing_permissions",
+                    warning_detail=f"Missing channel permission(s): {', '.join(missing_perms)}.",
+                    retry_acked_id=board.retry_request_id,
+                )
+                return
+
+            valid_bindings, binding_err = self._validate_live_staged_bindings(
+                guild, board.staged_edit.bindings
+            )
+            if not valid_bindings:
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="invalid_bindings",
+                    warning_detail=binding_err,
+                    retry_acked_id=board.retry_request_id,
+                )
+                return
+
+            valid_len, len_err = self._validate_live_staged_embed_length(guild, board)
+            if not valid_len:
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="embed_too_long",
+                    warning_detail=len_err,
+                    retry_acked_id=board.retry_request_id,
+                )
+                return
+
+            self._board_error_revision.pop(board.id, None)
+
+            history_after = compute_history_after_snowflake()
+            nonce = generate_nonce()
+            if not record_post_attempt_pre_dispatch(
+                self.conn,
+                board.id,
+                expected_revision,
+                history_after=history_after,
+                nonce=nonce,
+                retry_acked_id=board.retry_request_id,
+            ):
+                return
+            dispatched = True
+
+            embed_dict = build_board_embed_dict(
+                title=board.staged_edit.title,
+                description=board.staged_edit.description,
+                bindings=board.staged_edit.bindings,
+                guild=guild,
+                create_key=board.create_key,
+            )
+            try:
+                message_id = await create_board_message_with_nonce(
+                    self.bot,
+                    board.channel_id,
+                    embed_dict=embed_dict,
+                    nonce=nonce,
+                )
+            except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="post_uncertain",
+                    warning_detail=f"Message post did not complete cleanly: {exc}",
+                )
+                return
+
+            # Record confirmed message ID even if desired revision changed in flight.
+            record_confirmed_post_message(self.conn, board.id, message_id=message_id)
+
+            refreshed = get_board(self.conn, board.id, guild_id=self.guild_id)
+            if refreshed is None or refreshed.delete_requested:
+                return
+            if refreshed.revision != expected_revision:
+                # Desired revision changed during POST; let the next pass reconcile cleanly.
+                return
+
+            promoted, _ = promote_board_bindings(
+                self.conn,
+                board.id,
+                expected_revision,
+                staged_bindings=board.staged_edit.bindings,
+                existing_nonbot_emoji_keys=(),
+                needs_seed_repair=True,
+                retry_acked_id=board.retry_request_id,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if dispatched:
+                self._record_board_op_backoff(board.id, "post_recovery", revision=expected_revision)
+            else:
+                self._board_error_revision[board.id] = expected_revision
             update_board_status(
                 self.conn,
                 board.id,
+                expected_revision=expected_revision,
                 state="error",
-                warning_code="post_uncertain",
-                warning_detail=f"Message post did not complete cleanly: {exc}",
+                warning_code="post_unexpected_error",
+                warning_detail=f"Unexpected error while posting board: {exc}",
+                retry_acked_id=board.retry_request_id,
             )
-            return
+            raise
 
-        # Record confirmed message ID even if desired revision changed in flight.
-        record_confirmed_post_message(self.conn, board.id, message_id=message_id)
-
-        refreshed = get_board(self.conn, board.id, guild_id=self.guild_id)
-        if refreshed is None or refreshed.delete_requested:
-            return
-        if refreshed.revision != expected_revision:
-            # Desired revision changed during POST; let the next pass reconcile cleanly.
-            return
-
-        promoted, _ = promote_board_bindings(
-            self.conn,
-            board.id,
-            expected_revision,
-            staged_bindings=board.staged_edit.bindings,
-            existing_nonbot_emoji_keys=(),
-            needs_seed_repair=True,
-            retry_acked_id=board.retry_request_id,
-        )
         if promoted:
             updated = get_board(self.conn, board.id, guild_id=self.guild_id)
             if updated is not None:
@@ -1413,185 +1547,214 @@ class ReactionRoles(commands.Cog):
         ):
             return False
 
-        channel, ch_err = await self._resolve_channel(guild, board.channel_id)
-        if ch_err == "deleted":
-            invalidate_board(
-                self.conn,
-                board.id,
-                warning_code="channel_deleted",
-                warning_detail="The tracked Discord channel was deleted.",
-            )
-            return False
-        if channel is None:
-            self._board_error_revision[board.id] = expected_revision
-            update_board_status(
-                self.conn,
-                board.id,
-                expected_revision=expected_revision,
-                state="error",
-                warning_code="channel_unavailable",
-                warning_detail="Channel is currently inaccessible.",
-                retry_acked_id=board.retry_request_id,
-            )
-            return False
-
-        missing_perms = check_channel_permissions(
-            channel,
-            guild.me,
-            ("view_channel", "send_messages", "embed_links"),
-        )
-        if missing_perms:
-            self._board_error_revision[board.id] = expected_revision
-            update_board_status(
-                self.conn,
-                board.id,
-                expected_revision=expected_revision,
-                state="error",
-                warning_code="missing_permissions",
-                warning_detail=f"Missing channel permission(s): {', '.join(missing_perms)}.",
-                retry_acked_id=board.retry_request_id,
-            )
-            return False
-
-        valid_bindings, binding_err = self._validate_live_staged_bindings(
-            guild, board.staged_edit.bindings
-        )
-        if not valid_bindings:
-            self._board_error_revision[board.id] = expected_revision
-            update_board_status(
-                self.conn,
-                board.id,
-                expected_revision=expected_revision,
-                state="error",
-                warning_code="invalid_bindings",
-                warning_detail=binding_err,
-                retry_acked_id=board.retry_request_id,
-            )
-            return False
-
         try:
-            message = await channel.fetch_message(int(board.message_id))
-        except discord.NotFound as exc:
-            if classify_not_found(exc) in ("message", "channel"):
+            channel, ch_err = await self._resolve_channel(guild, board.channel_id)
+            if ch_err == "deleted":
                 invalidate_board(
                     self.conn,
                     board.id,
-                    warning_code="message_deleted",
-                    warning_detail="The tracked Discord message was deleted.",
+                    warning_code="channel_deleted",
+                    warning_detail="The tracked Discord channel was deleted.",
                 )
                 return False
-            self._board_error_revision[board.id] = expected_revision
-            update_board_status(
-                self.conn,
-                board.id,
-                expected_revision=expected_revision,
-                state="error",
-                warning_code="edit_failed",
-                warning_detail="Could not fetch tracked message.",
-                retry_acked_id=board.retry_request_id,
-            )
-            return False
-        except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
-            self._board_error_revision[board.id] = expected_revision
-            update_board_status(
-                self.conn,
-                board.id,
-                expected_revision=expected_revision,
-                state="error",
-                warning_code="edit_failed",
-                warning_detail=f"Could not fetch tracked message: {exc}",
-                retry_acked_id=board.retry_request_id,
-            )
-            return False
-
-        # Identify newly added bindings (not currently bound) and check existing non-bot reactions.
-        current_keys = {b.emoji_key for b in list_bindings(self.conn, board.id)}
-        added_keys = {
-            b.emoji_key for b in board.staged_edit.bindings if b.emoji_key not in current_keys
-        }
-        try:
-            existing_nonbot_keys = await check_added_bindings_nonbot_reactions(
-                message,
-                bot_user_id=bot_uid,
-                added_emoji_keys=added_keys,
-            )
-        except (
-            discord.Forbidden,
-            discord.HTTPException,
-            asyncio.TimeoutError,
-            OSError,
-            aiohttp.ClientError,
-        ) as exc:
-            # Treat incomplete promotion-time check as a retryable failure before promotion.
-            self._board_error_revision[board.id] = expected_revision
-            update_board_status(
-                self.conn,
-                board.id,
-                expected_revision=expected_revision,
-                state="error",
-                warning_code="reaction_check_failed",
-                warning_detail=f"Could not verify existing reactions before updating bindings: {exc}",
-                retry_acked_id=board.retry_request_id,
-            )
-            return False
-
-        embed = build_board_embed(
-            title=board.staged_edit.title,
-            description=board.staged_edit.description,
-            bindings=board.staged_edit.bindings,
-            guild=guild,
-            create_key=board.create_key,
-        )
-        try:
-            await message.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-        except discord.NotFound as exc:
-            if classify_not_found(exc) in ("message", "channel"):
-                invalidate_board(
+            if channel is None:
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
                     self.conn,
                     board.id,
-                    warning_code="message_deleted",
-                    warning_detail="The tracked Discord message was deleted.",
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="channel_unavailable",
+                    warning_detail="Channel is currently inaccessible.",
+                    retry_acked_id=board.retry_request_id,
                 )
                 return False
-            self._board_error_revision[board.id] = expected_revision
-            update_board_status(
-                self.conn,
-                board.id,
-                expected_revision=expected_revision,
-                state="error",
-                warning_code="edit_failed",
-                warning_detail="Failed to edit tracked message.",
-                retry_acked_id=board.retry_request_id,
-            )
-            return False
-        except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
-            self._board_error_revision[board.id] = expected_revision
-            update_board_status(
-                self.conn,
-                board.id,
-                expected_revision=expected_revision,
-                state="error",
-                warning_code="edit_failed",
-                warning_detail=f"Failed to edit tracked message: {exc}",
-                retry_acked_id=board.retry_request_id,
-            )
-            return False
 
-        # Re-check revision atomically inside promote_board_bindings.
-        promoted, _obsolete = promote_board_bindings(
-            self.conn,
-            board.id,
-            expected_revision,
-            staged_bindings=board.staged_edit.bindings,
-            existing_nonbot_emoji_keys=existing_nonbot_keys,
-            needs_seed_repair=True,
-            retry_acked_id=board.retry_request_id,
-        )
-        if not promoted:
-            # Superseded by a newer Save, Pause, or Delete while edit was in flight.
-            return False
-        self._board_error_revision.pop(board.id, None)
-        self._clear_board_op_backoff(board.id)
+            missing_perms = check_channel_permissions(
+                channel,
+                guild.me,
+                ("view_channel", "send_messages", "embed_links"),
+            )
+            if missing_perms:
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="missing_permissions",
+                    warning_detail=f"Missing channel permission(s): {', '.join(missing_perms)}.",
+                    retry_acked_id=board.retry_request_id,
+                )
+                return False
+
+            valid_bindings, binding_err = self._validate_live_staged_bindings(
+                guild, board.staged_edit.bindings
+            )
+            if not valid_bindings:
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="invalid_bindings",
+                    warning_detail=binding_err,
+                    retry_acked_id=board.retry_request_id,
+                )
+                return False
+
+            valid_len, len_err = self._validate_live_staged_embed_length(guild, board)
+            if not valid_len:
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="embed_too_long",
+                    warning_detail=len_err,
+                    retry_acked_id=board.retry_request_id,
+                )
+                return False
+
+            try:
+                message = await channel.fetch_message(int(board.message_id))
+            except discord.NotFound as exc:
+                if classify_not_found(exc) in ("message", "channel"):
+                    invalidate_board(
+                        self.conn,
+                        board.id,
+                        warning_code="message_deleted",
+                        warning_detail="The tracked Discord message was deleted.",
+                    )
+                    return False
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="edit_failed",
+                    warning_detail="Could not fetch tracked message.",
+                    retry_acked_id=board.retry_request_id,
+                )
+                return False
+            except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="edit_failed",
+                    warning_detail=f"Could not fetch tracked message: {exc}",
+                    retry_acked_id=board.retry_request_id,
+                )
+                return False
+
+            # Identify newly added bindings (not currently bound) and check existing non-bot reactions.
+            current_keys = {b.emoji_key for b in list_bindings(self.conn, board.id)}
+            added_keys = {
+                b.emoji_key for b in board.staged_edit.bindings if b.emoji_key not in current_keys
+            }
+            try:
+                existing_nonbot_keys = await check_added_bindings_nonbot_reactions(
+                    message,
+                    bot_user_id=bot_uid,
+                    added_emoji_keys=added_keys,
+                )
+            except (
+                discord.Forbidden,
+                discord.HTTPException,
+                asyncio.TimeoutError,
+                OSError,
+                aiohttp.ClientError,
+            ) as exc:
+                # Treat incomplete promotion-time check as a retryable failure before promotion.
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="reaction_check_failed",
+                    warning_detail=f"Could not verify existing reactions before updating bindings: {exc}",
+                    retry_acked_id=board.retry_request_id,
+                )
+                return False
+
+            embed = build_board_embed(
+                title=board.staged_edit.title,
+                description=board.staged_edit.description,
+                bindings=board.staged_edit.bindings,
+                guild=guild,
+                create_key=board.create_key,
+            )
+            try:
+                await message.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            except discord.NotFound as exc:
+                if classify_not_found(exc) in ("message", "channel"):
+                    invalidate_board(
+                        self.conn,
+                        board.id,
+                        warning_code="message_deleted",
+                        warning_detail="The tracked Discord message was deleted.",
+                    )
+                    return False
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="edit_failed",
+                    warning_detail="Failed to edit tracked message.",
+                    retry_acked_id=board.retry_request_id,
+                )
+                return False
+            except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError) as exc:
+                self._board_error_revision[board.id] = expected_revision
+                update_board_status(
+                    self.conn,
+                    board.id,
+                    expected_revision=expected_revision,
+                    state="error",
+                    warning_code="edit_failed",
+                    warning_detail=f"Failed to edit tracked message: {exc}",
+                    retry_acked_id=board.retry_request_id,
+                )
+                return False
+
+            # Re-check revision atomically inside promote_board_bindings.
+            promoted, _obsolete = promote_board_bindings(
+                self.conn,
+                board.id,
+                expected_revision,
+                staged_bindings=board.staged_edit.bindings,
+                existing_nonbot_emoji_keys=existing_nonbot_keys,
+                needs_seed_repair=True,
+                retry_acked_id=board.retry_request_id,
+            )
+            if not promoted:
+                # Superseded by a newer Save, Pause, or Delete while edit was in flight.
+                return False
+            self._board_error_revision.pop(board.id, None)
+            self._clear_board_op_backoff(board.id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._board_error_revision[board.id] = expected_revision
+            update_board_status(
+                self.conn,
+                board.id,
+                expected_revision=expected_revision,
+                state="error",
+                warning_code="edit_unexpected_error",
+                warning_detail=f"Unexpected error while applying board edit: {exc}",
+                retry_acked_id=board.retry_request_id,
+            )
+            raise
 
         updated = get_board(self.conn, board.id, guild_id=self.guild_id)
         if updated is not None:
@@ -1862,6 +2025,10 @@ class ReactionRoles(commands.Cog):
             observed_by_binding: dict[int, dict[str, int]] = {}
             complete_binding_ids: set[int] = set()
             eligible_binding_ids: set[int] = set()
+            completed_touched_pairs: set[tuple[int, str]] = set()
+            effective_scan_started_at = scan_started_at
+            page_budget = max(1, int(self.catchup_page_budget))
+            page_size = max(1, int(self.catchup_page_size))
             pages_used = 0
             had_binding_error = False
 
@@ -1889,6 +2056,7 @@ class ReactionRoles(commands.Cog):
                 existing_sources = list_sources_for_binding(self.conn, binding.id)
                 # Fresh-add-only binding with zero recorded sources needs no user pages.
                 if binding.require_fresh_add and not existing_sources:
+                    progress.in_progress_bindings.pop(binding.id, None)
                     observed_by_binding[binding.id] = {}
                     complete_binding_ids.add(binding.id)
                     continue
@@ -1896,57 +2064,122 @@ class ReactionRoles(commands.Cog):
                 reaction = reactions_by_key.get(binding.emoji_key)
                 if reaction is None:
                     # Fresh message proves the reaction group is absent.
+                    progress.in_progress_bindings.pop(binding.id, None)
                     observed_by_binding[binding.id] = {}
                     complete_binding_ids.add(binding.id)
                     continue
 
-                groups_to_scan: list[tuple[Any, int]] = []
-                for r_type, kind_bit in (
-                    (ReactionType.normal, KIND_NORMAL),
-                    (ReactionType.burst, KIND_BURST),
-                ):
-                    count_attr = "normal_count" if kind_bit == KIND_NORMAL else "burst_count"
-                    raw_count = getattr(reaction, count_attr, None)
-                    if raw_count is not None and int(raw_count) == 0:
+                cursor = progress.in_progress_bindings.get(binding.id)
+                if cursor is None:
+                    groups_to_scan: list[tuple[Any, int]] = []
+                    for r_type, kind_bit in (
+                        (ReactionType.normal, KIND_NORMAL),
+                        (ReactionType.burst, KIND_BURST),
+                    ):
+                        count_attr = "normal_count" if kind_bit == KIND_NORMAL else "burst_count"
+                        raw_count = getattr(reaction, count_attr, None)
+                        if raw_count is not None and int(raw_count) == 0:
+                            continue
+                        groups_to_scan.append((r_type, kind_bit))
+
+                    if not groups_to_scan:
+                        observed_by_binding[binding.id] = {}
+                        complete_binding_ids.add(binding.id)
                         continue
-                    groups_to_scan.append((r_type, kind_bit))
 
-                if not groups_to_scan:
-                    observed_by_binding[binding.id] = {}
-                    complete_binding_ids.add(binding.id)
-                    continue
+                    if pages_used >= page_budget:
+                        break
 
-                # Defer this binding to the next pass if adding its groups would overflow
-                # the pass budget, while always scanning at least one binding per pass.
-                if pages_used > 0 and pages_used + len(groups_to_scan) > self.catchup_page_budget:
+                    cursor = _BindingScanCursor(
+                        scan_started_at=scan_started_at,
+                        pending_groups=groups_to_scan,
+                    )
+                    progress.in_progress_bindings[binding.id] = cursor
+                elif pages_used >= page_budget:
                     break
 
-                binding_obs: dict[str, int] = {}
-                binding_complete = True
-                for r_type, kind_bit in groups_to_scan:
+                while cursor.pending_groups and pages_used < page_budget:
+                    r_type, kind_bit = cursor.pending_groups[0]
+                    if cursor.after_user_id is None:
+                        count_attr = "normal_count" if kind_bit == KIND_NORMAL else "burst_count"
+                        raw_count = getattr(reaction, count_attr, None)
+                        if raw_count is not None and int(raw_count) == 0:
+                            cursor.pending_groups.pop(0)
+                            continue
+
+                    after_obj = (
+                        discord.Object(id=cursor.after_user_id)
+                        if cursor.after_user_id is not None
+                        else None
+                    )
+                    page_count = 0
+                    page_max_uid: int | None = None
+                    page_obs: list[tuple[str, int]] = []
                     try:
                         pages_used += 1
-                        async for user in reaction.users(limit=None, type=r_type):
+                        async for user in reaction.users(
+                            limit=page_size,
+                            after=after_obj,
+                            type=r_type,
+                        ):
+                            page_count += 1
                             uid = getattr(user, "id", None)
-                            if uid is None or uid == bot_uid or getattr(user, "bot", False):
+                            if uid is None:
                                 continue
-                            uid_str = str(uid)
-                            binding_obs[uid_str] = binding_obs.get(uid_str, 0) | kind_bit
+                            uid_int = int(uid)
+                            if page_max_uid is None or uid_int > page_max_uid:
+                                page_max_uid = uid_int
+                            if uid_int == bot_uid or getattr(user, "bot", False):
+                                continue
+                            page_obs.append((str(uid_int), kind_bit))
                     except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError):
-                        binding_complete = False
                         had_binding_error = True
                         break
 
-                if binding_complete:
-                    observed_by_binding[binding.id] = binding_obs
+                    if scan.invalidated_all or binding.id in scan.invalidated_bindings:
+                        progress.in_progress_bindings.pop(binding.id, None)
+                        break
+
+                    for uid_str, kb in page_obs:
+                        cursor.observed[uid_str] = cursor.observed.get(uid_str, 0) | kb
+
+                    if (
+                        page_count < page_size
+                        or page_max_uid is None
+                        or (cursor.after_user_id is not None and page_max_uid <= cursor.after_user_id)
+                    ):
+                        cursor.pending_groups.pop(0)
+                        cursor.after_user_id = None
+                    else:
+                        cursor.after_user_id = page_max_uid
+
+                if binding.id in scan.invalidated_bindings:
+                    progress.in_progress_bindings.pop(binding.id, None)
+                elif not cursor.pending_groups:
+                    progress.in_progress_bindings.pop(binding.id, None)
+                    observed_by_binding[binding.id] = cursor.observed
                     complete_binding_ids.add(binding.id)
+                    completed_touched_pairs |= cursor.touched_pairs
+                    if cursor.scan_started_at < effective_scan_started_at:
+                        effective_scan_started_at = cursor.scan_started_at
+
+                if pages_used >= page_budget:
+                    break
 
             if scan.invalidated_all:
                 self._catchup_progress.pop(board.id, None)
                 return False
 
+            for inv_bid in scan.invalidated_bindings:
+                progress.in_progress_bindings.pop(inv_bid, None)
+            for touched_bid, touched_mid in scan.touched_pairs:
+                in_prog = progress.in_progress_bindings.get(touched_bid)
+                if in_prog is not None:
+                    in_prog.touched_pairs.add((touched_bid, touched_mid))
+
             complete_binding_ids -= scan.invalidated_bindings
             progress.completed_binding_ids -= scan.invalidated_bindings
+            all_touched_pairs = set(scan.touched_pairs) | completed_touched_pairs
 
             # Resolve live guild members for newly discovered reactors on eligible ordinary bindings.
             candidate_member_ids: set[str] = set()
@@ -1965,7 +2198,7 @@ class ReactionRoles(commands.Cog):
                 ):
                     existing_mids = {s.member_id for s in sources}
                     for mid in observed_by_binding.get(binding.id, ()):
-                        if mid not in existing_mids and (binding.id, mid) not in scan.touched_pairs:
+                        if mid not in existing_mids and (binding.id, mid) not in all_touched_pairs:
                             candidate_member_ids.add(mid)
 
             live_members: dict[str, tuple[set[str], str | None]] = {}
@@ -1993,19 +2226,22 @@ class ReactionRoles(commands.Cog):
                 if scan.invalidated_all:
                     self._catchup_progress.pop(board.id, None)
                     return False
+                for inv_bid in scan.invalidated_bindings:
+                    progress.in_progress_bindings.pop(inv_bid, None)
                 complete_binding_ids -= scan.invalidated_bindings
                 progress.completed_binding_ids -= scan.invalidated_bindings
+                all_touched_pairs = set(scan.touched_pairs) | completed_touched_pairs
 
                 outcome = apply_catchup_observations(
                     self.conn,
                     board_id=board.id,
                     expected_revision=board.revision,
                     expected_message_id=board.message_id,
-                    scan_started_at=scan_started_at,
+                    scan_started_at=effective_scan_started_at,
                     observed_by_binding=observed_by_binding,
                     complete_binding_ids=complete_binding_ids,
                     eligible_binding_ids=eligible_binding_ids,
-                    touched_pairs=set(scan.touched_pairs),
+                    touched_pairs=all_touched_pairs,
                     live_members=live_members,
                     all_complete_binding_ids=set(progress.completed_binding_ids),
                 )
@@ -2116,16 +2352,21 @@ class ReactionRoles(commands.Cog):
         if me is None:
             return
 
-        if record.pending_action == "add":
-            if not check_or_drop_pending_add(
+        pending_action = record.pending_action
+        if pending_action == "add":
+            add_status = check_or_drop_pending_add(
                 self.conn,
                 guild_id=guild.id,
                 member_id=member_id,
                 role_id=role_id,
-            ):
+            )
+            if add_status == "dropped":
                 self._clear_role_backoff(member_id, role_id)
                 return
+            if add_status == "remove":
+                pending_action = "remove"
 
+        if pending_action == "add":
             role, role_missing = await self._resolve_role(guild, int(role_id))
             if role_missing:
                 end_pending_action_missing_role(
@@ -2169,15 +2410,20 @@ class ReactionRoles(commands.Cog):
                 self._record_role_backoff(member_id, role_id)
                 return
 
-            if not check_or_drop_pending_add(
+            add_status = check_or_drop_pending_add(
                 self.conn,
                 guild_id=guild.id,
                 member_id=member_id,
                 role_id=role_id,
-            ):
+            )
+            if add_status == "dropped":
                 self._clear_role_backoff(member_id, role_id)
                 return
+            if add_status == "remove":
+                member_hint = member
+                pending_action = "remove"
 
+        if pending_action == "add":
             joined_at = _member_joined_at_iso(member)
             if role_id in _member_role_ids(member):
                 finalize_role_grant(
@@ -2221,19 +2467,7 @@ class ReactionRoles(commands.Cog):
             self._clear_role_backoff(member_id, role_id)
             return
 
-        if record.pending_action == "remove":
-            role = guild.get_role(int(role_id))
-            # Opt-out removal checks bot permission & hierarchy to remove the role.
-            guild_perms = getattr(me, "guild_permissions", None)
-            if not bool(getattr(guild_perms, "manage_roles", False)):
-                self._record_role_backoff(member_id, role_id)
-                return
-            if role is not None:
-                top_role = getattr(me, "top_role", None)
-                if top_role is None or int(top_role.position) <= int(role.position):
-                    self._record_role_backoff(member_id, role_id)
-                    return
-
+        if pending_action == "remove":
             member = member_hint
             if member is None:
                 member = guild.get_member(int(member_id))
@@ -2260,6 +2494,18 @@ class ReactionRoles(commands.Cog):
                 finalize_role_remove(self.conn, member_id=member_id, role_id=role_id)
                 self._clear_role_backoff(member_id, role_id)
                 return
+
+            role = guild.get_role(int(role_id))
+            # Opt-out removal checks bot permission & hierarchy to remove the role.
+            guild_perms = getattr(me, "guild_permissions", None)
+            if not bool(getattr(guild_perms, "manage_roles", False)):
+                self._record_role_backoff(member_id, role_id)
+                return
+            if role is not None:
+                top_role = getattr(me, "top_role", None)
+                if top_role is None or int(top_role.position) <= int(role.position):
+                    self._record_role_backoff(member_id, role_id)
+                    return
 
             target_role = role if role is not None else discord.Object(id=int(role_id))
             self._recently_removed.add((member_id, role_id))
@@ -2350,8 +2596,12 @@ class ReactionRoles(commands.Cog):
                     restored += 1
         return restored
 
-    async def run_rejoin_sweep(self) -> int:
-        """Check recorded restore candidates once per member per sweep after catch-up."""
+    async def run_rejoin_sweep(
+        self,
+        *,
+        checked_members: set[str] | None = None,
+    ) -> int:
+        """Check recorded restore candidates once per member per sweep after their catch-up."""
         gid = self.guild_id
         if gid is None or not self._is_feature_enabled():
             return 0
@@ -2365,6 +2615,12 @@ class ReactionRoles(commands.Cog):
         for mid in member_ids:
             if not self._is_gateway_ready():
                 break
+            if checked_members is not None and mid in checked_members:
+                continue
+            if member_has_uncaught_sources(self.conn, gid, mid):
+                continue
+            if checked_members is not None:
+                checked_members.add(mid)
             member = await self._resolve_member(guild, int(mid))
             if member is None or getattr(member, "bot", False):
                 continue

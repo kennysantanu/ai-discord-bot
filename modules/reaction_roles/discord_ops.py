@@ -18,6 +18,7 @@ from aibot.core.reaction_roles import (
     GuildRoleRecord,
     StagedBinding,
     build_board_embed_fields,
+    compute_board_embed_length,
     emoji_key_from_discord,
     parse_custom_emoji_value,
 )
@@ -392,6 +393,35 @@ def format_emoji_display(emoji_value: str, guild: Any) -> str:
     return f"<:{stored_name}:{eid_str}>"
 
 
+def _live_emoji_displays(
+    bindings: Sequence[StagedBinding],
+    guild: Any,
+) -> dict[str, str]:
+    return {
+        item.emoji_value: format_emoji_display(item.emoji_value, guild)
+        for item in bindings
+    }
+
+
+def compute_live_board_embed_length(
+    *,
+    title: str,
+    description: str,
+    bindings: Sequence[StagedBinding],
+    guild: Any,
+    create_key: str,
+) -> int:
+    """Compute the exact Discord embed length using live guild emoji names and animation flags."""
+    emoji_displays = _live_emoji_displays(bindings, guild)
+    return compute_board_embed_length(
+        title=title,
+        description=description,
+        bindings=bindings,
+        create_key=create_key,
+        emoji_displays=emoji_displays,
+    )
+
+
 def build_board_embed_dict(
     *,
     title: str,
@@ -401,10 +431,7 @@ def build_board_embed_dict(
     create_key: str,
 ) -> dict[str, Any]:
     """Build a Discord embed payload dict with the stable footer marker."""
-    emoji_displays = {
-        item.emoji_value: format_emoji_display(item.emoji_value, guild)
-        for item in bindings
-    }
+    emoji_displays = _live_emoji_displays(bindings, guild)
     fields = build_board_embed_fields(bindings, emoji_displays=emoji_displays)
     return {
         "title": title,

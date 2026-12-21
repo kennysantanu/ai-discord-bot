@@ -1094,10 +1094,15 @@ def compute_board_embed_length(
     description: str,
     bindings: Sequence[StagedBinding],
     create_key: str,
+    emoji_displays: Mapping[str, str] | None = None,
     animated_emoji_ids: Iterable[str] = (),
 ) -> int:
     """Compute the exact Discord total embed character count for a board payload."""
-    fields = build_board_embed_fields(bindings, animated_emoji_ids=animated_emoji_ids)
+    fields = build_board_embed_fields(
+        bindings,
+        emoji_displays=emoji_displays,
+        animated_emoji_ids=animated_emoji_ids,
+    )
     fields_len = sum(len(f["name"]) + len(f["value"]) for f in fields)
     footer_len = len(EMBED_FOOTER_PREFIX) + len(create_key)
     return len(title) + len(description) + fields_len + footer_len
@@ -1733,6 +1738,7 @@ def record_post_lookup_empty(
     conn: sqlite3.Connection,
     board_id: int,
     *,
+    expected_revision: int | None = None,
     retry_acked_id: int | None = None,
     warning_code: str = "post_not_found",
     warning_detail: str = "Could not find the previously attempted message in channel history. Click Retry to post a new message.",
@@ -1740,24 +1746,29 @@ def record_post_lookup_empty(
 ) -> bool:
     """Record that an authorized complete history lookup found no matching post."""
     ts = _utc_iso(now)
+    sets = [
+        "post_attempt_state = 'lookup_empty'",
+        "state = 'error'",
+        "warning_code = ?",
+        "warning_detail = ?",
+        "updated_at = ?",
+    ]
+    params: list[Any] = [warning_code, warning_detail, ts]
+    if retry_acked_id is not None:
+        sets.append("retry_acked_id = MAX(retry_acked_id, ?)")
+        params.append(int(retry_acked_id))
+
+    where = "WHERE id = ? AND message_id IS NULL AND delete_requested = 0"
+    params.append(int(board_id))
+    if expected_revision is not None:
+        where += " AND revision = ?"
+        params.append(int(expected_revision))
+
     with transaction(conn):
-        if retry_acked_id is not None:
-            cur = conn.execute(
-                "UPDATE reaction_role_boards "
-                "SET post_attempt_state = 'lookup_empty', state = 'error', "
-                "warning_code = ?, warning_detail = ?, "
-                "retry_acked_id = MAX(retry_acked_id, ?), updated_at = ? "
-                "WHERE id = ? AND message_id IS NULL",
-                (warning_code, warning_detail, int(retry_acked_id), ts, int(board_id)),
-            )
-        else:
-            cur = conn.execute(
-                "UPDATE reaction_role_boards "
-                "SET post_attempt_state = 'lookup_empty', state = 'error', "
-                "warning_code = ?, warning_detail = ?, updated_at = ? "
-                "WHERE id = ? AND message_id IS NULL",
-                (warning_code, warning_detail, ts, int(board_id)),
-            )
+        cur = conn.execute(
+            f"UPDATE reaction_role_boards SET {', '.join(sets)} {where}",
+            tuple(params),
+        )
         return cur.rowcount > 0
 
 
@@ -2302,7 +2313,7 @@ def _record_add_in_tx(
                 if member_has_role:
                     conn.execute(
                         "UPDATE reaction_role_member_roles "
-                        "SET pending_action = NULL, pending_joined_at = NULL, "
+                        "SET confirmed = 1, pending_action = NULL, pending_joined_at = NULL, "
                         "joined_at = COALESCE(?, joined_at), updated_at = ? "
                         "WHERE member_id = ? AND role_id = ?",
                         (member_joined_at, ts, member_id, role_id),
@@ -2366,7 +2377,8 @@ def _record_add_in_tx(
             if member_has_role or str(mr["ownership"]) != "module":
                 conn.execute(
                     "UPDATE reaction_role_member_roles "
-                    "SET pending_action = NULL, pending_joined_at = NULL, "
+                    "SET confirmed = CASE WHEN ownership = 'module' THEN 1 ELSE confirmed END, "
+                    "pending_action = NULL, pending_joined_at = NULL, "
                     "joined_at = COALESCE(?, joined_at), updated_at = ? "
                     "WHERE member_id = ? AND role_id = ?",
                     (member_joined_at, ts, member_id, role_id),
@@ -2598,23 +2610,29 @@ def check_or_drop_pending_add(
     member_id: int | str,
     role_id: int | str,
     now: datetime | str | None = None,
-) -> bool:
-    """Return True if a pending add still has an eligible surviving source, else drop it."""
+) -> str:
+    """Check whether a pending add still has an eligible surviving source.
+
+    Returns ``"proceed"`` when an eligible source remains, ``"remove"`` when an
+    unconfirmed module-owned add lost all eligible sources (retiring its sources
+    and converting to a pending removal so any landed grant is removed and a
+    later resume can re-grant cleanly), or ``"dropped"`` otherwise.
+    """
     norm_guild = _normalize_id(guild_id)
     norm_member = _normalize_id(member_id)
     norm_role = _normalize_id(role_id)
     if norm_guild is None or norm_member is None or norm_role is None:
-        return False
+        return "dropped"
 
     ts = _utc_iso(now)
     with transaction(conn):
         mr = conn.execute(
-            "SELECT confirmed, pending_action FROM reaction_role_member_roles "
+            "SELECT ownership, confirmed, pending_action FROM reaction_role_member_roles "
             "WHERE guild_id = ? AND member_id = ? AND role_id = ?",
             (norm_guild, norm_member, norm_role),
         ).fetchone()
         if mr is None or mr["pending_action"] != "add":
-            return False
+            return "dropped"
 
         surviving = conn.execute(
             "SELECT 1 "
@@ -2632,34 +2650,41 @@ def check_or_drop_pending_add(
             (norm_member, norm_role, norm_guild),
         ).fetchone()
         if surviving is not None:
-            return True
+            return "proceed"
 
-        if int(mr["confirmed"]) == 0:
+        if str(mr["ownership"]) == "module" and int(mr["confirmed"]) == 0:
+            conn.execute(
+                "DELETE FROM reaction_role_sources "
+                "WHERE member_id = ? AND role_id = ?",
+                (norm_member, norm_role),
+            )
+            conn.execute(
+                "UPDATE reaction_role_member_roles "
+                "SET pending_action = 'remove', pending_joined_at = NULL, updated_at = ? "
+                "WHERE guild_id = ? AND member_id = ? AND role_id = ?",
+                (ts, norm_guild, norm_member, norm_role),
+            )
+            return "remove"
+
+        any_source = conn.execute(
+            "SELECT 1 FROM reaction_role_sources "
+            "WHERE member_id = ? AND role_id = ? LIMIT 1",
+            (norm_member, norm_role),
+        ).fetchone()
+        if any_source is None:
             conn.execute(
                 "DELETE FROM reaction_role_member_roles "
                 "WHERE guild_id = ? AND member_id = ? AND role_id = ?",
                 (norm_guild, norm_member, norm_role),
             )
         else:
-            any_source = conn.execute(
-                "SELECT 1 FROM reaction_role_sources "
-                "WHERE member_id = ? AND role_id = ? LIMIT 1",
-                (norm_member, norm_role),
-            ).fetchone()
-            if any_source is None:
-                conn.execute(
-                    "DELETE FROM reaction_role_member_roles "
-                    "WHERE guild_id = ? AND member_id = ? AND role_id = ?",
-                    (norm_guild, norm_member, norm_role),
-                )
-            else:
-                conn.execute(
-                    "UPDATE reaction_role_member_roles "
-                    "SET pending_action = NULL, pending_joined_at = NULL, updated_at = ? "
-                    "WHERE guild_id = ? AND member_id = ? AND role_id = ?",
-                    (ts, norm_guild, norm_member, norm_role),
-                )
-        return False
+            conn.execute(
+                "UPDATE reaction_role_member_roles "
+                "SET pending_action = NULL, pending_joined_at = NULL, updated_at = ? "
+                "WHERE guild_id = ? AND member_id = ? AND role_id = ?",
+                (ts, norm_guild, norm_member, norm_role),
+            )
+        return "dropped"
 
 
 def finalize_role_grant(

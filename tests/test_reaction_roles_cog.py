@@ -48,6 +48,7 @@ try:
     from modules.reaction_roles.cog import ReactionRoles
     from modules.reaction_roles.discord_ops import (
         build_board_embed,
+        compute_live_board_embed_length,
         compute_unlocked_channels,
         evaluate_role_eligibility,
         footer_marker,
@@ -185,6 +186,7 @@ class _FakeReaction:
         self.me = me
         self.users_hook = users_hook
         self.users_calls: list[object] = []
+        self.users_page_calls: list[dict[str, object]] = []
 
     @property
     def normal_count(self) -> int:
@@ -194,19 +196,26 @@ class _FakeReaction:
     def burst_count(self) -> int:
         return len(self.burst_users)
 
-    def users(self, *, limit=None, type=None):
-        _ = limit
+    def users(self, *, limit=None, after=None, type=None):
         self.users_calls.append(type)
+        after_id = getattr(after, "id", after)
+        self.users_page_calls.append({"limit": limit, "after": after_id, "type": type})
 
         async def _gen():
             if self.users_hook is not None:
                 await self.users_hook(self, type)
-            items = (
+            items = list(
                 self.burst_users
                 if type == ReactionType.burst
                 else self.normal_users
             )
-            for u in list(items):
+            items.sort(key=lambda u: int(getattr(u, "id", 0)))
+            if after_id is not None:
+                items = [u for u in items if int(getattr(u, "id", 0)) > int(after_id)]
+            if limit is not None:
+                items = items[: int(limit)]
+            # Mirror discord.py Reaction.users which yields each page in reversed order.
+            for u in reversed(items):
                 yield u
 
         return _gen()
@@ -1736,24 +1745,22 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_member_join(m_join)
         self.assertIn("9002", self.cog._deferred_rejoin_members)
 
-        # Pass 1: scans 👍 (2 groups); defers 🔥 (2+2 > 3).
+        # Pass 1 (budget=3): fetches 3 pages (👍 normal+burst complete, 🔥 normal in-progress).
         await self.cog.run_worker_pass()
         self.assertEqual(reactors[0].add_calls, [3001])
         self.assertEqual(reactors[1].add_calls, [3001])
         self.assertEqual(reactors[2].add_calls, [])
+        self.assertEqual(len(rxn_thumb.users_calls), 2)
+        self.assertEqual(len(rxn_fire.users_calls), 1)
+        self.assertEqual(len(rxn_star.users_calls), 0)
         self.assertTrue(get_board(self.conn, board.id).needs_catchup)
         self.assertTrue(self.cog._rejoin_sweep_pending)
         self.assertIn("9002", self.cog._deferred_rejoin_members)
 
-        # Pass 2: skips 👍, scans 🔥 (2 groups); defers ⭐.
+        # Pass 2 (budget=3): resumes 🔥 burst and scans ⭐ normal+burst -> completes catch-up and unblocks sweep + join!
         await self.cog.run_worker_pass()
         self.assertEqual(reactors[2].add_calls, [3002])
         self.assertEqual(reactors[3].add_calls, [3002])
-        self.assertEqual(reactors[4].add_calls, [])
-        self.assertTrue(get_board(self.conn, board.id).needs_catchup)
-
-        # Pass 3: skips 👍 and 🔥, scans ⭐ (2 groups) -> completes catch-up and unblocks sweep + join!
-        await self.cog.run_worker_pass()
         self.assertEqual(reactors[4].add_calls, [3003])
         self.assertEqual(reactors[5].add_calls, [3003])
         done = get_board(self.conn, board.id)
@@ -1765,7 +1772,7 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(m_sweep.add_calls, [3001, 3001])
         self.assertEqual(m_join.add_calls, [3001, 3001])
 
-        # Each reaction group was read once across all passes, and pass 4 does zero reads.
+        # Each reaction group was read once across all passes, and the next pass does zero reads.
         self.assertEqual(len(rxn_thumb.users_calls), 2)
         self.assertEqual(len(rxn_fire.users_calls), 2)
         self.assertEqual(len(rxn_star.users_calls), 2)
@@ -1774,12 +1781,17 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rxn_fire.users_calls), 2)
         self.assertEqual(len(rxn_star.users_calls), 2)
 
-        # Budget smaller than a single binding's normal+burst (budget=1) also completes.
+        # Budget smaller than a single binding's normal+burst (budget=1) fetches 1 page/pass and completes in 6 passes.
         self.cog.catchup_page_budget = 1
         update_board_status(self.conn, board.id, needs_catchup=True)
-        for _ in range(3):
+        for _ in range(5):
             await self.cog.run_worker_pass()
+            self.assertTrue(get_board(self.conn, board.id).needs_catchup)
+        await self.cog.run_worker_pass()
         self.assertFalse(get_board(self.conn, board.id).needs_catchup)
+        self.assertEqual(len(rxn_thumb.users_calls), 4)
+        self.assertEqual(len(rxn_fire.users_calls), 4)
+        self.assertEqual(len(rxn_star.users_calls), 4)
 
     async def test_clear_and_catchup_racing_in_flight_first_grant_keep_role_tracked_and_removable(self) -> None:
         board = self._create_and_apply_board(
@@ -2532,6 +2544,591 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
             create_key=create_key,
         )
         self.assertEqual(len(embed), 6000)
+
+    async def test_paused_unconfirmed_pending_add_grants_on_resume_and_removes_landed_timeout(self) -> None:
+        now_t = [100.0]
+        cog = ReactionRoles(self.bot, worker_interval=60.0, monotonic=lambda: now_t[0])
+        cog._gateway_connected = True
+
+        board = self._create_and_apply_board(
+            [BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
+            create_key="ck_pause_res_01",
+        )
+        await cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+
+        # 1. Unconfirmed pending add fails transiently (did not land), then board pauses.
+        m_failed = _FakeMember(9701, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9701] = m_failed
+
+        async def _fail_500(_m, _r) -> None:
+            raise _make_http_error(500, "transient")
+
+        m_failed.add_hook = _fail_500
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9701,
+                emoji_name="👍",
+                member=m_failed,
+            )
+        )
+        self.assertNotIn(self.role_a, m_failed.roles)
+
+        # 2. Unconfirmed pending add times out AFTER actually landing on Discord.
+        m_landed = _FakeMember(9702, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9702] = m_landed
+
+        async def _timeout_after_landing(member_obj, role_obj) -> None:
+            if not any(r.id == role_obj.id for r in member_obj.roles):
+                member_obj.roles.append(role_obj)
+            raise asyncio.TimeoutError("timed out after Discord applied role")
+
+        m_landed.add_hook = _timeout_after_landing
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9702,
+                emoji_name="🔥",
+                member=m_landed,
+            )
+        )
+        self.assertIn(self.role_b, m_landed.roles)
+        mr_landed_before = get_member_role(self.conn, "9702", "3002")
+        assert mr_landed_before is not None
+        self.assertFalse(mr_landed_before.confirmed)
+        self.assertEqual(mr_landed_before.pending_action, "add")
+
+        # Pause board before retries run.
+        pause_board(self.conn, board_id=board.id, guild_id=self.guild.id, actor="admin")
+        m_failed.add_hook = None
+        m_landed.add_hook = None
+        now_t[0] += 30.0
+        await cog.drain_pending_role_writes()
+
+        # Failed add was dropped cleanly with source cleared; landed timed-out add had its role removed!
+        self.assertNotIn(self.role_a, m_failed.roles)
+        self.assertEqual(m_failed.remove_calls, [])
+        self.assertIsNone(get_member_role(self.conn, "9701", "3001"))
+
+        self.assertNotIn(self.role_b, m_landed.roles)
+        self.assertEqual(m_landed.remove_calls, [3002])
+        self.assertIsNone(get_member_role(self.conn, "9702", "3002"))
+        self.assertEqual(list_sources_for_board(self.conn, board.id), [])
+
+        # Resume board while both members still hold their reactions on the message.
+        msg.reactions = [
+            _FakeReaction("👍", normal_users=[m_failed], me=True),
+            _FakeReaction("🔥", normal_users=[m_landed], me=True),
+        ]
+        enable_board(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=get_board(self.conn, board.id).revision,
+            actor="admin",
+        )
+        await cog.reconcile_board(board.id)
+
+        # Both members now have their roles granted and confirmed as module-owned!
+        self.assertIn(self.role_a, m_failed.roles)
+        self.assertIn(self.role_b, m_landed.roles)
+        mr1 = get_member_role(self.conn, "9701", "3001")
+        mr2 = get_member_role(self.conn, "9702", "3002")
+        assert mr1 is not None and mr2 is not None
+        self.assertTrue(mr1.confirmed)
+        self.assertEqual(mr1.ownership, "module")
+        self.assertTrue(mr2.confirmed)
+        self.assertEqual(mr2.ownership, "module")
+
+        # Subsequent opt-out removes the re-granted role cleanly.
+        await cog.on_raw_reaction_remove(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9702,
+                emoji_name="🔥",
+            )
+        )
+        self.assertNotIn(self.role_b, m_landed.roles)
+        self.assertEqual(m_landed.remove_calls, [3002, 3002])
+
+    async def test_delete_during_in_flight_post_and_post_recovery_failure_still_deletes(self) -> None:
+        # 1. Delete racing an in-flight POST that fails keeps state='deleting' and deletes without manual retry.
+        board1 = self._create_and_apply_board(create_key="ck_del_race_p1")
+
+        async def _fail_post_after_delete(_route, _req_json):
+            request_board_delete(
+                self.conn,
+                board_id=board1.id,
+                guild_id=self.guild.id,
+                expected_revision=1,
+                actor="admin",
+            )
+            raise asyncio.TimeoutError("POST timed out")
+
+        self.bot.http.hook = _fail_post_after_delete
+        await self.cog.reconcile_board(board1.id)
+        self.bot.http.hook = None
+
+        after_post_fail = get_board(self.conn, board1.id)
+        assert after_post_fail is not None
+        self.assertTrue(after_post_fail.delete_requested)
+        self.assertEqual(after_post_fail.state, "deleting")
+
+        # Next pass starts and completes deletion without manual Retry!
+        await self.cog.reconcile_board(board1.id)
+        self.assertIsNone(get_board(self.conn, board1.id))
+
+        # 2. Delete racing an in-flight post-recovery history lookup that fails also stays 'deleting' and deletes.
+        board2 = self._create_and_apply_board(create_key="ck_del_race_p2")
+        remote_id = discord.utils.time_snowflake(datetime.now(timezone.utc)) + 800
+
+        async def _timeout_post_landed(_route, req_json):
+            embeds = [discord.Embed.from_dict(e) for e in req_json["embeds"]]
+            real_msg = _FakeMessage(remote_id, self.bot.user.id, embeds=embeds)
+            self.channel.messages[remote_id] = real_msg
+            self.channel.history_messages = [real_msg]
+            raise asyncio.TimeoutError("POST timed out after landing")
+
+        self.bot.http.hook = _timeout_post_landed
+        await self.cog.reconcile_board(board2.id)
+        self.bot.http.hook = None
+
+        orig_history = self.channel.history
+        race_fired = False
+
+        def _racing_history(*, limit=None, after=None, oldest_first=False):
+            nonlocal race_fired
+            if not race_fired:
+                race_fired = True
+                request_board_delete(
+                    self.conn,
+                    board_id=board2.id,
+                    guild_id=self.guild.id,
+                    expected_revision=1,
+                    actor="admin",
+                )
+
+                async def _err_gen():
+                    raise _make_http_error(500, "history failed during delete race")
+                    yield  # pragma: no cover
+
+                return _err_gen()
+            return orig_history(limit=limit, after=after, oldest_first=oldest_first)
+
+        self.channel.history = _racing_history
+        await self.cog.reconcile_board(board2.id)
+
+        after_hist_fail = get_board(self.conn, board2.id)
+        assert after_hist_fail is not None
+        self.assertTrue(after_hist_fail.delete_requested)
+        self.assertEqual(after_hist_fail.state, "deleting")
+
+        # Next pass runs deletion, finds the landed message in history, deletes it, and removes the board!
+        await self.cog.reconcile_board(board2.id)
+        self.assertTrue(self.channel.messages[remote_id].deleted)
+        self.assertIsNone(get_board(self.conn, board2.id))
+
+    async def test_failing_board_does_not_block_unrelated_member_rejoin_sweep(self) -> None:
+        now_t = [100.0]
+        cog = ReactionRoles(self.bot, worker_interval=60.0, monotonic=lambda: now_t[0])
+        cog._gateway_connected = True
+
+        channel2 = _FakeChannel(2002, "roles-two")
+        self.guild.channels.append(channel2)
+        sync_guild_channels(
+            self.conn,
+            self.guild.id,
+            [
+                ChannelRecord(channel_id="2001", name="roles", kind="text"),
+                ChannelRecord(channel_id="2002", name="roles-two", kind="text"),
+            ],
+        )
+
+        b_failing, _ = create_board(
+            self.conn,
+            guild_id=self.guild.id,
+            channel_id=self.channel.id,
+            title="Board 1",
+            description="Fails later",
+            bindings=[BindingInput(0, "👍", "3001")],
+            create_key="ck_sweep_fail_01",
+            actor="admin",
+        )
+        b_healthy, _ = create_board(
+            self.conn,
+            guild_id=self.guild.id,
+            channel_id=channel2.id,
+            title="Board 2",
+            description="Stays healthy",
+            bindings=[BindingInput(0, "🔥", "3002")],
+            create_key="ck_sweep_ok_02",
+            actor="admin",
+        )
+        await cog.reconcile_board(b_failing.id)
+        await cog.reconcile_board(b_healthy.id)
+        b_failing = get_board(self.conn, b_failing.id)
+        b_healthy = get_board(self.conn, b_healthy.id)
+        assert b_failing is not None and b_failing.message_id is not None
+        assert b_healthy is not None and b_healthy.message_id is not None
+
+        t1 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        t2 = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        m_blocked = _FakeMember(9801, roles=[self.guild.default_role], joined_at=t1, guild=self.guild)
+        m_unrelated = _FakeMember(9802, roles=[self.guild.default_role], joined_at=t1, guild=self.guild)
+        self.guild.members[9801] = m_blocked
+        self.guild.members[9802] = m_unrelated
+
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=int(b_failing.message_id),
+                user_id=9801,
+                emoji_name="👍",
+                member=m_blocked,
+            )
+        )
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=channel2.id,
+                message_id=int(b_healthy.message_id),
+                user_id=9802,
+                emoji_name="🔥",
+                member=m_unrelated,
+            )
+        )
+        self.assertEqual(m_blocked.add_calls, [3001])
+        self.assertEqual(m_unrelated.add_calls, [3002])
+
+        # Both members leave and rejoin while offline.
+        m_blocked.roles = [self.guild.default_role]
+        m_blocked.joined_at = t2
+        m_unrelated.roles = [self.guild.default_role]
+        m_unrelated.joined_at = t2
+        self.channel.messages[int(b_failing.message_id)].reactions = [
+            _FakeReaction("👍", normal_users=[m_blocked], me=True)
+        ]
+        channel2.messages[int(b_healthy.message_id)].reactions = [
+            _FakeReaction("🔥", normal_users=[m_unrelated], me=True)
+        ]
+
+        # Board 1 is errored with a persistent channel fetch failure.
+        update_board_status(self.conn, b_failing.id, state="error", warning_code="edit_failed")
+        self.channel.fetch_error = _make_http_error(500, "persistent channel failure")
+
+        # READY lifecycle sync runs catch-up on both boards; Board 1 fails, Board 2 succeeds.
+        await cog.run_lifecycle_sync()
+        self.assertTrue(get_board(self.conn, b_failing.id).needs_catchup)
+        self.assertFalse(get_board(self.conn, b_healthy.id).needs_catchup)
+
+        # Unrelated member's rejoin restore succeeded despite Board 1 failing!
+        self.assertIn(self.role_b, m_unrelated.roles)
+        self.assertEqual(m_unrelated.add_calls, [3002, 3002])
+        # Member on failing Board 1 is still deferred until Board 1 catches up.
+        self.assertNotIn(self.role_a, m_blocked.roles)
+        self.assertEqual(m_blocked.add_calls, [3001])
+
+        # Once Board 1 recovers, its member is restored and the sweep completes.
+        self.channel.fetch_error = None
+        now_t[0] += 30.0
+        await cog.run_worker_pass()
+        self.assertFalse(get_board(self.conn, b_failing.id).needs_catchup)
+        self.assertIn(self.role_a, m_blocked.roles)
+        self.assertEqual(m_blocked.add_calls, [3001, 3001])
+        self.assertFalse(cog._rejoin_sweep_pending)
+
+    async def test_unexpected_error_during_apply_stops_retry_storm_and_propagates(self) -> None:
+        board = self._create_and_apply_board(
+            [BindingInput(0, "👍", "3001")],
+            create_key="ck_unexp_apply_01",
+        )
+        await self.cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+
+        stage_board_edit(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=1,
+            title="Roles v2",
+            description="Triggers bug",
+            bindings=[BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
+            actor="admin",
+        )
+
+        bug_calls = 0
+
+        async def _bug_in_check(_rxn, _rtype) -> None:
+            nonlocal bug_calls
+            bug_calls += 1
+            raise TypeError("internal programming error")
+
+        msg.reactions = [
+            _FakeReaction("👍", me=True),
+            _FakeReaction("🔥", normal_users=[_FakeMember(9901)], users_hook=_bug_in_check),
+        ]
+
+        # Error propagates AND marks board error + _board_error_revision instead of leaving it syncing.
+        with self.assertRaises(TypeError):
+            await self.cog.reconcile_board(board.id)
+        self.assertEqual(bug_calls, 1)
+
+        errored = get_board(self.conn, board.id)
+        assert errored is not None
+        self.assertEqual(errored.state, "error")
+        self.assertEqual(errored.warning_code, "edit_unexpected_error")
+        self.assertEqual(errored.applied_revision, 1)
+
+        # Subsequent worker passes do NOT re-claim or retry the broken edit (no 2s retry storm!).
+        await self.cog.run_worker_pass()
+        await self.cog.run_worker_pass()
+        self.assertEqual(bug_calls, 1)
+
+        # Explicit Retry after the bug clears succeeds.
+        msg.reactions[1].users_hook = None
+        request_board_retry(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=errored.revision,
+        )
+        await self.cog.reconcile_board(board.id)
+        recovered = get_board(self.conn, board.id)
+        assert recovered is not None
+        self.assertEqual(recovered.state, "active")
+        self.assertEqual(recovered.applied_revision, 2)
+
+    async def test_live_embed_length_validation_matches_renamed_custom_emoji(self) -> None:
+        # 19 long animated emojis + 1 short custom emoji so total sits at 6000 with desc <= 4096.
+        long_role = _FakeRole(1234567890123456789, "LongRole", position=4)
+        self.guild.roles.append(long_role)
+        pad_emojis = [
+            _FakeEmoji(
+                4000000000000000000 + i,
+                f"custom_emoji_name_pad_{i:02d}_abcdefg",
+                animated=True,
+            )
+            for i in range(19)
+        ]
+        target_id = 4000000000000000099
+        short_emoji = _FakeEmoji(target_id, "hi", animated=True)
+        self.guild.emojis = [*pad_emojis, short_emoji]
+        self.cog.publish_catalogs()
+
+        create_key = "k" * 64
+        title = "T" * 256
+        binding_inputs = [
+            BindingInput(i, f"<a:{e.name}:{e.id}>", str(long_role.id))
+            for i, e in enumerate(pad_emojis)
+        ] + [BindingInput(19, f"<a:hi:{target_id}>", str(long_role.id))]
+        base_staged = tuple(
+            StagedBinding(
+                position=i,
+                emoji_key=f"custom:{e.id}",
+                emoji_value=f"{e.name}:{e.id}",
+                role_id=str(long_role.id),
+            )
+            for i, e in enumerate([*pad_emojis, short_emoji])
+        )
+        base_len = compute_board_embed_length(
+            title=title,
+            description="",
+            bindings=base_staged,
+            create_key=create_key,
+            animated_emoji_ids={str(e.id) for e in [*pad_emojis, short_emoji]},
+        )
+        # Fit the 6000-char limit exactly using the catalog name ("hi").
+        desc = "D" * (6000 - base_len)
+        self.assertLessEqual(len(desc), 4096)
+        board, _ = create_board(
+            self.conn,
+            guild_id=self.guild.id,
+            channel_id=self.channel.id,
+            title=title,
+            description=desc,
+            bindings=binding_inputs,
+            create_key=create_key,
+            actor="admin",
+        )
+
+        # Rename emoji in Discord after catalog refresh to a longer name -> exceeds 6000!
+        self.guild.emojis = [
+            *pad_emojis,
+            _FakeEmoji(target_id, "much_longer_renamed_emoji_name", animated=True),
+        ]
+        built_long = build_board_embed(
+            title=title,
+            description=desc,
+            bindings=board.staged_edit.bindings,
+            guild=self.guild,
+            create_key=create_key,
+        )
+        live_len_long = compute_live_board_embed_length(
+            title=title,
+            description=desc,
+            bindings=board.staged_edit.bindings,
+            guild=self.guild,
+            create_key=create_key,
+        )
+        self.assertEqual(live_len_long, len(built_long))
+        self.assertGreater(live_len_long, 6000)
+
+        http_before = len(self.bot.http.requests)
+        await self.cog.reconcile_board(board.id)
+        # Rejected pre-dispatch with zero HTTP POSTs and no uncertain post state!
+        self.assertEqual(len(self.bot.http.requests), http_before)
+        errored = get_board(self.conn, board.id)
+        assert errored is not None
+        self.assertEqual(errored.state, "error")
+        self.assertEqual(errored.warning_code, "embed_too_long")
+        self.assertIsNone(errored.post_attempt_state)
+
+        # Rename emoji to a 2-char name ("ok") so live embed is 6000 chars again -> Retry posts cleanly!
+        self.guild.emojis = [*pad_emojis, _FakeEmoji(target_id, "ok", animated=True)]
+        built_ok = build_board_embed(
+            title=title,
+            description=desc,
+            bindings=board.staged_edit.bindings,
+            guild=self.guild,
+            create_key=create_key,
+        )
+        live_len_ok = compute_live_board_embed_length(
+            title=title,
+            description=desc,
+            bindings=board.staged_edit.bindings,
+            guild=self.guild,
+            create_key=create_key,
+        )
+        self.assertEqual(live_len_ok, len(built_ok))
+        self.assertEqual(live_len_ok, 6000)
+
+        request_board_retry(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=errored.revision,
+        )
+        await self.cog.reconcile_board(board.id)
+        posted = get_board(self.conn, board.id)
+        assert posted is not None
+        self.assertEqual(posted.state, "active")
+        self.assertIsNotNone(posted.message_id)
+        self.assertEqual(len(self.channel.messages[int(posted.message_id)].embeds[0]), 6000)
+
+        # Same live-length consistency on edit: rename longer after save -> edit rejected before message.edit!
+        self.cog.publish_catalogs()
+        edit_inputs = [
+            BindingInput(i, f"<a:{e.name}:{e.id}>", str(long_role.id))
+            for i, e in enumerate(pad_emojis)
+        ] + [BindingInput(19, f"<a:ok:{target_id}>", str(long_role.id))]
+        stage_board_edit(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=posted.revision,
+            title=title,
+            description=desc,
+            bindings=edit_inputs,
+            actor="admin",
+        )
+        self.guild.emojis = [
+            *pad_emojis,
+            _FakeEmoji(target_id, "longer_edit_rename_emoji_name", animated=True),
+        ]
+        msg = self.channel.messages[int(posted.message_id)]
+        edits_before = len(msg.edited_embeds)
+        await self.cog.reconcile_board(board.id)
+        self.assertEqual(len(msg.edited_embeds), edits_before)
+        edit_err = get_board(self.conn, board.id)
+        assert edit_err is not None
+        self.assertEqual(edit_err.state, "error")
+        self.assertEqual(edit_err.warning_code, "embed_too_long")
+
+    async def test_catchup_page_budget_splits_high_count_single_reaction_across_passes(self) -> None:
+        self.cog.catchup_page_budget = 2
+        self.cog.role_write_batch_limit = 300
+
+        board = self._create_and_apply_board(
+            [BindingInput(0, "👍", "3001")],
+            create_key="ck_page_budget_01",
+        )
+        await self.cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+
+        # 250 reactors on a single reaction -> 3 pages of 100, 100, 50.
+        reactors = [
+            _FakeMember(10001 + i, roles=[self.guild.default_role], guild=self.guild)
+            for i in range(250)
+        ]
+        for m in reactors:
+            self.guild.members[m.id] = m
+
+        rxn = _FakeReaction("👍", normal_users=reactors, me=True)
+        msg.reactions = [rxn]
+        update_board_status(self.conn, board.id, needs_catchup=True)
+
+        # Pass 1 (budget=2): fetches pages 1 and 2 (200 users) and stops mid-reaction!
+        await self.cog.run_worker_pass()
+        self.assertEqual(len(rxn.users_page_calls), 2)
+        self.assertEqual(rxn.users_page_calls[0]["limit"], 100)
+        self.assertIsNone(rxn.users_page_calls[0]["after"])
+        self.assertEqual(rxn.users_page_calls[1]["limit"], 100)
+        self.assertEqual(rxn.users_page_calls[1]["after"], 10100)
+        self.assertTrue(get_board(self.conn, board.id).needs_catchup)
+        self.assertEqual(reactors[0].add_calls, [])
+
+        # Member 10050 (already seen on page 1) removes reaction between passes -> must NOT be resurrected!
+        await self.cog.on_raw_reaction_remove(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=10050,
+                emoji_name="👍",
+            )
+        )
+
+        # Pass 2 (budget=2): fetches page 3 (50 users) and completes catch-up!
+        await self.cog.run_worker_pass()
+        self.assertEqual(len(rxn.users_page_calls), 3)
+        self.assertEqual(rxn.users_page_calls[2]["limit"], 100)
+        self.assertEqual(rxn.users_page_calls[2]["after"], 10200)
+        self.assertFalse(get_board(self.conn, board.id).needs_catchup)
+
+        # 249 reactors granted; member 10050 skipped because of mid-scan gateway remove.
+        for m in reactors:
+            if m.id == 10050:
+                self.assertEqual(m.add_calls, [])
+            else:
+                self.assertEqual(m.add_calls, [3001])
+
+        # With budget=1 on the same 250-user reaction, it takes exactly 3 passes (1 page per pass).
+        self.cog.catchup_page_budget = 1
+        rxn.users_page_calls.clear()
+        update_board_status(self.conn, board.id, needs_catchup=True)
+        await self.cog.run_worker_pass()
+        self.assertEqual(len(rxn.users_page_calls), 1)
+        self.assertTrue(get_board(self.conn, board.id).needs_catchup)
+        await self.cog.run_worker_pass()
+        self.assertEqual(len(rxn.users_page_calls), 2)
+        self.assertTrue(get_board(self.conn, board.id).needs_catchup)
+        await self.cog.run_worker_pass()
+        self.assertEqual(len(rxn.users_page_calls), 3)
+        self.assertFalse(get_board(self.conn, board.id).needs_catchup)
 
 
 if __name__ == "__main__":
