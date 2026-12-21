@@ -7,7 +7,7 @@ A single-guild Discord bot with a SQLite-backed feature registry and a small adm
 - One Discord guild, configured by `AIBOT_GUILD_ID`. Interactions from any other guild are rejected.
 - Slash commands are synced only to that guild, and any command left in the global scope is cleared on startup.
 - Features are rows in SQLite. Toggling one loads or unloads its module and re-syncs the guild command tree, without a restart.
-- The panel covers a live dashboard, feature switches, persona editing with history and restore, an audit log of every change, and settings for password rotation and session revocation.
+- The panel covers a live dashboard, feature switches, reaction-role board management, persona editing with history and restore, an audit log of every change, and settings for password rotation and session revocation.
 - The persona, tone and behaviour text lives in the database and is edited in the panel, with history and restore. It is never committed.
 - In allowed channels and threads, the bot responds to direct mentions and replies to its messages. Generated replies start off and eligible messages receive the local reply `zzz`. The **Chat** page configures the reply trigger, acknowledgement reaction, typing indicator, provider, and recent channel context. See [chat setup and behavior](docs/chat.md).
 
@@ -63,6 +63,7 @@ It listens on `127.0.0.1:8080` by default. On a fresh database the first visitor
 | `AIBOT_PANEL_PORT` | Container listening port, default `8080`. |
 | `AIBOT_PANEL_PUBLISH_PORT` | Host loopback port, default `8080`. |
 | `DEADLOCK_API_KEY` | Optional key for the Deadlock stats module. |
+| `AIBOT_REACTION_ROLES_MEMBER_INTENT` | Optional bot-only flag (`1` or `0`, default `0`) to request the privileged Server Members Intent for immediate rejoin role restoration. |
 | `AIBOT_CHAT_KEY_FILE` | Optional Fernet key file path. When unset, the panel creates `<db directory>/chat.key` on first run only when no encrypted provider key is stored, so no env or extra mount is required. By default the key and database share the data volume and should be backed up together. A separate read-only mount is still available for stronger separation. |
 | `AIBOT_CHAT_LOCAL_ORIGIN`, `AIBOT_CHAT_LOCAL_IP` | Exact HTTP origin and expected IP for one keyless local provider. Both must be set together. |
 | `AIBOT_ENV`, `AIBOT_LOG_LEVEL` | `dev`, `test` or `prod`, defaulting to `dev`; and a log level. |
