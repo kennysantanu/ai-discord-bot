@@ -367,7 +367,7 @@ class TestPanelApp(unittest.TestCase):
                 "-c",
                 (
                     "import sys; "
-                    "import aibot.__main__, aibot.panel.auth, aibot.panel.app, aibot.panel.runner; "
+                    "import aibot.__main__, aibot.panel.auth, aibot.panel.reaction_roles, aibot.panel.app, aibot.panel.runner; "
                     "assert 'discord' not in sys.modules, 'discord was imported by panel'"
                 ),
             ],
@@ -1910,6 +1910,7 @@ class TestPanelApp(unittest.TestCase):
                     [
                         "/",
                         "/features",
+                        "/reaction-roles",
                         "/channels",
                         "/persona",
                         "/characters",

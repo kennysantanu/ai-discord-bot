@@ -1403,3 +1403,169 @@
     }
   });
 })();
+
+/* Reaction roles board form: dynamic binding rows, unlocked channels, escaped preview */
+(function () {
+  "use strict";
+
+  var root = document.querySelector("[data-rr-form-root]");
+  if (!root) {
+    return;
+  }
+
+  var maxBindings = parseInt(root.getAttribute("data-max-bindings"), 10) || 20;
+  var rowsContainer = root.querySelector("[data-rr-rows]");
+  var template = root.querySelector("template[data-rr-row-template]");
+  var addBtn = root.querySelector("[data-rr-add-row]");
+  var titleEl = root.querySelector("[data-rr-title]");
+  var descEl = root.querySelector("[data-rr-description]");
+  var previewTitle = root.querySelector("[data-rr-preview-title]");
+  var previewDesc = root.querySelector("[data-rr-preview-desc]");
+  var previewList = root.querySelector("[data-rr-preview-bindings]");
+  var errorSummary = root.querySelector("[data-rr-error-summary]");
+
+  if (errorSummary && typeof errorSummary.focus === "function") {
+    errorSummary.focus();
+  }
+
+  function updateRowUnlocks(row) {
+    var sel = row.querySelector("[data-rr-role-select]");
+    var info = row.querySelector("[data-rr-role-unlocks]");
+    if (!sel || !info) {
+      return;
+    }
+    var opt = sel.options[sel.selectedIndex];
+    if (!opt || !opt.value) {
+      info.textContent = "";
+      return;
+    }
+    var unlocked = opt.getAttribute("data-unlocked") || "None";
+    if (unlocked === "None") {
+      info.textContent = "Unlocks no additional channels beyond @everyone.";
+    } else {
+      info.textContent = "Unlocks View Channel in: " + unlocked;
+    }
+  }
+
+  function updatePreview() {
+    if (previewTitle && titleEl) {
+      previewTitle.textContent = titleEl.value.trim() || "(Untitled board)";
+    }
+    if (previewDesc && descEl) {
+      previewDesc.textContent = descEl.value;
+    }
+    if (previewList && rowsContainer) {
+      previewList.textContent = "";
+      var rows = rowsContainer.querySelectorAll("[data-rr-row]");
+      for (var i = 0; i < rows.length; i += 1) {
+        var emojiEl = rows[i].querySelector("[data-rr-emoji-input]");
+        var roleSel = rows[i].querySelector("[data-rr-role-select]");
+        var emoji = emojiEl ? emojiEl.value.trim() : "";
+        var roleLabel = "";
+        if (roleSel && roleSel.selectedIndex >= 0) {
+          var opt = roleSel.options[roleSel.selectedIndex];
+          roleLabel = opt && opt.value ? opt.textContent.trim() : "";
+        }
+        if (!emoji && !roleLabel) {
+          continue;
+        }
+        var li = document.createElement("li");
+        li.textContent = (emoji || "(emoji)") + " — " + (roleLabel ? "@" + roleLabel : "(role)");
+        previewList.appendChild(li);
+      }
+    }
+  }
+
+  function updateRowControls() {
+    if (!rowsContainer) {
+      return;
+    }
+    var rows = rowsContainer.querySelectorAll("[data-rr-row]");
+    for (var i = 0; i < rows.length; i += 1) {
+      var upBtn = rows[i].querySelector("[data-rr-move-up]");
+      var downBtn = rows[i].querySelector("[data-rr-move-down]");
+      var removeBtn = rows[i].querySelector("[data-rr-remove-row]");
+      if (upBtn) {
+        upBtn.disabled = i === 0;
+      }
+      if (downBtn) {
+        downBtn.disabled = i === rows.length - 1;
+      }
+      if (removeBtn) {
+        removeBtn.disabled = rows.length <= 1;
+      }
+    }
+    if (addBtn) {
+      addBtn.disabled = rows.length >= maxBindings;
+    }
+  }
+
+  if (addBtn && rowsContainer && template) {
+    addBtn.addEventListener("click", function () {
+      var rows = rowsContainer.querySelectorAll("[data-rr-row]");
+      if (rows.length >= maxBindings) {
+        return;
+      }
+      var fragment = template.content.cloneNode(true);
+      rowsContainer.appendChild(fragment);
+      updateRowControls();
+      updatePreview();
+      var added = rowsContainer.querySelectorAll("[data-rr-row]");
+      var lastInput = added[added.length - 1].querySelector("[data-rr-emoji-input]");
+      if (lastInput) {
+        lastInput.focus();
+      }
+    });
+  }
+
+  if (rowsContainer) {
+    rowsContainer.addEventListener("click", function (event) {
+      var target = event.target;
+      var row = target && target.closest ? target.closest("[data-rr-row]") : null;
+      if (!row) {
+        return;
+      }
+      if (target.matches("[data-rr-remove-row]")) {
+        if (rowsContainer.querySelectorAll("[data-rr-row]").length > 1) {
+          row.remove();
+          updateRowControls();
+          updatePreview();
+        }
+      } else if (target.matches("[data-rr-move-up]") && row.previousElementSibling) {
+        rowsContainer.insertBefore(row, row.previousElementSibling);
+        updateRowControls();
+        updatePreview();
+      } else if (target.matches("[data-rr-move-down]") && row.nextElementSibling) {
+        rowsContainer.insertBefore(row.nextElementSibling, row);
+        updateRowControls();
+        updatePreview();
+      }
+    });
+
+    rowsContainer.addEventListener("change", function (event) {
+      var row = event.target && event.target.closest ? event.target.closest("[data-rr-row]") : null;
+      if (row) {
+        updateRowUnlocks(row);
+      }
+      updatePreview();
+    });
+
+    rowsContainer.addEventListener("input", updatePreview);
+  }
+
+  if (titleEl) {
+    titleEl.addEventListener("input", updatePreview);
+  }
+  if (descEl) {
+    descEl.addEventListener("input", updatePreview);
+  }
+
+  if (rowsContainer) {
+    var initRows = rowsContainer.querySelectorAll("[data-rr-row]");
+    for (var k = 0; k < initRows.length; k += 1) {
+      updateRowUnlocks(initRows[k]);
+    }
+  }
+  updateRowControls();
+  updatePreview();
+})();

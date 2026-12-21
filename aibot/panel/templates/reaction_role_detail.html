@@ -1,0 +1,190 @@
+{% extends "base.html" %}
+{% block title %}{{ board.title }} | Reaction roles | Bot Admin{% endblock %}
+{% block page_title %}Reaction role board{% endblock %}
+{% block content %}
+<div class="page-header rr-page-header">
+  <div class="page-header-text">
+    <h1>{{ board.title }}</h1>
+    <p class="page-subtitle muted">
+      Board #{{ board.id }} in <code>#{{ channel_name }}</code> ·
+      Desired rev {{ board.revision }} · Applied rev {{ board.applied_revision }}
+    </p>
+  </div>
+  <div class="page-header-actions">
+    <a href="/reaction-roles" class="btn btn-secondary">Back to boards</a>
+    <a href="/reaction-roles/{{ board.id }}" class="btn btn-secondary">Refresh</a>
+    {% if jump_url %}
+    <a href="{{ jump_url }}" class="btn btn-secondary" target="_blank" rel="noopener noreferrer">Open in Discord</a>
+    {% endif %}
+  </div>
+</div>
+
+{% if read_only %}
+<div class="alert alert-warn" role="status">
+  <strong>Read-only mode:</strong> The Reaction roles feature is disabled. <a href="/features">Enable it on the Features page</a> to make changes.
+</div>
+{% endif %}
+
+<div class="alert alert-{{ 'warn' if members_banner.severity == 'warning' else 'info' }}" role="status" data-rr-members-status="{{ catalog.members_intent_status }}">
+  <strong>{{ members_banner.title }}:</strong> {{ members_banner.detail }}
+</div>
+
+<section class="card rr-status-card" aria-labelledby="rr-status-heading">
+  <div class="rr-status-header">
+    <h2 id="rr-status-heading" class="card-heading">Board status</h2>
+    <span class="badge badge-{{ 'applied' if board.state == 'active' else ('failed' if board.state in ('error', 'invalid') else 'pending') }}" data-rr-board-state>{{ board.state }}</span>
+  </div>
+  <dl class="feature-meta">
+    <div class="feature-meta-item">
+      <dt>Desired</dt>
+      <dd>{{ "Enabled" if board.enabled else "Paused" }} (rev {{ board.revision }})</dd>
+    </div>
+    <div class="feature-meta-item">
+      <dt>Applied</dt>
+      <dd>rev {{ board.applied_revision }}</dd>
+    </div>
+    <div class="feature-meta-item">
+      <dt>Sync status</dt>
+      <dd>{{ sync_summary }}</dd>
+    </div>
+    <div class="feature-meta-item">
+      <dt>Message ID</dt>
+      <dd><code>{{ board.message_id or "Not posted yet" }}</code></dd>
+    </div>
+  </dl>
+
+  {% if board.warning_detail or board.warning_code %}
+  <div class="alert alert-warn" role="alert">
+    <strong>Warning ({{ board.warning_code or "warning" }}):</strong> {{ board.warning_detail or board.warning_code }}
+  </div>
+  {% endif %}
+
+  {% if board.state == "invalid" %}
+  <div class="alert alert-error" role="alert">
+    This board was invalidated because its Discord message or channel was removed. Inspect its details below, delete this board, or <a href="/reaction-roles/new">create a replacement board</a>.
+  </div>
+  {% endif %}
+
+  {% if board.has_pending_edit %}
+  <div class="alert alert-info" role="status">
+    <strong>Pending staged edit (rev {{ board.staged_edit.revision }}):</strong>
+    Live reaction handling continues against applied rev {{ board.applied_revision }} until the staged edit is promoted.
+  </div>
+  {% endif %}
+
+  {% if not read_only %}
+  <div class="rr-action-bar">
+    {% if board.enabled %}
+    <form method="post" action="/reaction-roles/{{ board.id }}/toggle" class="rr-inline-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="action" value="pause">
+      <button type="submit" class="btn btn-secondary">Pause board</button>
+    </form>
+    {% elif not board.delete_requested and board.state != "invalid" %}
+    <form method="post" action="/reaction-roles/{{ board.id }}/toggle" class="rr-inline-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="action" value="enable">
+      <input type="hidden" name="revision" value="{{ board.revision }}">
+      <button type="submit" class="btn btn-primary">Enable board</button>
+    </form>
+    {% endif %}
+
+    {% if can_retry %}
+    <form method="post" action="/reaction-roles/{{ board.id }}/retry" class="rr-inline-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="revision" value="{{ board.revision }}">
+      <button type="submit" class="btn btn-primary">Retry operation</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>
+
+<section class="card rr-applied-card" aria-labelledby="rr-applied-heading">
+  <h2 id="rr-applied-heading" class="card-heading">Applied bindings (rev {{ board.applied_revision }})</h2>
+  {% if applied_bindings %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Applied reaction role bindings">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Emoji</th>
+          <th>Role</th>
+          <th>Catch-up mode</th>
+          <th>Warnings</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in applied_bindings %}
+        {% set b = item.binding %}
+        <tr>
+          <td data-label="#">{{ b.position + 1 }}</td>
+          <td data-label="Emoji"><code>{{ b.emoji_value }}</code></td>
+          <td data-label="Role">
+            {{ item.role_name }}
+            {% if item.unlocked_summary and item.unlocked_summary != "None" %}
+            <div class="muted rr-meta-sub">Unlocks: {{ item.unlocked_summary }}</div>
+            {% endif %}
+          </td>
+          <td data-label="Catch-up mode">
+            {% if b.require_fresh_add %}
+            <span class="badge badge-pending">Fresh add required</span>
+            <p class="help rr-fresh-add-note">
+              Missed adds can never be granted by catch-up for this binding in v1. Create a <a href="/reaction-roles/new">replacement board on a new message</a> to support ordinary catch-up grants.
+            </p>
+            {% else %}
+            <span class="badge badge-applied">Ordinary catch-up</span>
+            {% endif %}
+          </td>
+          <td data-label="Warnings">
+            {% if b.warning_detail or b.warning_code %}
+            <span class="rr-warning-text">{{ b.warning_detail or b.warning_code }}</span>
+            {% else %}
+            <span class="muted">None</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No applied bindings yet (waiting for initial post promotion).</p>
+  {% endif %}
+</section>
+
+{% if not board.delete_requested and board.state != "invalid" %}
+<h2>Edit board</h2>
+{% include "_reaction_role_form.html" %}
+{% endif %}
+
+{% if not read_only %}
+<section class="card rr-danger-card" aria-labelledby="rr-delete-heading">
+  <h2 id="rr-delete-heading" class="card-heading">Delete board</h2>
+  <p>
+    Deleting this board will <strong>delete the tracked Discord message</strong> and retire all reaction sources on this board.
+    Affected members <strong>keep already-granted roles</strong> when this board held their last source, automatic rejoin restoration stops for those roles, and members can no longer self-remove those roles by reaction.
+  </p>
+  {% if board.delete_requested %}
+  <div class="alert alert-warn" role="status">
+    Deletion is staged (state: <code>{{ board.state }}</code>).
+    {% if board.state == "error" %}
+    Use <strong>Retry operation</strong> above to resume deletion.
+    {% endif %}
+  </div>
+  {% else %}
+  <form method="post" action="/reaction-roles/{{ board.id }}/delete" class="rr-delete-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="revision" value="{{ board.revision }}">
+    <label class="rr-checkbox-label">
+      <input type="checkbox" name="confirm_delete" value="1" required>
+      I understand the Discord message will be deleted and affected members will keep already-granted roles without reaction removal or rejoin restoration.
+    </label>
+    <div class="form-actions">
+      <button type="submit" class="btn btn-danger">Delete board &amp; message</button>
+    </div>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}
