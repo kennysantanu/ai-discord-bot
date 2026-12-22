@@ -24,6 +24,7 @@ from aibot.core.reaction_roles import (
     ReactionRoleValidationError,
     StagedBinding,
     acknowledge_board_toggle,
+    check_or_drop_pending_add,
     complete_board_deletion,
     compute_board_embed_length,
     count_sources_for_member_role,
@@ -745,6 +746,297 @@ class TestReactionRolesStorage(unittest.TestCase):
             )
         self.assertIn("description", ctx_edit.exception.field_errors)
         self.assertIn("6000", ctx_edit.exception.field_errors["description"])
+
+    def test_last_source_opt_out_preserves_unconfirmed_pending_removal(self) -> None:
+        board, _ = create_board(
+            self.conn,
+            guild_id=self.guild_id,
+            channel_id=self.channel_id,
+            title="Board",
+            description="Desc",
+            bindings=[BindingInput(position=0, emoji_input="🔥", role_id="3001")],
+            create_key="opt_out_rem_key_001",
+            actor="admin",
+            now=self.now,
+        )
+        assert board.staged_edit is not None
+        record_confirmed_post_message(self.conn, board.id, message_id="9101", now=self.now)
+        promote_board_bindings(
+            self.conn, board.id, 1, staged_bindings=board.staged_edit.bindings, now=self.now
+        )
+        # Remap 🔥 from 3001 to 3002 so the binding requires a fresh add.
+        staged = stage_board_edit(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild_id,
+            expected_revision=1,
+            title="Board",
+            description="Remapped",
+            bindings=[BindingInput(position=0, emoji_input="🔥", role_id="3002")],
+            actor="admin",
+            now=self.now,
+        )
+        assert staged.staged_edit is not None
+        promote_board_bindings(
+            self.conn,
+            board.id,
+            staged.revision,
+            staged_bindings=staged.staged_edit.bindings,
+            now=self.now,
+        )
+        fresh_binding = list_bindings(self.conn, board.id)[0]
+        self.assertTrue(fresh_binding.require_fresh_add)
+
+        # Unconfirmed grant converted to pending removal on pause preserves its fresh-add source.
+        add_res = record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=fresh_binding.id,
+            member_id="8101",
+            kind_bit=KIND_NORMAL,
+            member_has_role=False,
+            member_joined_at="2026-01-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+        self.assertTrue(add_res["needs_grant"])
+        pause_board(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild_id,
+            actor="admin",
+            now=self.now,
+        )
+        status = check_or_drop_pending_add(
+            self.conn,
+            guild_id=self.guild_id,
+            member_id="8101",
+            role_id="3002",
+            now=self.now,
+        )
+        self.assertEqual(status, "remove")
+        mr_mid = get_member_role(self.conn, "8101", "3002")
+        assert mr_mid is not None
+        self.assertEqual(mr_mid.ownership, "module")
+        self.assertFalse(mr_mid.confirmed)
+        self.assertEqual(mr_mid.pending_action, "remove")
+        self.assertEqual(count_sources_for_member_role(self.conn, "8101", "3002"), 1)
+
+        # Removing the last surviving source keeps the active pending removal queued.
+        rem_res = record_reaction_remove(
+            self.conn,
+            binding_id=fresh_binding.id,
+            member_id="8101",
+            kind_bit=KIND_NORMAL,
+            now=self.now,
+        )
+        self.assertTrue(rem_res["needs_remove"])
+        self.assertEqual(count_sources_for_member_role(self.conn, "8101", "3002"), 0)
+        mr_after = get_member_role(self.conn, "8101", "3002")
+        assert mr_after is not None
+        self.assertEqual(mr_after.ownership, "module")
+        self.assertFalse(mr_after.confirmed)
+        self.assertEqual(mr_after.pending_action, "remove")
+
+        # Contrast: an unconfirmed pending 'add' (not 'remove') is still cancelled and deleted.
+        record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=fresh_binding.id,
+            member_id="8102",
+            kind_bit=KIND_NORMAL,
+            member_has_role=False,
+            member_joined_at="2026-01-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+        rem_add = record_reaction_remove(
+            self.conn,
+            binding_id=fresh_binding.id,
+            member_id="8102",
+            kind_bit=KIND_NORMAL,
+            now=self.now,
+        )
+        self.assertFalse(rem_add["needs_remove"])
+        self.assertIsNone(get_member_role(self.conn, "8102", "3002"))
+
+    def test_live_add_confirms_held_unconfirmed_module_role(self) -> None:
+        board, _ = create_board(
+            self.conn,
+            guild_id=self.guild_id,
+            channel_id=self.channel_id,
+            title="Board",
+            description="Desc",
+            bindings=[
+                BindingInput(position=0, emoji_input="🔥", role_id="3001"),
+                BindingInput(position=1, emoji_input="⭐", role_id="3002"),
+            ],
+            create_key="live_confirm_key_001",
+            actor="admin",
+            now=self.now,
+        )
+        assert board.staged_edit is not None
+        record_confirmed_post_message(self.conn, board.id, message_id="9102", now=self.now)
+        promote_board_bindings(
+            self.conn, board.id, 1, staged_bindings=board.staged_edit.bindings, now=self.now
+        )
+        # Remap 🔥 -> 3002 as a fresh-add binding sharing role 3002 with ordinary ⭐ -> 3002.
+        staged = stage_board_edit(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild_id,
+            expected_revision=1,
+            title="Board",
+            description="Shared role",
+            bindings=[
+                BindingInput(position=0, emoji_input="🔥", role_id="3002"),
+                BindingInput(position=1, emoji_input="⭐", role_id="3002"),
+            ],
+            actor="admin",
+            now=self.now,
+        )
+        assert staged.staged_edit is not None
+        promote_board_bindings(
+            self.conn,
+            board.id,
+            staged.revision,
+            staged_bindings=staged.staged_edit.bindings,
+            now=self.now,
+        )
+        by_key = {b.emoji_key: b for b in list_bindings(self.conn, board.id)}
+        b_fresh = by_key["unicode:🔥"]
+        b_other = by_key["unicode:⭐"]
+        self.assertTrue(b_fresh.require_fresh_add)
+
+        # Put members 8201 and 8202 into ownership='module', confirmed=0, pending_action=None
+        # with a surviving fresh-add source on b_fresh (pause -> convert -> finalize_role_remove).
+        for mid in ("8201", "8202"):
+            record_reaction_add(
+                self.conn,
+                guild_id=self.guild_id,
+                binding_id=b_fresh.id,
+                member_id=mid,
+                kind_bit=KIND_NORMAL,
+                member_has_role=False,
+                member_joined_at=None,
+                board_eligible_for_new=True,
+                now=self.now,
+            )
+        pause_board(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild_id,
+            actor="admin",
+            now=self.now,
+        )
+        for mid in ("8201", "8202"):
+            self.assertEqual(
+                check_or_drop_pending_add(
+                    self.conn,
+                    guild_id=self.guild_id,
+                    member_id=mid,
+                    role_id="3002",
+                    now=self.now,
+                ),
+                "remove",
+            )
+            self.assertTrue(
+                finalize_role_remove(self.conn, member_id=mid, role_id="3002", now=self.now)
+            )
+            mr_pre = get_member_role(self.conn, mid, "3002")
+            assert mr_pre is not None
+            self.assertEqual(mr_pre.ownership, "module")
+            self.assertFalse(mr_pre.confirmed)
+            self.assertIsNone(mr_pre.pending_action)
+
+        # Branch 1 (existing source on b_fresh): live add with role held confirms the row.
+        res_existing = record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=b_fresh.id,
+            member_id="8201",
+            kind_bit=KIND_BURST,
+            member_has_role=True,
+            member_joined_at="2026-02-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+        self.assertEqual(res_existing["action"], "confirmed")
+        self.assertFalse(res_existing["needs_grant"])
+        mr_existing = get_member_role(self.conn, "8201", "3002")
+        assert mr_existing is not None
+        self.assertEqual(mr_existing.ownership, "module")
+        self.assertTrue(mr_existing.confirmed)
+        self.assertIsNone(mr_existing.pending_action)
+        self.assertEqual(mr_existing.joined_at, "2026-02-01T00:00:00+00:00")
+
+        # Branch 2 (new source on b_other sharing role 3002): live add with role held confirms the row.
+        res_new = record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=b_other.id,
+            member_id="8202",
+            kind_bit=KIND_NORMAL,
+            member_has_role=True,
+            member_joined_at="2026-03-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+        self.assertEqual(res_new["action"], "confirmed")
+        self.assertFalse(res_new["needs_grant"])
+        self.assertEqual(count_sources_for_member_role(self.conn, "8202", "3002"), 2)
+        mr_new = get_member_role(self.conn, "8202", "3002")
+        assert mr_new is not None
+        self.assertEqual(mr_new.ownership, "module")
+        self.assertTrue(mr_new.confirmed)
+        self.assertIsNone(mr_new.pending_action)
+        self.assertEqual(mr_new.joined_at, "2026-03-01T00:00:00+00:00")
+
+        # Guard: when pending_action is still 'add', neither branch prematurely confirms.
+        record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=b_fresh.id,
+            member_id="8203",
+            kind_bit=KIND_NORMAL,
+            member_has_role=False,
+            member_joined_at="2026-01-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+        res_pending_existing = record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=b_fresh.id,
+            member_id="8203",
+            kind_bit=KIND_BURST,
+            member_has_role=True,
+            member_joined_at="2026-01-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+        self.assertEqual(res_pending_existing["action"], "updated_kinds")
+        mr_pending = get_member_role(self.conn, "8203", "3002")
+        assert mr_pending is not None
+        self.assertFalse(mr_pending.confirmed)
+        self.assertEqual(mr_pending.pending_action, "add")
+
+        res_pending_new = record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=b_other.id,
+            member_id="8203",
+            kind_bit=KIND_NORMAL,
+            member_has_role=True,
+            member_joined_at="2026-01-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+        self.assertEqual(res_pending_new["action"], "recorded")
+        mr_pending2 = get_member_role(self.conn, "8203", "3002")
+        assert mr_pending2 is not None
+        self.assertFalse(mr_pending2.confirmed)
+        self.assertEqual(mr_pending2.pending_action, "add")
 
 
 if __name__ == "__main__":
