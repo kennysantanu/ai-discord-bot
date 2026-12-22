@@ -1057,7 +1057,7 @@ def build_board_embed_fields(
                 name, eid = parsed
                 prefix = "a" if eid in animated_set else ""
                 display = f"<{prefix}:{name}:{eid}>"
-        lines.append(f"{display} — <@&{item.role_id}>")
+        lines.append(f"{display} <@&{item.role_id}>")
 
     fields: list[dict[str, Any]] = []
     chunk: list[str] = []

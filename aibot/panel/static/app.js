@@ -1470,7 +1470,7 @@
           continue;
         }
         var li = document.createElement("li");
-        li.textContent = (emoji || "(emoji)") + " — " + (roleLabel ? "@" + roleLabel : "(role)");
+        li.textContent = (emoji || "(emoji)") + " " + (roleLabel ? "@" + roleLabel : "(role)");
         previewList.appendChild(li);
       }
     }

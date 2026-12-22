@@ -144,7 +144,7 @@
                 {% if row.role_id == r.role_id %}selected{% endif %}
                 {% if not r.eligible %}disabled{% endif %}
               >
-                {{ r.name }}{% if r.eligible and r.unlocked_channels %} (unlocks {{ r.unlocked_summary }}){% elif not r.eligible %} — ineligible{% endif %}
+                {{ r.name }}{% if r.eligible and r.unlocked_channels %} (unlocks {{ r.unlocked_summary }}){% elif not r.eligible %}, ineligible{% endif %}
               </option>
               {% endfor %}
             </select>
@@ -202,7 +202,7 @@
                 data-reason="{{ r.eligibility_reason or '' }}"
                 {% if not r.eligible %}disabled{% endif %}
               >
-                {{ r.name }}{% if r.eligible and r.unlocked_channels %} (unlocks {{ r.unlocked_summary }}){% elif not r.eligible %} — ineligible{% endif %}
+                {{ r.name }}{% if r.eligible and r.unlocked_channels %} (unlocks {{ r.unlocked_summary }}){% elif not r.eligible %}, ineligible{% endif %}
               </option>
               {% endfor %}
             </select>
@@ -226,7 +226,7 @@
           {% for row in form_values.bindings %}
           {% if row.emoji or row.role_id %}
           {% set r = roles_by_id.get(row.role_id) %}
-          <li>{{ row.emoji }} — @{{ r.name if r else row.role_id }}</li>
+          <li>{{ row.emoji }} @{{ r.name if r else row.role_id }}</li>
           {% endif %}
           {% endfor %}
         </ul>
