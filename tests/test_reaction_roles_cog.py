@@ -2660,6 +2660,486 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.role_b, m_landed.roles)
         self.assertEqual(m_landed.remove_calls, [3002, 3002])
 
+    async def test_fresh_add_unconfirmed_pending_add_survives_pause_and_grants_on_resume(self) -> None:
+        now_t = [100.0]
+        cog = ReactionRoles(self.bot, worker_interval=60.0, monotonic=lambda: now_t[0])
+        cog._gateway_connected = True
+
+        board = self._create_and_apply_board(
+            [BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
+            create_key="ck_fresh_pause_res_01",
+        )
+        await cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+
+        # Pre-existing reactor before remap must NOT be granted on catch-up after remap/resume.
+        m_old = _FakeMember(9710, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9710] = m_old
+        msg.reactions = [
+            _FakeReaction("👍", normal_users=[], me=True),
+            _FakeReaction("🔥", normal_users=[m_old], me=True),
+        ]
+
+        # Remap both emojis so both bindings permanently require a fresh add.
+        stage_board_edit(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=board.revision,
+            title="Roles",
+            description="Remapped bindings",
+            bindings=[BindingInput(0, "👍", "3002"), BindingInput(1, "🔥", "3001")],
+            actor="admin",
+        )
+        await cog.reconcile_board(board.id)
+        bindings_by_key = {b.emoji_key: b for b in list_bindings(self.conn, board.id)}
+        self.assertTrue(bindings_by_key["unicode:👍"].require_fresh_add)
+        self.assertTrue(bindings_by_key["unicode:🔥"].require_fresh_add)
+        self.assertNotIn(self.role_a, m_old.roles)
+
+        async def _fail_500(_m, _r) -> None:
+            raise _make_http_error(500, "transient")
+
+        async def _timeout_after_landing(member_obj, role_obj) -> None:
+            if not any(r.id == role_obj.id for r in member_obj.roles):
+                member_obj.roles.append(role_obj)
+            raise asyncio.TimeoutError("timed out after Discord applied role")
+
+        # 1. Accepted fresh add whose first grant fails transiently (did not land).
+        m_failed = _FakeMember(9711, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9711] = m_failed
+        m_failed.add_hook = _fail_500
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9711,
+                emoji_name="🔥",
+                member=m_failed,
+            )
+        )
+        self.assertNotIn(self.role_a, m_failed.roles)
+
+        # 2. Accepted fresh add whose first grant timed out AFTER landing on Discord.
+        m_landed = _FakeMember(9712, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9712] = m_landed
+        m_landed.add_hook = _timeout_after_landing
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9712,
+                emoji_name="👍",
+                member=m_landed,
+            )
+        )
+        self.assertIn(self.role_b, m_landed.roles)
+
+        # Pause board and drop pending adds before retry.
+        pause_board(self.conn, board_id=board.id, guild_id=self.guild.id, actor="admin")
+        m_failed.add_hook = None
+        m_landed.add_hook = None
+        now_t[0] += 30.0
+        await cog.drain_pending_role_writes()
+
+        # Both fresh-add sources survive; landed timed-out role was removed while paused.
+        self.assertNotIn(self.role_a, m_failed.roles)
+        self.assertEqual(m_failed.remove_calls, [])
+        self.assertNotIn(self.role_b, m_landed.roles)
+        self.assertEqual(m_landed.remove_calls, [3002])
+
+        mr_failed_paused = get_member_role(self.conn, "9711", "3001")
+        mr_landed_paused = get_member_role(self.conn, "9712", "3002")
+        assert mr_failed_paused is not None and mr_landed_paused is not None
+        self.assertFalse(mr_failed_paused.confirmed)
+        self.assertIsNone(mr_failed_paused.pending_action)
+        self.assertFalse(mr_landed_paused.confirmed)
+        self.assertIsNone(mr_landed_paused.pending_action)
+        self.assertEqual(
+            {(s.member_id, s.role_id) for s in list_sources_for_board(self.conn, board.id)},
+            {("9711", "3001"), ("9712", "3002")},
+        )
+
+        # Resume board while accepted reactors (and unaccepted m_old) still have reactions on message.
+        msg.reactions = [
+            _FakeReaction("👍", normal_users=[m_landed], me=True),
+            _FakeReaction("🔥", normal_users=[m_old, m_failed], me=True),
+        ]
+        enable_board(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=get_board(self.conn, board.id).revision,
+            actor="admin",
+        )
+        await cog.reconcile_board(board.id)
+
+        # Accepted fresh-add reactors receive and confirm their roles; unaccepted m_old stays ungranted.
+        self.assertIn(self.role_a, m_failed.roles)
+        self.assertIn(self.role_b, m_landed.roles)
+        self.assertNotIn(self.role_a, m_old.roles)
+        self.assertIsNone(get_member_role(self.conn, "9710", "3001"))
+
+        mr1 = get_member_role(self.conn, "9711", "3001")
+        mr2 = get_member_role(self.conn, "9712", "3002")
+        assert mr1 is not None and mr2 is not None
+        self.assertTrue(mr1.confirmed)
+        self.assertEqual(mr1.ownership, "module")
+        self.assertIsNone(mr1.pending_action)
+        self.assertTrue(mr2.confirmed)
+        self.assertEqual(mr2.ownership, "module")
+        self.assertIsNone(mr2.pending_action)
+
+        # Subsequent opt-out removes the granted role cleanly.
+        await cog.on_raw_reaction_remove(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9711,
+                emoji_name="🔥",
+            )
+        )
+        self.assertNotIn(self.role_a, m_failed.roles)
+        self.assertIsNone(get_member_role(self.conn, "9711", "3001"))
+
+    async def test_two_boards_sharing_role_resume_one_while_other_stays_paused(self) -> None:
+        now_t = [100.0]
+        cog = ReactionRoles(self.bot, worker_interval=60.0, monotonic=lambda: now_t[0])
+        cog._gateway_connected = True
+
+        # Board 1: fresh-add bindings (via remap) for role_a (3001) and role_b (3002).
+        board1 = self._create_and_apply_board(
+            [BindingInput(0, "👍", "3002"), BindingInput(1, "🔥", "3001")],
+            create_key="ck_shared_b1",
+        )
+        await cog.reconcile_board(board1.id)
+        board1 = get_board(self.conn, board1.id)
+        assert board1 is not None and board1.message_id is not None
+        msg1 = self.channel.messages[int(board1.message_id)]
+        stage_board_edit(
+            self.conn,
+            board_id=board1.id,
+            guild_id=self.guild.id,
+            expected_revision=board1.revision,
+            title="Board 1",
+            description="Fresh-add bindings",
+            bindings=[BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
+            actor="admin",
+        )
+        await cog.reconcile_board(board1.id)
+        for b in list_bindings(self.conn, board1.id):
+            self.assertTrue(b.require_fresh_add)
+
+        # Board 2: ordinary bindings sharing the same roles (3001 and 3002).
+        board2 = self._create_and_apply_board(
+            [BindingInput(0, "⭐", "3001"), BindingInput(1, "🎉", "3002")],
+            create_key="ck_shared_b2",
+        )
+        await cog.reconcile_board(board2.id)
+        board2 = get_board(self.conn, board2.id)
+        assert board2 is not None and board2.message_id is not None
+        msg2 = self.channel.messages[int(board2.message_id)]
+
+        async def _fail_500(_m, _r) -> None:
+            raise _make_http_error(500, "transient")
+
+        # m_both_a reacts on Board 1 (fresh-add) and Board 2 (ordinary) for role_a.
+        m_both_a = _FakeMember(9721, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9721] = m_both_a
+        m_both_a.add_hook = _fail_500
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg1.id,
+                user_id=9721,
+                emoji_name="👍",
+                member=m_both_a,
+            )
+        )
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg2.id,
+                user_id=9721,
+                emoji_name="⭐",
+                member=m_both_a,
+            )
+        )
+
+        # m_b1_only reacts ONLY on Board 1 (fresh-add) for role_a.
+        m_b1_only = _FakeMember(9722, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9722] = m_b1_only
+        m_b1_only.add_hook = _fail_500
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg1.id,
+                user_id=9722,
+                emoji_name="👍",
+                member=m_b1_only,
+            )
+        )
+
+        # m_both_b reacts on Board 1 (fresh-add) and Board 2 (ordinary) for role_b.
+        m_both_b = _FakeMember(9723, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9723] = m_both_b
+        m_both_b.add_hook = _fail_500
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg1.id,
+                user_id=9723,
+                emoji_name="🔥",
+                member=m_both_b,
+            )
+        )
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg2.id,
+                user_id=9723,
+                emoji_name="🎉",
+                member=m_both_b,
+            )
+        )
+
+        # Pause BOTH boards and drop pending adds.
+        pause_board(self.conn, board_id=board1.id, guild_id=self.guild.id, actor="admin")
+        pause_board(self.conn, board_id=board2.id, guild_id=self.guild.id, actor="admin")
+        m_both_a.add_hook = None
+        m_b1_only.add_hook = None
+        m_both_b.add_hook = None
+        now_t[0] += 30.0
+        await cog.drain_pending_role_writes()
+
+        # Ordinary Board 2 sources were retired; fresh-add Board 1 sources survived.
+        self.assertEqual(list_sources_for_board(self.conn, board2.id), [])
+        self.assertEqual(
+            {(s.member_id, s.role_id) for s in list_sources_for_board(self.conn, board1.id)},
+            {("9721", "3001"), ("9722", "3001"), ("9723", "3002")},
+        )
+        self.assertNotIn(self.role_a, m_both_a.roles)
+        self.assertNotIn(self.role_a, m_b1_only.roles)
+        self.assertNotIn(self.role_b, m_both_b.roles)
+
+        # Case A: Resume Board 2 (ordinary) while Board 1 (fresh-add) stays paused.
+        msg1.reactions = [
+            _FakeReaction("👍", normal_users=[m_both_a, m_b1_only], me=True),
+            _FakeReaction("🔥", normal_users=[m_both_b], me=True),
+        ]
+        msg2.reactions = [
+            _FakeReaction("⭐", normal_users=[m_both_a], me=True),
+            _FakeReaction("🎉", normal_users=[], me=True),
+        ]
+        enable_board(
+            self.conn,
+            board_id=board2.id,
+            guild_id=self.guild.id,
+            expected_revision=get_board(self.conn, board2.id).revision,
+            actor="admin",
+        )
+        await cog.reconcile_board(board2.id)
+
+        # m_both_a is granted via Board 2 catch-up; m_b1_only and m_both_b remain ungranted while Board 1 is paused.
+        self.assertIn(self.role_a, m_both_a.roles)
+        mr_both_a = get_member_role(self.conn, "9721", "3001")
+        assert mr_both_a is not None
+        self.assertTrue(mr_both_a.confirmed)
+        self.assertIsNone(mr_both_a.pending_action)
+
+        self.assertNotIn(self.role_a, m_b1_only.roles)
+        self.assertNotIn(self.role_b, m_both_b.roles)
+
+        # Case B: Now pause Board 2 again and resume Board 1 (fresh-add) while Board 2 stays paused.
+        pause_board(self.conn, board_id=board2.id, guild_id=self.guild.id, actor="admin")
+        await cog.reconcile_board(board2.id)
+        enable_board(
+            self.conn,
+            board_id=board1.id,
+            guild_id=self.guild.id,
+            expected_revision=get_board(self.conn, board1.id).revision,
+            actor="admin",
+        )
+        await cog.reconcile_board(board1.id)
+
+        # Both m_b1_only and m_both_b are granted via Board 1's preserved fresh-add sources while Board 2 stays paused.
+        self.assertIn(self.role_a, m_b1_only.roles)
+        self.assertIn(self.role_b, m_both_b.roles)
+        mr_b1_only = get_member_role(self.conn, "9722", "3001")
+        mr_both_b = get_member_role(self.conn, "9723", "3002")
+        assert mr_b1_only is not None and mr_both_b is not None
+        self.assertTrue(mr_b1_only.confirmed)
+        self.assertTrue(mr_both_b.confirmed)
+        self.assertFalse(get_board(self.conn, board2.id).enabled)
+
+    async def test_resume_before_converted_pending_removal_finishes_confirms_landed_grant(self) -> None:
+        now_t = [100.0]
+        cog = ReactionRoles(self.bot, worker_interval=60.0, monotonic=lambda: now_t[0])
+        cog._gateway_connected = True
+
+        # Board with ordinary binding 👍 -> 3001 and remapped fresh-add binding 🔥 -> 3002.
+        board = self._create_and_apply_board(
+            [BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3001")],
+            create_key="ck_res_before_rem_01",
+        )
+        await cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg = self.channel.messages[int(board.message_id)]
+        stage_board_edit(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=board.revision,
+            title="Roles",
+            description="Remap fire to role_b",
+            bindings=[BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
+            actor="admin",
+        )
+        await cog.reconcile_board(board.id)
+        by_key = {b.emoji_key: b for b in list_bindings(self.conn, board.id)}
+        self.assertFalse(by_key["unicode:👍"].require_fresh_add)
+        self.assertTrue(by_key["unicode:🔥"].require_fresh_add)
+
+        async def _timeout_after_landing(member_obj, role_obj) -> None:
+            if not any(r.id == role_obj.id for r in member_obj.roles):
+                member_obj.roles.append(role_obj)
+            raise asyncio.TimeoutError("timed out after Discord applied role")
+
+        async def _fail_500(_m, _r) -> None:
+            raise _make_http_error(500, "transient")
+
+        # Both members have unconfirmed grants that actually landed on Discord before timing out.
+        m_ord = _FakeMember(9731, roles=[self.guild.default_role], guild=self.guild)
+        m_fresh = _FakeMember(9732, roles=[self.guild.default_role], guild=self.guild)
+        self.guild.members[9731] = m_ord
+        self.guild.members[9732] = m_fresh
+        m_ord.add_hook = _timeout_after_landing
+        m_fresh.add_hook = _timeout_after_landing
+
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9731,
+                emoji_name="👍",
+                member=m_ord,
+            )
+        )
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9732,
+                emoji_name="🔥",
+                member=m_fresh,
+            )
+        )
+        self.assertIn(self.role_a, m_ord.roles)
+        self.assertIn(self.role_b, m_fresh.roles)
+
+        # Pause board; pending adds convert to pending removals, which fail transiently so they stay pending.
+        pause_board(self.conn, board_id=board.id, guild_id=self.guild.id, actor="admin")
+        m_ord.add_hook = None
+        m_fresh.add_hook = None
+        m_ord.remove_hook = _fail_500
+        m_fresh.remove_hook = _fail_500
+        now_t[0] += 30.0
+        await cog.drain_pending_role_writes()
+
+        mr_ord_mid = get_member_role(self.conn, "9731", "3001")
+        mr_fresh_mid = get_member_role(self.conn, "9732", "3002")
+        assert mr_ord_mid is not None and mr_fresh_mid is not None
+        self.assertFalse(mr_ord_mid.confirmed)
+        self.assertEqual(mr_ord_mid.pending_action, "remove")
+        self.assertFalse(mr_fresh_mid.confirmed)
+        self.assertEqual(mr_fresh_mid.pending_action, "remove")
+        # Ordinary source was retired; fresh-add source survived.
+        self.assertEqual(
+            {(s.member_id, s.role_id) for s in list_sources_for_board(self.conn, board.id)},
+            {("9732", "3002")},
+        )
+        self.assertIn(("9731", "3001"), cog._role_write_backoff)
+        self.assertIn(("9732", "3002"), cog._role_write_backoff)
+
+        # Resume BEFORE the converted pending removals finish (with hooks cleared so a stray remove would succeed).
+        m_ord.remove_hook = None
+        m_fresh.remove_hook = None
+        msg.reactions = [
+            _FakeReaction("👍", normal_users=[m_ord], me=True),
+            _FakeReaction("🔥", normal_users=[m_fresh], me=True),
+        ]
+        enable_board(
+            self.conn,
+            board_id=board.id,
+            guild_id=self.guild.id,
+            expected_revision=get_board(self.conn, board.id).revision,
+            actor="admin",
+        )
+        await cog.reconcile_board(board.id)
+
+        # Both pending removals were cancelled, both grants confirmed as module-owned, and backoff cleared.
+        self.assertIn(self.role_a, m_ord.roles)
+        self.assertIn(self.role_b, m_fresh.roles)
+        self.assertEqual(m_ord.remove_calls, [3001])
+        self.assertEqual(m_fresh.remove_calls, [3002])
+
+        mr_ord_after = get_member_role(self.conn, "9731", "3001")
+        mr_fresh_after = get_member_role(self.conn, "9732", "3002")
+        assert mr_ord_after is not None and mr_fresh_after is not None
+        self.assertTrue(mr_ord_after.confirmed)
+        self.assertEqual(mr_ord_after.ownership, "module")
+        self.assertIsNone(mr_ord_after.pending_action)
+        self.assertTrue(mr_fresh_after.confirmed)
+        self.assertEqual(mr_fresh_after.ownership, "module")
+        self.assertIsNone(mr_fresh_after.pending_action)
+        self.assertNotIn(("9731", "3001"), cog._role_write_backoff)
+        self.assertNotIn(("9732", "3002"), cog._role_write_backoff)
+
+        # Advancing past backoff and draining performs no delayed removal.
+        now_t[0] += 60.0
+        await cog.drain_pending_role_writes()
+        self.assertIn(self.role_a, m_ord.roles)
+        self.assertIn(self.role_b, m_fresh.roles)
+        self.assertEqual(m_ord.remove_calls, [3001])
+        self.assertEqual(m_fresh.remove_calls, [3002])
+
+        # Subsequent opt-out removes both confirmed roles cleanly.
+        await cog.on_raw_reaction_remove(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9731,
+                emoji_name="👍",
+            )
+        )
+        await cog.on_raw_reaction_remove(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg.id,
+                user_id=9732,
+                emoji_name="🔥",
+            )
+        )
+        self.assertNotIn(self.role_a, m_ord.roles)
+        self.assertNotIn(self.role_b, m_fresh.roles)
+        self.assertIsNone(get_member_role(self.conn, "9731", "3001"))
+        self.assertIsNone(get_member_role(self.conn, "9732", "3002"))
+
     async def test_delete_during_in_flight_post_and_post_recovery_failure_still_deletes(self) -> None:
         # 1. Delete racing an in-flight POST that fails keeps state='deleting' and deletes without manual retry.
         board1 = self._create_and_apply_board(create_key="ck_del_race_p1")

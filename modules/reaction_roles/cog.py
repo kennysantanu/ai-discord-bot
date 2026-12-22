@@ -2116,6 +2116,8 @@ class ReactionRoles(commands.Cog):
                     page_max_uid: int | None = None
                     page_obs: list[tuple[str, int]] = []
                     try:
+                        # Count each fetched page toward the pass budget; discord.py may issue
+                        # one trailing empty request after a partial page.
                         pages_used += 1
                         async for user in reaction.users(
                             limit=page_size,
@@ -2181,7 +2183,8 @@ class ReactionRoles(commands.Cog):
             progress.completed_binding_ids -= scan.invalidated_bindings
             all_touched_pairs = set(scan.touched_pairs) | completed_touched_pairs
 
-            # Resolve live guild members for newly discovered reactors on eligible ordinary bindings.
+            # Resolve live guild members for newly discovered reactors on eligible ordinary
+            # bindings and surviving unconfirmed / pending-remove sources on eligible bindings.
             candidate_member_ids: set[str] = set()
             existing_pairs_by_binding: dict[int, set[tuple[str, str]]] = {}
             for binding in bindings:
@@ -2191,15 +2194,29 @@ class ReactionRoles(commands.Cog):
                 existing_pairs_by_binding[binding.id] = {
                     (s.member_id, s.role_id) for s in sources
                 }
-                if (
-                    board.enabled
-                    and binding.id in eligible_binding_ids
-                    and not binding.require_fresh_add
-                ):
-                    existing_mids = {s.member_id for s in sources}
-                    for mid in observed_by_binding.get(binding.id, ()):
-                        if mid not in existing_mids and (binding.id, mid) not in all_touched_pairs:
-                            candidate_member_ids.add(mid)
+                if board.enabled and binding.id in eligible_binding_ids:
+                    observed_for_binding = observed_by_binding.get(binding.id, {})
+                    for src in sources:
+                        if (binding.id, src.member_id) in all_touched_pairs:
+                            continue
+                        seen_mask = observed_for_binding.get(src.member_id, 0)
+                        effective_mask = (
+                            (src.kinds & seen_mask) if binding.require_fresh_add else seen_mask
+                        )
+                        if effective_mask <= 0:
+                            continue
+                        mr = get_member_role(self.conn, src.member_id, src.role_id)
+                        if (
+                            mr is not None
+                            and mr.ownership == "module"
+                            and (not mr.confirmed or mr.pending_action == "remove")
+                        ):
+                            candidate_member_ids.add(src.member_id)
+                    if not binding.require_fresh_add:
+                        existing_mids = {s.member_id for s in sources}
+                        for mid in observed_for_binding:
+                            if mid not in existing_mids and (binding.id, mid) not in all_touched_pairs:
+                                candidate_member_ids.add(mid)
 
             live_members: dict[str, tuple[set[str], str | None]] = {}
             for mid in candidate_member_ids:
@@ -2274,6 +2291,8 @@ class ReactionRoles(commands.Cog):
         finally:
             self._active_scans.pop(board.id, None)
 
+        for member_id, role_id in outcome.get("cancelled_removals", ()):
+            self._clear_role_backoff(member_id, role_id)
         if outcome["queued_grants"] or outcome["queued_removals"]:
             await self.drain_pending_role_writes(limit=self.role_write_batch_limit)
         return not had_binding_error
