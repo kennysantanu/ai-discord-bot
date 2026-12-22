@@ -156,6 +156,8 @@ from aibot.panel.auth import (
     verify_setup_csrf,
 )
 
+from aibot.panel.reaction_roles import register_reaction_role_routes
+
 logger = get_logger("aibot.panel.http")
 
 PANEL_DIR = Path(__file__).resolve().parent
@@ -227,6 +229,37 @@ NOTICES: dict[str, tuple[str, str, str]] = {
     "feature-updated": ("success", "Feature setting saved", "/features"),
     "feature-pending": ("info", "Feature change pending.", "/features"),
     "feature-failed": ("warning", "Could not apply the feature change.", "/features"),
+    "reaction-role-created": (
+        "success",
+        "Reaction role board created and queued for posting.",
+        "/reaction-roles/",
+    ),
+    "reaction-role-duplicate": (
+        "info",
+        "This board was already created. Showing the existing board.",
+        "/reaction-roles/",
+    ),
+    "reaction-role-saved": (
+        "success",
+        "Board changes saved and queued for Discord sync.",
+        "/reaction-roles/",
+    ),
+    "reaction-role-paused": (
+        "info",
+        "Board paused. New opt-ins are stopped immediately.",
+        "/reaction-roles/",
+    ),
+    "reaction-role-enabled": (
+        "success",
+        "Board enabled. Catch-up sync queued.",
+        "/reaction-roles/",
+    ),
+    "reaction-role-retried": ("info", "Retry queued for this board.", "/reaction-roles/"),
+    "reaction-role-deleting": (
+        "info",
+        "Board deletion staged. Message removal is in progress.",
+        "/reaction-roles/",
+    ),
 }
 _SQLITE_INT64_MAX = (1 << 63) - 1
 _MAX_PANEL_ERROR_CHARS = 500
@@ -4096,5 +4129,16 @@ def create_app(
             secure=secure_cookie,
         )
         return response
+
+    register_reaction_role_routes(
+        app,
+        conn=active_conn,
+        db_lock=db_lock,
+        templates=templates,
+        template_ctx=_template_ctx,
+        check_csrf=_check_csrf,
+        clock=clock,
+        truncate_error=_truncate_panel_error,
+    )
 
     return app

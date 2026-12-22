@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% block title %}Reaction roles | Bot Admin{% endblock %}
+{% block page_title %}Reaction roles{% endblock %}
+{% block content %}
+<div class="page-header rr-page-header">
+  <div class="page-header-text">
+    <h1>Reaction roles</h1>
+    <p class="page-subtitle muted">Manage self-assignable role boards posted to Discord channels.</p>
+  </div>
+  <div class="page-header-actions">
+    <a href="/features" class="btn btn-secondary">Features</a>
+    {% if not read_only and catalog.fresh %}
+    <a href="/reaction-roles/new" class="btn btn-primary">New board</a>
+    {% else %}
+    <a href="/reaction-roles/new" class="btn btn-secondary">New board</a>
+    {% endif %}
+  </div>
+</div>
+
+{% if error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+{% if read_only %}
+<div class="alert alert-warn" role="status">
+  <strong>Read-only mode:</strong> The Reaction roles feature is currently disabled.
+  <a href="/features">Enable it on the Features page</a> to create or edit boards.
+</div>
+{% endif %}
+
+{% if not catalog.fresh %}
+<div class="alert alert-warn" role="status">
+  <strong>Bot catalog unavailable:</strong> Wait for the bot to connect and refresh roles, channels, and emoji before creating or saving boards. Pausing existing boards remains available.
+</div>
+{% endif %}
+
+<div class="alert alert-{{ 'warn' if members_banner.severity == 'warning' else 'info' }}" role="status" data-rr-members-status="{{ catalog.members_intent_status }}">
+  <strong>{{ members_banner.title }}:</strong> {{ members_banner.detail }}
+</div>
+
+<h2>Boards ({{ boards | length }})</h2>
+{% if boards %}
+<div class="table-wrap" tabindex="0" role="region" aria-label="Reaction role boards">
+  <table>
+    <thead>
+      <tr>
+        <th>Title</th>
+        <th>Channel</th>
+        <th>State</th>
+        <th>Sync status</th>
+        <th>Bindings</th>
+        <th>Warnings</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in boards %}
+      {% set b = item.board %}
+      <tr>
+        <td data-label="Title">
+          <a href="/reaction-roles/{{ b.id }}">{{ b.title }}</a>
+          {% if item.jump_url %}
+          <div class="muted rr-meta-sub"><a href="{{ item.jump_url }}" target="_blank" rel="noopener noreferrer">Open in Discord</a></div>
+          {% endif %}
+        </td>
+        <td data-label="Channel"><code>#{{ item.channel_name }}</code></td>
+        <td data-label="State">
+          <span class="badge badge-{{ 'applied' if b.state == 'active' else ('failed' if b.state in ('error', 'invalid') else 'pending') }}">{{ b.state }}</span>
+          {% if not b.enabled and b.state != 'paused' %}
+          <span class="muted">(paused)</span>
+          {% endif %}
+        </td>
+        <td data-label="Sync status">{{ item.sync_summary }}</td>
+        <td data-label="Bindings">
+          {{ item.applied_binding_count }}
+          {% if item.has_fresh_add_bindings %}
+          <span class="badge badge-pending" title="One or more bindings require a fresh reaction add">fresh-add</span>
+          {% endif %}
+        </td>
+        <td data-label="Warnings">
+          {% if b.warning_detail or b.warning_code %}
+          <span class="rr-warning-text">{{ b.warning_detail or b.warning_code }}</span>
+          {% elif item.binding_warning_count %}
+          <span class="rr-warning-text">{{ item.binding_warning_count }} binding warning(s)</span>
+          {% else %}
+          <span class="muted">None</span>
+          {% endif %}
+        </td>
+        <td data-label="Actions">
+          <a href="/reaction-roles/{{ b.id }}" class="btn btn-secondary">Manage</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty-state">
+  <p class="muted">No reaction-role boards yet.</p>
+  <p><a href="/reaction-roles/new" class="btn btn-primary">Create your first board</a></p>
+</div>
+{% endif %}
+{% endblock %}

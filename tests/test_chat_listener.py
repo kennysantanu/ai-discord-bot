@@ -1436,14 +1436,18 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         self.assert_reply(off, "zzz")
 
     async def test_aibot_permanent_listener_intents_and_cleanup(self):
+        from aibot.core.registry import REQUIRED_INTENTS
+
         bot = AIBot(self.config, self.conn, manifests=())
         try:
             self.assertTrue(bot.intents.guild_messages)
+            self.assertTrue(bot.intents.guild_reactions)
+            self.assertTrue(bot.intents.emojis_and_stickers)
             self.assertTrue(bot.intents.message_content)
             self.assertFalse(bot.intents.dm_messages)
             self.assertIsNone(bot._connection.max_messages)
             self.assertIsNone(bot._connection._messages)
-            self.assertEqual(bot.capabilities.intents, frozenset({"guilds", "message_content"}))
+            self.assertEqual(bot.capabilities.intents, REQUIRED_INTENTS)
             self.assertTrue(bot.mention_chat.message_content_enabled)
             self.assertEqual(bot.allowed_mentions.to_dict(), {"parse": []})
             bot._connection.user = SimpleNamespace(id=99)

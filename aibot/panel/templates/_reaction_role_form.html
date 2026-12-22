@@ -1,0 +1,292 @@
+<div class="rr-editor" data-rr-form-root data-max-bindings="{{ max_bindings }}">
+  {% if error %}
+  <div class="alert alert-error" role="alert">{{ error }}</div>
+  {% endif %}
+  {% if conflict_error %}
+  <div class="alert alert-error" role="alert">{{ conflict_error }}</div>
+  {% endif %}
+  {% if error_summary %}
+  <div class="alert alert-error" role="alert" tabindex="-1" data-rr-error-summary>
+    <strong>Fix the following fields:</strong>
+    <ul class="rr-error-list">
+      {% for item in error_summary %}
+      <li><a href="#{{ item.target_id }}">{{ item.label }}:</a> {{ item.message }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <form method="post" action="{{ form_action }}" class="card rr-form" data-rr-form novalidate>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {% if mode == "create" %}
+    <input type="hidden" name="create_key" value="{{ form_values.create_key }}">
+    {% else %}
+    <input type="hidden" name="revision" value="{{ form_values.revision }}">
+    {% endif %}
+
+    {% if mode == "create" %}
+    <section class="rr-step" aria-labelledby="rr-step-channel">
+      <h2 id="rr-step-channel" class="card-heading">1. Channel</h2>
+      <div class="field{% if field_errors.get('channel_id') %} field-invalid{% endif %}">
+        <label for="board-channel_id">Discord channel</label>
+        <select
+          id="board-channel_id"
+          name="channel_id"
+          {% if field_errors.get('channel_id') %}aria-invalid="true" aria-describedby="board-channel_id-error"{% endif %}
+          {% if not can_submit %}disabled{% endif %}
+        >
+          <option value="">Select a text or announcement channel</option>
+          {% for ch in channels %}
+          <option value="{{ ch.channel_id }}"{% if form_values.channel_id == ch.channel_id %} selected{% endif %}>
+            #{{ ch.name }}{% if ch.category_name %} ({{ ch.category_name }}){% endif %} [{{ ch.kind }}]
+          </option>
+          {% endfor %}
+        </select>
+        {% if field_errors.get('channel_id') %}
+        <p id="board-channel_id-error" class="field-error" role="alert">{{ field_errors.get('channel_id') }}</p>
+        {% endif %}
+        <p class="help">Only text and announcement channels visible to the bot appear here.</p>
+      </div>
+    </section>
+    {% endif %}
+
+    <section class="rr-step" aria-labelledby="rr-step-message">
+      <h2 id="rr-step-message" class="card-heading">{{ "2. Message" if mode == "create" else "Message" }}</h2>
+      <div class="field{% if field_errors.get('title') %} field-invalid{% endif %}">
+        <label for="board-title">Title</label>
+        <input
+          id="board-title"
+          name="title"
+          type="text"
+          maxlength="{{ max_title_length }}"
+          value="{{ form_values.title }}"
+          required
+          data-rr-title
+          {% if field_errors.get('title') %}aria-invalid="true" aria-describedby="board-title-error"{% endif %}
+          {% if not can_submit %}readonly{% endif %}
+        >
+        {% if field_errors.get('title') %}
+        <p id="board-title-error" class="field-error" role="alert">{{ field_errors.get('title') }}</p>
+        {% endif %}
+        <p class="help">1–{{ max_title_length }} characters.</p>
+      </div>
+
+      <div class="field{% if field_errors.get('description') %} field-invalid{% endif %}">
+        <label for="board-description">Description</label>
+        <textarea
+          id="board-description"
+          name="description"
+          rows="4"
+          maxlength="{{ max_description_length }}"
+          required
+          data-rr-description
+          {% if field_errors.get('description') %}aria-invalid="true" aria-describedby="board-description-error"{% endif %}
+          {% if not can_submit %}readonly{% endif %}
+        >{{ form_values.description }}</textarea>
+        {% if field_errors.get('description') %}
+        <p id="board-description-error" class="field-error" role="alert">{{ field_errors.get('description') }}</p>
+        {% endif %}
+        <p class="help">1–{{ max_description_length }} characters. Displayed in the Discord embed.</p>
+      </div>
+    </section>
+
+    <section class="rr-step" id="board-bindings" aria-labelledby="rr-step-bindings">
+      <div class="rr-section-header">
+        <h2 id="rr-step-bindings" class="card-heading">{{ "3. Bindings (1–20)" if mode == "create" else "Bindings (1–20)" }}</h2>
+        {% if can_submit %}
+        <button type="button" class="btn btn-secondary" data-rr-add-row>Add binding</button>
+        {% endif %}
+      </div>
+      {% if field_errors.get('bindings') %}
+      <p class="field-error" role="alert">{{ field_errors.get('bindings') }}</p>
+      {% endif %}
+
+      <div class="rr-binding-rows" data-rr-rows>
+        {% for row in form_values.bindings %}
+        {% set row_idx = loop.index0 %}
+        {% set emoji_err = field_errors.get('bindings.' ~ row_idx ~ '.emoji') %}
+        {% set role_err = field_errors.get('bindings.' ~ row_idx ~ '.role_id') %}
+        {% set pos_err = field_errors.get('bindings.' ~ row_idx ~ '.position') %}
+        <div class="rr-binding-row" data-rr-row>
+          <div class="rr-binding-field{% if emoji_err %} field-invalid{% endif %}">
+            <label for="board-bindings-{{ row_idx }}-emoji">Emoji</label>
+            <input
+              id="board-bindings-{{ row_idx }}-emoji"
+              name="binding_emoji"
+              type="text"
+              value="{{ row.emoji }}"
+              placeholder="👍 or <:name:id>"
+              list="rr-custom-emojis"
+              data-rr-emoji-input
+              {% if emoji_err %}aria-invalid="true"{% endif %}
+              {% if not can_submit %}readonly{% endif %}
+            >
+            {% if emoji_err %}
+            <p class="field-error" role="alert">{{ emoji_err }}</p>
+            {% endif %}
+          </div>
+          <div class="rr-binding-field{% if role_err %} field-invalid{% endif %}">
+            <label for="board-bindings-{{ row_idx }}-role_id">Role</label>
+            <select
+              id="board-bindings-{{ row_idx }}-role_id"
+              name="binding_role_id"
+              data-rr-role-select
+              {% if role_err %}aria-invalid="true"{% endif %}
+              {% if not can_submit %}disabled{% endif %}
+            >
+              <option value="">Select an eligible role</option>
+              {% for r in roles %}
+              <option
+                value="{{ r.role_id }}"
+                data-unlocked="{{ r.unlocked_summary }}"
+                data-eligible="{{ '1' if r.eligible else '0' }}"
+                data-reason="{{ r.eligibility_reason or '' }}"
+                {% if row.role_id == r.role_id %}selected{% endif %}
+                {% if not r.eligible %}disabled{% endif %}
+              >
+                {{ r.name }}{% if r.eligible and r.unlocked_channels %} (unlocks {{ r.unlocked_summary }}){% elif not r.eligible %}, ineligible{% endif %}
+              </option>
+              {% endfor %}
+            </select>
+            {% if role_err %}
+            <p class="field-error" role="alert">{{ role_err }}</p>
+            {% endif %}
+            <p class="help rr-role-unlocks" data-rr-role-unlocks>
+              {% set sel_role = roles_by_id.get(row.role_id) %}
+              {% if sel_role %}
+                {% if sel_role.unlocked_channels %}
+                Unlocks View Channel in: {{ sel_role.unlocked_summary }}
+                {% else %}
+                Unlocks no additional channels beyond @everyone.
+                {% endif %}
+              {% endif %}
+            </p>
+          </div>
+          {% if can_submit %}
+          <div class="rr-binding-controls">
+            <button type="button" class="btn btn-secondary" data-rr-move-up aria-label="Move binding up">↑</button>
+            <button type="button" class="btn btn-secondary" data-rr-move-down aria-label="Move binding down">↓</button>
+            <button type="button" class="btn btn-secondary" data-rr-remove-row aria-label="Remove binding">Remove</button>
+          </div>
+          {% endif %}
+          {% if pos_err %}
+          <p class="field-error" role="alert">{{ pos_err }}</p>
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+
+      <datalist id="rr-custom-emojis">
+        {% for e in emojis %}
+        {% if e.available and e.usable %}
+        <option value="{{ e.token }}">{{ e.name }}</option>
+        {% endif %}
+        {% endfor %}
+      </datalist>
+
+      <template data-rr-row-template>
+        <div class="rr-binding-row" data-rr-row>
+          <div class="rr-binding-field">
+            <label>Emoji</label>
+            <input name="binding_emoji" type="text" placeholder="👍 or <:name:id>" list="rr-custom-emojis" data-rr-emoji-input>
+          </div>
+          <div class="rr-binding-field">
+            <label>Role</label>
+            <select name="binding_role_id" data-rr-role-select>
+              <option value="">Select an eligible role</option>
+              {% for r in roles %}
+              <option
+                value="{{ r.role_id }}"
+                data-unlocked="{{ r.unlocked_summary }}"
+                data-eligible="{{ '1' if r.eligible else '0' }}"
+                data-reason="{{ r.eligibility_reason or '' }}"
+                {% if not r.eligible %}disabled{% endif %}
+              >
+                {{ r.name }}{% if r.eligible and r.unlocked_channels %} (unlocks {{ r.unlocked_summary }}){% elif not r.eligible %}, ineligible{% endif %}
+              </option>
+              {% endfor %}
+            </select>
+            <p class="help rr-role-unlocks" data-rr-role-unlocks></p>
+          </div>
+          <div class="rr-binding-controls">
+            <button type="button" class="btn btn-secondary" data-rr-move-up aria-label="Move binding up">↑</button>
+            <button type="button" class="btn btn-secondary" data-rr-move-down aria-label="Move binding down">↓</button>
+            <button type="button" class="btn btn-secondary" data-rr-remove-row aria-label="Remove binding">Remove</button>
+          </div>
+        </div>
+      </template>
+    </section>
+
+    <section class="rr-step" aria-labelledby="rr-step-preview">
+      <h2 id="rr-step-preview" class="card-heading">{{ "4. Review & Preview" if mode == "create" else "Preview" }}</h2>
+      <div class="rr-preview-box" data-rr-preview>
+        <div class="rr-preview-title" data-rr-preview-title>{{ form_values.title or "(Untitled board)" }}</div>
+        <div class="rr-preview-desc" data-rr-preview-desc>{{ form_values.description or "" }}</div>
+        <ul class="rr-preview-bindings" data-rr-preview-bindings>
+          {% for row in form_values.bindings %}
+          {% if row.emoji or row.role_id %}
+          {% set r = roles_by_id.get(row.role_id) %}
+          <li>{{ row.emoji }} @{{ r.name if r else row.role_id }}</li>
+          {% endif %}
+          {% endfor %}
+        </ul>
+      </div>
+    </section>
+
+    {% if mode == "edit" %}
+    <div class="alert alert-info rr-disclosure" role="note">
+      <strong>Binding change behavior:</strong>
+      <ul class="rr-disclosure-list">
+        <li>If an unbind or remap retires a member's last reaction source for a role, affected members keep already-granted roles and can no longer self-remove those roles by reaction (and automatic rejoin restoration ends for that assignment).</li>
+        <li>Remaps and bindings added by Save whose reaction groups already have non-bot reactions at promotion require a fresh reaction add after promotion. Missed adds can never be granted by catch-up for that binding in v1; to regain ordinary catch-up grants, publish a replacement board on a new message.</li>
+      </ul>
+    </div>
+    {% endif %}
+
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary" {% if not can_submit %}disabled{% endif %}>
+        {{ "Create & post board" if mode == "create" else "Save changes" }}
+      </button>
+      <a href="/reaction-roles" class="btn btn-secondary">Cancel</a>
+    </div>
+  </form>
+
+  {% if roles %}
+  <details class="card rr-eligibility-details">
+    <summary>Role eligibility &amp; unlocked channels ({{ roles | length }})</summary>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Role eligibility details">
+      <table>
+        <thead>
+          <tr>
+            <th>Role</th>
+            <th>Eligibility</th>
+            <th>Channels unlocked (View Channel)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in roles %}
+          <tr>
+            <td data-label="Role">{{ r.name }}</td>
+            <td data-label="Eligibility">
+              {% if r.eligible %}
+              <span class="badge badge-applied">Eligible</span>
+              {% else %}
+              <span class="badge badge-failed">Ineligible</span>
+              <span class="muted">{{ r.eligibility_reason }}</span>
+              {% endif %}
+            </td>
+            <td data-label="Channels unlocked">
+              {% if r.unlocked_channels %}
+              {{ r.unlocked_summary }}
+              {% else %}
+              <span class="muted">None beyond @everyone</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% endif %}
+</div>

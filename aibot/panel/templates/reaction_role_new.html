@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}New reaction role board | Bot Admin{% endblock %}
+{% block page_title %}New reaction role board{% endblock %}
+{% block content %}
+<div class="page-header rr-page-header">
+  <div class="page-header-text">
+    <h1>New reaction role board</h1>
+    <p class="page-subtitle muted">Configure the channel, message text, and ordered emoji-to-role bindings, then review before posting.</p>
+  </div>
+  <div class="page-header-actions">
+    <a href="/reaction-roles" class="btn btn-secondary">Back to boards</a>
+  </div>
+</div>
+
+{% if read_only %}
+<div class="alert alert-warn" role="status">
+  <strong>Read-only mode:</strong> The Reaction roles feature is disabled. <a href="/features">Enable it on the Features page</a> before posting a board.
+</div>
+{% endif %}
+
+{% if not catalog.fresh %}
+<div class="alert alert-warn" role="status">
+  <strong>Bot catalog unavailable:</strong> Posting is blocked until the bot is connected with a fresh guild catalog.
+</div>
+{% endif %}
+
+{% include "_reaction_role_form.html" %}
+{% endblock %}

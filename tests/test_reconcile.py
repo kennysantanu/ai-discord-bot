@@ -389,16 +389,77 @@ class TestReconcile(unittest.IsolatedAsyncioTestCase):
     def test_default_capabilities_detects_deadlock_extension(self) -> None:
         caps = default_capabilities(self.bot.config, MANIFESTS)
         self.assertFalse(caps.has_llm)
-        self.assertEqual(caps.intents, frozenset({"guilds", "message_content"}))
+        self.assertEqual(
+            caps.intents,
+            frozenset(
+                {
+                    "guilds",
+                    "guild_messages",
+                    "guild_reactions",
+                    "emojis_and_stickers",
+                    "message_content",
+                }
+            ),
+        )
         self.assertIn("modules.deadlock.cog", caps.available_extensions)
+        self.assertIn("modules.reaction_roles.cog", caps.available_extensions)
 
         degraded = default_capabilities(
             self.bot.config,
             MANIFESTS,
-            intents=frozenset({"guilds"}),
+            intents=frozenset({"guilds", "guild_messages", "guild_reactions", "emojis_and_stickers"}),
         )
-        self.assertEqual(degraded.intents, frozenset({"guilds"}))
         self.assertNotIn("message_content", degraded.intents)
+        self.assertIn("guild_reactions", degraded.intents)
+
+    async def test_listener_only_extension_skips_command_sync_while_command_module_syncs(self) -> None:
+        listener_manifest = FeatureManifest(
+            key="reaction_roles",
+            name="Reaction roles",
+            description="Listener only",
+            extension="modules.reaction_roles.cog",
+            commands=(),
+            requires_intents=("guild_reactions", "guild_messages"),
+            default_enabled=False,
+        )
+        cmd_manifest = FeatureManifest(
+            key="deadlock",
+            name="Deadlock",
+            description="Command bearing",
+            extension="modules.deadlock.cog",
+            commands=("dl",),
+            default_enabled=False,
+        )
+        manifests = (cmd_manifest, listener_manifest)
+        conn = _open_memory_db()
+        self.addCleanup(conn.close)
+        seed_features(conn, manifests)
+        caps = Capabilities(
+            has_llm=False,
+            intents=frozenset({"guilds", "guild_messages", "guild_reactions", "emojis_and_stickers"}),
+            available_extensions=frozenset({"modules.reaction_roles.cog", "modules.deadlock.cog"}),
+        )
+        bot = _FakeBot(guild_id=777)
+
+        # Enable listener-only module: loads extension without guild command sync.
+        set_desired(conn, "reaction_roles", True, actor="panel", manifests=manifests)
+        res_enable = await reconcile_once(bot, conn, manifests, caps)
+        self.assertEqual(res_enable, ReconcileResult(applied=("reaction_roles",), failed=()))
+        self.assertEqual(bot.load_calls, ["modules.reaction_roles.cog"])
+        self.assertEqual(bot.tree.sync_calls, [])
+
+        # Disable listener-only module: unloads extension without guild command sync.
+        set_desired(conn, "reaction_roles", False, actor="panel", manifests=manifests)
+        res_disable = await reconcile_once(bot, conn, manifests, caps)
+        self.assertEqual(res_disable, ReconcileResult(applied=("reaction_roles",), failed=()))
+        self.assertEqual(bot.unload_calls, ["modules.reaction_roles.cog"])
+        self.assertEqual(bot.tree.sync_calls, [])
+
+        # Enable command-bearing module: loads extension AND syncs guild commands.
+        set_desired(conn, "deadlock", True, actor="panel", manifests=manifests)
+        res_dl = await reconcile_once(bot, conn, manifests, caps)
+        self.assertEqual(res_dl, ReconcileResult(applied=("deadlock",), failed=()))
+        self.assertEqual(bot.tree.sync_calls, [777])
 
     async def test_restart_loads_applied_extension_and_syncs_once(self) -> None:
         # First process reconciles alpha so DB holds status='applied' and applied_revision == revision.

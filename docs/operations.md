@@ -52,9 +52,10 @@ and forum posts inherit access from their parent channel, and blocked slash
 commands reply ephemerally to the invoker with no channel-visible output.
 
 The bot publishes visible channels from its gateway cache on ready and on each
-heartbeat tick so the panel stays token-free. During an upgrade, the panel
-returns `503` on `/healthz` until the bot has started and applied pending
-migrations, including `005_channels.sql` through `011_chat_tools.sql`.
+heartbeat tick so the panel stays token-free. Panel startup applies pending
+migrations automatically, and `/healthz` checks database availability and schema
+compatibility independently of bot readiness, returning `503` if the database is
+behind or ahead of the packaged migrations.
 
 ## Chat
 
@@ -70,8 +71,9 @@ needs the same readable key file.
 
 Back up SQLite before migration 006. An older image cannot use a version 6
 database. [Rollback requires the pre-006 backup](chat.md#back-up-and-roll-back-migration-006).
-Only the bot or an explicit migration command applies migrations. The panel
-returns `503` on chat reads and saves until 006 has been applied.
+Both the bot and panel startup entry points (as well as `python -m aibot migrate`)
+apply pending migrations on startup. The panel returns `503` on `/healthz` when
+the database schema does not match the packaged migrations.
 
 Invalid or half-set `AIBOT_CHAT_LOCAL_ORIGIN` and `AIBOT_CHAT_LOCAL_IP` values stop
 services and config-loading CLI commands, even while chat is off. A missing or
@@ -129,6 +131,56 @@ Enable chat tools globally** off in the panel. For a full application rollback
 after migration `011_chat_tools.sql`, retain byte-identical
 `aibot/migrations/011_chat_tools.sql` in both rebuilt images; see
 [chat rollback](chat.md#upgrade-and-roll-back-migration-011).
+
+## Reaction roles
+
+Reaction roles is seeded as `disabled` by default. Enable it from **Features**
+in the admin panel and manage boards at `/reaction-roles`.
+
+### Migration 017
+
+`aibot/migrations/017_reaction_roles.sql` adds the `reaction_role_boards`,
+`reaction_role_bindings`, `reaction_role_member_roles`, `reaction_role_sources`,
+`guild_roles`, and `guild_emojis` tables, and adds catalog freshness and Members
+intent status columns to `bot_status`.
+
+Before upgrading, take a consistent pre-017 SQLite backup and retain its
+matching chat key file where applicable. Deploy the bot and panel together with
+the same migration file. After startup, confirm `GET /healthz` returns `200`,
+verify schema version `17` with no foreign-key violations (`PRAGMA foreign_key_check`),
+and confirm `reaction_roles` is seeded `disabled` before enabling it.
+
+### Server Members Intent and fallback
+
+Immediate role restoration on `on_member_join` is opt-in via the bot-only
+environment variable `AIBOT_REACTION_ROLES_MEMBER_INTENT=1` (off by default).
+To use it, enable **Server Members Intent** under **Bot → Privileged Gateway Intents**
+in the Discord Developer Portal, obtain Discord approval if required, and restart
+the bot.
+
+When `AIBOT_REACTION_ROLES_MEMBER_INTENT=1` is set and Discord rejects privileged
+intents at Gateway Identify (`4014`), the bot retries up to three attempts:
+both privileged intents, then Message Content alone, then neither. When the
+option is off, it tries Message Content and then neither. When Members intent is
+off or dropped during fallback, the panel displays **Rejoin restore delayed** and
+normal reaction handling continues; eligible rejoin restorations run on the next
+READY or enable sweep.
+
+### Rollback
+
+For operational rollback, disable `reaction_roles` in the panel and verify its
+status is `disabled` with `revision = applied_revision`. Disabling stops the
+module while preserving boards, Discord messages, reactions, roles, and
+assignments.
+
+Migration `017_reaction_roles.sql` is forward-only. To roll back application
+code against an already-migrated database, include the byte-identical
+`017_reaction_roles.sql` under the same filename in both rollback images because
+the migrator rejects databases ahead of packaged migrations and checks filenames
+and SHA-256 checksums. Running an untouched pre-017 image requires restoring the
+pre-017 SQLite backup and its matching chat key, while accounting separately for
+writes after the backup and for Discord messages and role changes that a
+database restore cannot undo.
 
 ## Panel password
 

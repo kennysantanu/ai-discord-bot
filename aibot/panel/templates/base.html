@@ -42,6 +42,7 @@
     <nav class="sidebar-nav" aria-label="Primary">
       <a href="/" class="nav-link"{% if current_path == "/" %} aria-current="page"{% endif %}>Dashboard</a>
       <a href="/features" class="nav-link"{% if current_path == "/features" or current_path.startswith("/features/") %} aria-current="page"{% endif %}>Features</a>
+      <a href="/reaction-roles" class="nav-link"{% if current_path == "/reaction-roles" or current_path.startswith("/reaction-roles/") %} aria-current="page"{% endif %}>Reaction roles</a>
       <a href="/channels" class="nav-link"{% if current_path == "/channels" or current_path.startswith("/channels/") %} aria-current="page"{% endif %}>Channels</a>
       <a href="/persona" class="nav-link"{% if current_path == "/persona" or current_path.startswith("/persona/") %} aria-current="page"{% endif %}>Persona</a>
       <a href="/characters" class="nav-link"{% if current_path == "/characters" or current_path.startswith("/characters/") %} aria-current="page"{% endif %}>Characters</a>

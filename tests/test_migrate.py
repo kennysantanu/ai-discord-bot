@@ -76,6 +76,12 @@ class TestMigrate(unittest.TestCase):
                 "character_cards",
                 "channel_chat_overrides",
                 "channel_chat_tools",
+                "reaction_role_boards",
+                "reaction_role_bindings",
+                "reaction_role_member_roles",
+                "reaction_role_sources",
+                "guild_roles",
+                "guild_emojis",
             },
         )
 
@@ -556,6 +562,7 @@ class TestMigrate(unittest.TestCase):
 
     def test_migration_016_fresh_install_and_upgrade_preserve_settings(self) -> None:
         prior = self._copy_migrations_up_to(self.tmp / "before_chat_behavior", 15)
+        up_to_16 = self._copy_migrations_up_to(self.tmp / "up_to_chat_behavior", 16)
         self.assertEqual(migrate(self.conn, prior), list(range(1, 16)))
         self.conn.execute(
             "UPDATE chat_settings SET revision = 7, enabled = 1, fallback_reply = 'saved', "
@@ -563,12 +570,12 @@ class TestMigrate(unittest.TestCase):
             "context_messages = 3, privacy_phone = 0 WHERE id = 1"
         )
         before = dict(self.conn.execute("SELECT * FROM chat_settings WHERE id = 1").fetchone())
-        self.assertEqual(migrate(self.conn), [16])
+        self.assertEqual(migrate(self.conn, up_to_16), [16])
         self.assertEqual(current_version(self.conn), 16)
 
         fresh = connect(self.tmp / "fresh_chat_behavior.db")
         self.addCleanup(fresh.close)
-        self.assertEqual(migrate(fresh), list(range(1, 17)))
+        self.assertEqual(migrate(fresh, up_to_16), list(range(1, 17)))
         defaults = {
             "reply_trigger_enabled": 1,
             "ack_reaction_enabled": 1,
@@ -576,7 +583,7 @@ class TestMigrate(unittest.TestCase):
             "ack_emoji": "👀",
         }
         for conn in (self.conn, fresh):
-            self.assertEqual(migrate(conn), [])
+            self.assertEqual(migrate(conn, up_to_16), [])
             row = dict(conn.execute("SELECT * FROM chat_settings WHERE id = 1").fetchone())
             self.assertEqual({name: row[name] for name in defaults}, defaults)
             if conn is self.conn:
@@ -586,6 +593,104 @@ class TestMigrate(unittest.TestCase):
                 for value in invalid:
                     with self.subTest(field=name, value=value), self.assertRaises(sqlite3.IntegrityError):
                         conn.execute(f"UPDATE chat_settings SET {name} = ? WHERE id = 1", (value,))
+
+    def test_migration_017_fresh_upgrade_from_016_rerun_and_fk_integrity(self) -> None:
+        up_to_16 = self._copy_migrations_up_to(self.tmp / "before_reaction_roles", 16)
+        self.assertEqual(migrate(self.conn, up_to_16), list(range(1, 17)))
+        self.conn.execute(
+            "INSERT INTO bot_status (id, started_at, last_beat_at, guild_id, command_count, "
+            "version, gateway_connected, last_reconcile_at) "
+            "VALUES (1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:01:00+00:00', '100', 2, '1.0.0', 1, NULL)"
+        )
+        self.conn.execute(
+            "INSERT INTO guild_channels (guild_id, channel_id, name, kind, category_id, category_name, updated_at) "
+            "VALUES ('100', '200', 'roles', 'text', NULL, NULL, '2026-01-01T00:00:00+00:00')"
+        )
+        before_status = dict(self.conn.execute("SELECT * FROM bot_status WHERE id = 1").fetchone())
+
+        latest = latest_migration_version()
+        self.assertEqual(latest, 17)
+        self.assertEqual(migrate(self.conn), [17])
+        self.assertEqual(current_version(self.conn), 17)
+        self.assertEqual(migrate(self.conn), [])
+
+        after_status = dict(self.conn.execute("SELECT * FROM bot_status WHERE id = 1").fetchone())
+        for key, value in before_status.items():
+            self.assertEqual(after_status[key], value)
+        self.assertIsNone(after_status["reaction_roles_catalog_updated_at"])
+        self.assertEqual(after_status["reaction_roles_catalog_ready"], 0)
+        self.assertEqual(after_status["members_intent_status"], "off")
+
+        ch_row = self.conn.execute(
+            "SELECT name FROM guild_channels WHERE guild_id = '100' AND channel_id = '200'"
+        ).fetchone()
+        self.assertEqual(ch_row["name"], "roles")
+
+        fresh = connect(self.tmp / "fresh_reaction_roles.db")
+        self.addCleanup(fresh.close)
+        self.assertEqual(migrate(fresh), list(range(1, 18)))
+        self.assertEqual(migrate(fresh), [])
+
+        for conn in (self.conn, fresh):
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            for required in (
+                "reaction_role_boards",
+                "reaction_role_bindings",
+                "reaction_role_member_roles",
+                "reaction_role_sources",
+                "guild_roles",
+                "guild_emojis",
+            ):
+                self.assertIn(required, tables)
+
+            # Verify FK cascade cleanup from board -> binding -> source and member_role -> source.
+            conn.execute(
+                "INSERT INTO reaction_role_boards "
+                "(guild_id, channel_id, message_id, title, description, create_key, created_at, updated_at) "
+                "VALUES ('100', '200', '300', 'Roles', 'Pick a role', 'ck_fk_test_1', "
+                "'2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')"
+            )
+            board_id = conn.execute(
+                "SELECT id FROM reaction_role_boards WHERE create_key = 'ck_fk_test_1'"
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO reaction_role_bindings "
+                "(board_id, position, emoji_key, emoji_value, role_id, updated_at) "
+                "VALUES (?, 0, 'unicode:👍', '👍', '500', '2026-01-01T00:00:00+00:00')",
+                (board_id,),
+            )
+            binding_id = conn.execute(
+                "SELECT id FROM reaction_role_bindings WHERE board_id = ?", (board_id,)
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO reaction_role_member_roles "
+                "(guild_id, member_id, role_id, ownership, confirmed, updated_at) "
+                "VALUES ('100', '900', '500', 'module', 1, '2026-01-01T00:00:00+00:00')"
+            )
+            conn.execute(
+                "INSERT INTO reaction_role_sources "
+                "(binding_id, member_id, role_id, kinds, created_at, last_seen_at) "
+                "VALUES (?, '900', '500', 1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                (binding_id,),
+            )
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            conn.execute("DELETE FROM reaction_role_boards WHERE id = ?", (board_id,))
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM reaction_role_bindings WHERE board_id = ?", (board_id,)).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM reaction_role_sources WHERE binding_id = ?", (binding_id,)).fetchone()[0],
+                0,
+            )
+            conn.execute("DELETE FROM reaction_role_member_roles WHERE member_id = '900'")
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_migration_010_fresh_and_upgrade_009_null_and_numeric_defaults(self) -> None:
         from datetime import datetime

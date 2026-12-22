@@ -84,6 +84,11 @@
         <span class="feature-reason-label">Reason:</span>
         <span data-feature-reason-text>{{ f.reason or "" }}</span>
       </div>
+      {% if f.key == "reaction_roles" %}
+      <div class="feature-extra-links">
+        <a href="/reaction-roles" class="btn btn-secondary">Manage reaction role boards</a>
+      </div>
+      {% endif %}
       <div class="alert alert-error feature-error" data-feature-error role="alert" aria-live="assertive"></div>
     </div>
   </article>
