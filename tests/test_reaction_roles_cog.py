@@ -3090,9 +3090,11 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         )
         await cog.reconcile_board(board.id)
 
-        # Both pending removals were cancelled, both grants confirmed as module-owned, and backoff cleared.
+        # Both pending removals were cancelled, both grants confirmed as module-owned without extra add API calls, and backoff cleared.
         self.assertIn(self.role_a, m_ord.roles)
         self.assertIn(self.role_b, m_fresh.roles)
+        self.assertEqual(m_ord.add_calls, [3001])
+        self.assertEqual(m_fresh.add_calls, [3002])
         self.assertEqual(m_ord.remove_calls, [3001])
         self.assertEqual(m_fresh.remove_calls, [3002])
 
@@ -3139,6 +3141,229 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.role_b, m_fresh.roles)
         self.assertIsNone(get_member_role(self.conn, "9731", "3001"))
         self.assertIsNone(get_member_role(self.conn, "9732", "3002"))
+
+    async def test_catchup_does_not_confirm_role_removed_between_member_fetch_and_lock(self) -> None:
+        now_t = [100.0]
+        cog = ReactionRoles(self.bot, worker_interval=60.0, monotonic=lambda: now_t[0])
+        cog._gateway_connected = True
+
+        # Board 1 has ordinary 👍 -> 3001 and remapped fresh-add 🔥 -> 3002.
+        board1 = self._create_and_apply_board(
+            [BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3001")],
+            create_key="ck_stale_snap_b1",
+        )
+        await cog.reconcile_board(board1.id)
+        board1 = get_board(self.conn, board1.id)
+        assert board1 is not None and board1.message_id is not None
+        msg1 = self.channel.messages[int(board1.message_id)]
+        stage_board_edit(
+            self.conn,
+            board_id=board1.id,
+            guild_id=self.guild.id,
+            expected_revision=board1.revision,
+            title="Roles",
+            description="Remap fire to role_b",
+            bindings=[BindingInput(0, "👍", "3001"), BindingInput(1, "🔥", "3002")],
+            actor="admin",
+        )
+        await cog.reconcile_board(board1.id)
+
+        # Board 2 has a remapped fresh-add binding ⭐ -> 3001 sharing role_a with Board 1.
+        board2 = self._create_and_apply_board(
+            [BindingInput(0, "⭐", "3002")],
+            create_key="ck_stale_snap_b2",
+        )
+        await cog.reconcile_board(board2.id)
+        board2 = get_board(self.conn, board2.id)
+        assert board2 is not None and board2.message_id is not None
+        msg2 = self.channel.messages[int(board2.message_id)]
+        stage_board_edit(
+            self.conn,
+            board_id=board2.id,
+            guild_id=self.guild.id,
+            expected_revision=board2.revision,
+            title="Roles 2",
+            description="Remap star to role_a",
+            bindings=[BindingInput(0, "⭐", "3001")],
+            actor="admin",
+        )
+        await cog.reconcile_board(board2.id)
+
+        async def _timeout_after_landing(member_obj, role_obj) -> None:
+            if not any(r.id == role_obj.id for r in member_obj.roles):
+                member_obj.roles.append(role_obj)
+            raise asyncio.TimeoutError("timed out after Discord applied role")
+
+        async def _fail_500(_m, _r) -> None:
+            raise _make_http_error(500, "transient")
+
+        # 9741: Step 1 (surviving fresh-add source on Board 1).
+        # 9742: Step 2 (ordinary source on Board 1 only; finalize_role_remove deletes mr).
+        # 9743: Step 2 (ordinary source on Board 1 + surviving paused fresh-add source on Board 2).
+        m_fresh = _FakeMember(9741, roles=[self.guild.default_role], guild=self.guild)
+        m_ord = _FakeMember(9742, roles=[self.guild.default_role], guild=self.guild)
+        m_ord_shared = _FakeMember(9743, roles=[self.guild.default_role], guild=self.guild)
+        for m in (m_fresh, m_ord, m_ord_shared):
+            self.guild.members[m.id] = m
+            m.add_hook = _timeout_after_landing
+
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg1.id,
+                user_id=9741,
+                emoji_name="🔥",
+                member=m_fresh,
+            )
+        )
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg1.id,
+                user_id=9742,
+                emoji_name="👍",
+                member=m_ord,
+            )
+        )
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg2.id,
+                user_id=9743,
+                emoji_name="⭐",
+                member=m_ord_shared,
+            )
+        )
+        await cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg1.id,
+                user_id=9743,
+                emoji_name="👍",
+                member=m_ord_shared,
+            )
+        )
+        self.assertIn(self.role_b, m_fresh.roles)
+        self.assertIn(self.role_a, m_ord.roles)
+        self.assertIn(self.role_a, m_ord_shared.roles)
+
+        # Pause both boards and convert all three unconfirmed adds into failing pending removals.
+        pause_board(self.conn, board_id=board1.id, guild_id=self.guild.id, actor="admin")
+        pause_board(self.conn, board_id=board2.id, guild_id=self.guild.id, actor="admin")
+        for m in (m_fresh, m_ord, m_ord_shared):
+            m.add_hook = None
+            m.remove_hook = _fail_500
+        now_t[0] += 30.0
+        await cog.drain_pending_role_writes()
+        for mid, rid in (("9741", "3002"), ("9742", "3001"), ("9743", "3001")):
+            mr_mid = get_member_role(self.conn, mid, rid)
+            assert mr_mid is not None
+            self.assertFalse(mr_mid.confirmed)
+            self.assertEqual(mr_mid.pending_action, "remove")
+
+        # Allow pending removals to succeed once triggered during the catch-up fetch window.
+        for m in (m_fresh, m_ord, m_ord_shared):
+            m.remove_hook = None
+        now_t[0] += 60.0
+
+        msg1.reactions = [
+            _FakeReaction("👍", normal_users=[m_ord, m_ord_shared], me=True),
+            _FakeReaction("🔥", normal_users=[m_fresh], me=True),
+        ]
+        enable_board(
+            self.conn,
+            board_id=board1.id,
+            guild_id=self.guild.id,
+            expected_revision=get_board(self.conn, board1.id).revision,
+            actor="admin",
+        )
+
+        # Simulate members intent off (uncached members) so catch-up relies on fetch_member.
+        orig_get_member = self.guild.get_member
+        orig_resolve_member = cog._resolve_member
+        orig_drain = cog.drain_pending_role_writes
+        fetched_ids: set[int] = set()
+        race_triggered = False
+        pre_drain_snapshot: dict[tuple[str, str], object] = {}
+
+        async def _resolve_then_complete_removals(guild_arg, user_id: int):
+            nonlocal race_triggered
+            member_obj = await orig_resolve_member(guild_arg, user_id)
+            snapshot = (
+                SimpleNamespace(
+                    id=member_obj.id,
+                    roles=list(member_obj.roles),
+                    joined_at=member_obj.joined_at,
+                    bot=member_obj.bot,
+                )
+                if member_obj is not None
+                else None
+            )
+            fetched_ids.add(int(user_id))
+            if not race_triggered and fetched_ids >= {9741, 9742, 9743}:
+                race_triggered = True
+                # Complete all three pending removals AFTER catch-up captured stale snapshots
+                # (with roles still held) and BEFORE catch-up acquires per-pair locks.
+                await orig_drain()
+                self.assertNotIn(self.role_b, m_fresh.roles)
+                self.assertNotIn(self.role_a, m_ord.roles)
+                self.assertNotIn(self.role_a, m_ord_shared.roles)
+                mr_f = get_member_role(self.conn, "9741", "3002")
+                mr_s = get_member_role(self.conn, "9743", "3001")
+                assert mr_f is not None and mr_s is not None
+                self.assertFalse(mr_f.confirmed)
+                self.assertIsNone(mr_f.pending_action)
+                self.assertIsNone(get_member_role(self.conn, "9742", "3001"))
+                self.assertFalse(mr_s.confirmed)
+                self.assertIsNone(mr_s.pending_action)
+            return snapshot
+
+        async def _observe_before_post_catchup_drain(*, limit=None):
+            if race_triggered and not pre_drain_snapshot:
+                for pair in (("9741", "3002"), ("9742", "3001"), ("9743", "3001")):
+                    pre_drain_snapshot[pair] = get_member_role(self.conn, pair[0], pair[1])
+            return await orig_drain(limit=limit)
+
+        self.guild.get_member = lambda _uid: None
+        cog._resolve_member = _resolve_then_complete_removals
+        cog.drain_pending_role_writes = _observe_before_post_catchup_drain
+        try:
+            await cog.reconcile_board(board1.id)
+        finally:
+            self.guild.get_member = orig_get_member
+            cog._resolve_member = orig_resolve_member
+            cog.drain_pending_role_writes = orig_drain
+
+        self.assertTrue(race_triggered)
+
+        # Immediately after catch-up applied (while roles were absent), no row was falsely confirmed.
+        self.assertEqual(
+            set(pre_drain_snapshot.keys()),
+            {("9741", "3002"), ("9742", "3001"), ("9743", "3001")},
+        )
+        for pair, mr_pre in pre_drain_snapshot.items():
+            assert mr_pre is not None, f"missing row for {pair}"
+            self.assertEqual(mr_pre.ownership, "module")
+            self.assertFalse(mr_pre.confirmed)
+            self.assertEqual(mr_pre.pending_action, "add")
+
+        # After post-catchup drain re-checked live members under locks, all three roles are re-granted and confirmed.
+        self.assertIn(self.role_b, m_fresh.roles)
+        self.assertIn(self.role_a, m_ord.roles)
+        self.assertIn(self.role_a, m_ord_shared.roles)
+        self.assertEqual(m_fresh.add_calls, [3002, 3002])
+        self.assertEqual(m_ord.add_calls, [3001, 3001])
+        self.assertEqual(m_ord_shared.add_calls, [3001, 3001])
+        for mid, rid in (("9741", "3002"), ("9742", "3001"), ("9743", "3001")):
+            mr_final = get_member_role(self.conn, mid, rid)
+            assert mr_final is not None
+            self.assertEqual(mr_final.ownership, "module")
+            self.assertTrue(mr_final.confirmed)
+            self.assertIsNone(mr_final.pending_action)
 
     async def test_delete_during_in_flight_post_and_post_recovery_failure_still_deletes(self) -> None:
         # 1. Delete racing an in-flight POST that fails keeps state='deleting' and deletes without manual retry.

@@ -100,6 +100,7 @@ class _ActiveScan:
     board_id: int
     scan_started_at: str
     touched_pairs: set[tuple[int, str]] = field(default_factory=set)
+    removed_member_roles: set[tuple[str, str]] = field(default_factory=set)
     invalidated_bindings: set[int] = field(default_factory=set)
     invalidated_all: bool = False
 
@@ -2186,6 +2187,7 @@ class ReactionRoles(commands.Cog):
             # Resolve live guild members for newly discovered reactors on eligible ordinary
             # bindings and surviving unconfirmed / pending-remove sources on eligible bindings.
             candidate_member_ids: set[str] = set()
+            pre_fetch_pending_removes: set[tuple[str, str]] = set()
             existing_pairs_by_binding: dict[int, set[tuple[str, str]]] = {}
             for binding in bindings:
                 if binding.id not in complete_binding_ids:
@@ -2217,6 +2219,9 @@ class ReactionRoles(commands.Cog):
                         for mid in observed_for_binding:
                             if mid not in existing_mids and (binding.id, mid) not in all_touched_pairs:
                                 candidate_member_ids.add(mid)
+                                mr = get_member_role(self.conn, mid, binding.role_id)
+                                if mr is not None and mr.pending_action == "remove":
+                                    pre_fetch_pending_removes.add((mid, binding.role_id))
 
             live_members: dict[str, tuple[set[str], str | None]] = {}
             for mid in candidate_member_ids:
@@ -2248,6 +2253,30 @@ class ReactionRoles(commands.Cog):
                 complete_binding_ids -= scan.invalidated_bindings
                 progress.completed_binding_ids -= scan.invalidated_bindings
                 all_touched_pairs = set(scan.touched_pairs) | completed_touched_pairs
+
+                # Refresh cached members under the per-pair locks and invalidate roles
+                # whose pending removal completed while fetching so Step 2 cannot treat
+                # a removed module role as preexisting.
+                for mid in list(live_members):
+                    cached = (
+                        guild.get_member(int(mid))
+                        if hasattr(guild, "get_member")
+                        else None
+                    )
+                    if cached is not None:
+                        live_members[mid] = (
+                            _member_role_ids(cached),
+                            _member_joined_at_iso(cached),
+                        )
+                for mid, role_id in pairs_to_lock:
+                    live_info = live_members.get(mid)
+                    if live_info is None:
+                        continue
+                    if (mid, role_id) in scan.removed_member_roles or (
+                        (mid, role_id) in pre_fetch_pending_removes
+                        and get_member_role(self.conn, mid, role_id) is None
+                    ):
+                        live_info[0].discard(role_id)
 
                 outcome = apply_catchup_observations(
                     self.conn,
@@ -2512,6 +2541,8 @@ class ReactionRoles(commands.Cog):
             if role_id not in _member_role_ids(member):
                 finalize_role_remove(self.conn, member_id=member_id, role_id=role_id)
                 self._clear_role_backoff(member_id, role_id)
+                for active_scan in self._active_scans.values():
+                    active_scan.removed_member_roles.add((member_id, role_id))
                 return
 
             role = guild.get_role(int(role_id))
@@ -2528,6 +2559,8 @@ class ReactionRoles(commands.Cog):
 
             target_role = role if role is not None else discord.Object(id=int(role_id))
             self._recently_removed.add((member_id, role_id))
+            for active_scan in self._active_scans.values():
+                active_scan.removed_member_roles.add((member_id, role_id))
             try:
                 await member.remove_roles(target_role, reason="Reaction role opt-out")
             except discord.NotFound as exc:

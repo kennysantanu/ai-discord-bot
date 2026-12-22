@@ -2288,6 +2288,7 @@ def _record_add_in_tx(
     member_joined_at: str | None,
     board_eligible_for_new: bool,
     ts: str,
+    confirm_held_module_role: bool = True,
 ) -> dict[str, Any]:
     existing_src = conn.execute(
         "SELECT kinds, role_id FROM reaction_role_sources "
@@ -2312,7 +2313,7 @@ def _record_add_in_tx(
         ).fetchone()
         if mr is not None and str(mr["ownership"]) == "module":
             if mr["pending_action"] == "remove":
-                if member_has_role:
+                if member_has_role and confirm_held_module_role:
                     conn.execute(
                         "UPDATE reaction_role_member_roles "
                         "SET confirmed = 1, pending_action = NULL, pending_joined_at = NULL, "
@@ -2345,13 +2346,21 @@ def _record_add_in_tx(
                 and int(mr["confirmed"]) == 0
                 and mr["pending_action"] is None
             ):
+                if confirm_held_module_role:
+                    conn.execute(
+                        "UPDATE reaction_role_member_roles "
+                        "SET confirmed = 1, joined_at = COALESCE(?, joined_at), updated_at = ? "
+                        "WHERE member_id = ? AND role_id = ?",
+                        (member_joined_at, ts, member_id, role_id),
+                    )
+                    return {"action": "confirmed", "needs_grant": False, "role_id": role_id}
                 conn.execute(
                     "UPDATE reaction_role_member_roles "
-                    "SET confirmed = 1, joined_at = COALESCE(?, joined_at), updated_at = ? "
+                    "SET pending_action = 'add', pending_joined_at = ?, updated_at = ? "
                     "WHERE member_id = ? AND role_id = ?",
                     (member_joined_at, ts, member_id, role_id),
                 )
-                return {"action": "confirmed", "needs_grant": False, "role_id": role_id}
+                return {"action": "grant", "needs_grant": True, "role_id": role_id}
         return {"action": "updated_kinds", "needs_grant": False, "role_id": role_id}
 
     if not board_eligible_for_new:
@@ -2388,7 +2397,9 @@ def _record_add_in_tx(
             action = "grant"
     else:
         if mr["pending_action"] == "remove":
-            if member_has_role or str(mr["ownership"]) != "module":
+            if str(mr["ownership"]) != "module" or (
+                member_has_role and confirm_held_module_role
+            ):
                 conn.execute(
                     "UPDATE reaction_role_member_roles "
                     "SET confirmed = CASE WHEN ownership = 'module' THEN 1 ELSE confirmed END, "
@@ -2418,13 +2429,23 @@ def _record_add_in_tx(
                 needs_grant = True
                 action = "grant"
             elif int(mr["confirmed"]) == 0 and mr["pending_action"] is None:
-                conn.execute(
-                    "UPDATE reaction_role_member_roles "
-                    "SET confirmed = 1, joined_at = COALESCE(?, joined_at), updated_at = ? "
-                    "WHERE member_id = ? AND role_id = ?",
-                    (member_joined_at, ts, member_id, role_id),
-                )
-                action = "confirmed"
+                if confirm_held_module_role:
+                    conn.execute(
+                        "UPDATE reaction_role_member_roles "
+                        "SET confirmed = 1, joined_at = COALESCE(?, joined_at), updated_at = ? "
+                        "WHERE member_id = ? AND role_id = ?",
+                        (member_joined_at, ts, member_id, role_id),
+                    )
+                    action = "confirmed"
+                else:
+                    conn.execute(
+                        "UPDATE reaction_role_member_roles "
+                        "SET pending_action = 'add', pending_joined_at = ?, updated_at = ? "
+                        "WHERE member_id = ? AND role_id = ?",
+                        (member_joined_at, ts, member_id, role_id),
+                    )
+                    needs_grant = True
+                    action = "grant"
 
     conn.execute(
         "INSERT INTO reaction_role_sources "
@@ -2971,8 +2992,7 @@ def apply_catchup_observations(
                     if board.enabled and binding.id in eligible_binding_ids:
                         live_info = live_members.get(src.member_id)
                         if live_info is not None:
-                            member_role_ids, joined_at = live_info
-                            member_has_role = binding.role_id in member_role_ids
+                            _, joined_at = live_info
                             mr = conn.execute(
                                 "SELECT ownership, confirmed, pending_action "
                                 "FROM reaction_role_member_roles "
@@ -2982,43 +3002,23 @@ def apply_catchup_observations(
                             if mr is not None and str(mr["ownership"]) == "module":
                                 if mr["pending_action"] == "remove":
                                     cancelled_removals.append((src.member_id, src.role_id))
-                                    if member_has_role:
-                                        conn.execute(
-                                            "UPDATE reaction_role_member_roles "
-                                            "SET confirmed = 1, pending_action = NULL, "
-                                            "pending_joined_at = NULL, "
-                                            "joined_at = COALESCE(?, joined_at), updated_at = ? "
-                                            "WHERE member_id = ? AND role_id = ?",
-                                            (joined_at, ts, src.member_id, src.role_id),
-                                        )
-                                    else:
-                                        conn.execute(
-                                            "UPDATE reaction_role_member_roles "
-                                            "SET pending_action = 'add', pending_joined_at = ?, "
-                                            "updated_at = ? "
-                                            "WHERE member_id = ? AND role_id = ?",
-                                            (joined_at, ts, src.member_id, src.role_id),
-                                        )
-                                        queued_grants.append((src.member_id, src.role_id))
-                                elif int(mr["confirmed"]) == 0:
-                                    if member_has_role:
-                                        conn.execute(
-                                            "UPDATE reaction_role_member_roles "
-                                            "SET confirmed = 1, pending_action = NULL, "
-                                            "pending_joined_at = NULL, "
-                                            "joined_at = COALESCE(?, joined_at), updated_at = ? "
-                                            "WHERE member_id = ? AND role_id = ?",
-                                            (joined_at, ts, src.member_id, src.role_id),
-                                        )
-                                    elif mr["pending_action"] is None:
-                                        conn.execute(
-                                            "UPDATE reaction_role_member_roles "
-                                            "SET pending_action = 'add', pending_joined_at = ?, "
-                                            "updated_at = ? "
-                                            "WHERE member_id = ? AND role_id = ?",
-                                            (joined_at, ts, src.member_id, src.role_id),
-                                        )
-                                        queued_grants.append((src.member_id, src.role_id))
+                                    conn.execute(
+                                        "UPDATE reaction_role_member_roles "
+                                        "SET pending_action = 'add', pending_joined_at = ?, "
+                                        "updated_at = ? "
+                                        "WHERE member_id = ? AND role_id = ?",
+                                        (joined_at, ts, src.member_id, src.role_id),
+                                    )
+                                    queued_grants.append((src.member_id, src.role_id))
+                                elif int(mr["confirmed"]) == 0 and mr["pending_action"] is None:
+                                    conn.execute(
+                                        "UPDATE reaction_role_member_roles "
+                                        "SET pending_action = 'add', pending_joined_at = ?, "
+                                        "updated_at = ? "
+                                        "WHERE member_id = ? AND role_id = ?",
+                                        (joined_at, ts, src.member_id, src.role_id),
+                                    )
+                                    queued_grants.append((src.member_id, src.role_id))
 
             # 2. Grant missed opt-ins on enabled, eligible ordinary bindings.
             if (
@@ -3052,6 +3052,7 @@ def apply_catchup_observations(
                         member_joined_at=joined_at,
                         board_eligible_for_new=True,
                         ts=ts,
+                        confirm_held_module_role=False,
                     )
                     if was_remove and (res["action"] == "cancelled_remove" or res["needs_grant"]):
                         cancelled_removals.append((member_id, binding.role_id))
