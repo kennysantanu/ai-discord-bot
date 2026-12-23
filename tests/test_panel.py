@@ -2200,6 +2200,239 @@ class TestPanelApp(unittest.TestCase):
             self.assertNotIn("data-feature-card", empty_page.text)
             self.assertIn("No features are registered", empty_page.text)
 
+    def test_deadlock_card_theme_control_audit_rollback_and_validation(self) -> None:
+        # Unauthenticated POST is rejected and writes nothing.
+        unauth = self.client.post(
+            "/features/deadlock/card-theme",
+            data={"card_theme": "christmas"},
+            follow_redirects=False,
+        )
+        self.assertEqual(unauth.status_code, 303)
+        self.assertEqual(unauth.headers["location"], "/login")
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT value_json FROM config WHERE key = 'dl.card_theme'"
+            ).fetchone()
+        )
+
+        csrf = self._login()
+
+        # Missing and invalid CSRF tokens are rejected before DB writes.
+        for bad_data in (
+            {"card_theme": "christmas"},
+            {"csrf_token": "not-valid-csrf", "card_theme": "christmas"},
+        ):
+            resp = self.client.post(
+                "/features/deadlock/card-theme",
+                data=bad_data,
+                follow_redirects=False,
+            )
+            self.assertEqual(resp.status_code, 403)
+            self.assertIsNone(
+                self.conn.execute(
+                    "SELECT value_json FROM config WHERE key = 'dl.card_theme'"
+                ).fetchone()
+            )
+
+        # GET /features shows dedicated Card theme form with Default selected and Save button.
+        initial_page = self.client.get("/features")
+        self.assertEqual(initial_page.status_code, 200)
+        self.assertIn('action="/features/deadlock/card-theme"', initial_page.text)
+        self.assertIn('data-card-theme-form', initial_page.text)
+        self.assertIn('data-card-theme-select', initial_page.text)
+        self.assertIn('<label for="deadlock-card-theme">Card theme</label>', initial_page.text)
+        self.assertIn('<option value="default" selected>Default</option>', initial_page.text)
+        self.assertIn('<option value="christmas">Christmas</option>', initial_page.text)
+        self.assertIn(">Save</button>", initial_page.text)
+
+        # String-check app.js for form-scoped change handler and requestSubmit().
+        app_js = self.client.get("/static/app.js")
+        self.assertEqual(app_js.status_code, 200)
+        theme_js_start = app_js.text.index('querySelector("[data-card-theme-form]")')
+        theme_js_block = app_js.text[theme_js_start : theme_js_start + 500]
+        self.assertIn('themeForm.querySelector("[data-card-theme-select]")', theme_js_block)
+        self.assertIn('addEventListener("change"', theme_js_block)
+        self.assertIn("themeForm.requestSubmit()", theme_js_block)
+
+        before_feature = self.conn.execute(
+            "SELECT desired, revision, applied_revision FROM features WHERE key = 'deadlock'"
+        ).fetchone()
+
+        # Switch Default -> Christmas: 303 redirect, visible toast, config upsert, exact audit row.
+        save_xmas = self.client.post(
+            "/features/deadlock/card-theme",
+            data={"csrf_token": csrf, "card_theme": "christmas"},
+            follow_redirects=False,
+        )
+        self.assertEqual(save_xmas.status_code, 303)
+        self.assertEqual(save_xmas.headers["location"], "/features?notice=card-theme-saved")
+
+        xmas_page = self.client.get(save_xmas.headers["location"], follow_redirects=False)
+        self.assertEqual(xmas_page.status_code, 200)
+        self.assertIn('data-toast data-severity="success"', xmas_page.text)
+        self.assertIn('class="toast-text">Card theme saved</span>', xmas_page.text)
+        self.assertIn('<option value="christmas" selected>Christmas</option>', xmas_page.text)
+        self.assertIn('<option value="default">Default</option>', xmas_page.text)
+
+        cfg_row = self.conn.execute(
+            "SELECT value_json FROM config WHERE key = 'dl.card_theme'"
+        ).fetchone()
+        self.assertIsNotNone(cfg_row)
+        self.assertEqual(json.loads(cfg_row["value_json"]), "christmas")
+
+        audit_rows = self.conn.execute(
+            "SELECT at, actor, action, target, change_json FROM audit_log "
+            "WHERE action = 'deadlock.card_theme.set' ORDER BY id ASC"
+        ).fetchall()
+        self.assertEqual(len(audit_rows), 1)
+        self.assertEqual(audit_rows[0]["actor"], PANEL_ACTOR)
+        self.assertEqual(audit_rows[0]["action"], "deadlock.card_theme.set")
+        self.assertEqual(audit_rows[0]["target"], "dl.card_theme")
+        self.assertEqual(
+            json.loads(audit_rows[0]["change_json"]),
+            {"previous": "default", "selected": "christmas"},
+        )
+        parsed_at = datetime.fromisoformat(audit_rows[0]["at"])
+        self.assertEqual(parsed_at.tzinfo, timezone.utc)
+
+        # Feature revisions remain unchanged.
+        after_xmas_feature = self.conn.execute(
+            "SELECT desired, revision, applied_revision FROM features WHERE key = 'deadlock'"
+        ).fetchone()
+        self.assertEqual(tuple(after_xmas_feature), tuple(before_feature))
+
+        # Disable Deadlock and verify GET and Features HTML error re-renders keep saved selection.
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE features SET desired = 0, status = 'disabled' WHERE key = 'deadlock'"
+            )
+        disabled_get = self.client.get("/features")
+        self.assertEqual(disabled_get.status_code, 200)
+        self.assertIn('<option value="christmas" selected>Christmas</option>', disabled_get.text)
+
+        toggle_err = self.client.post(
+            "/features/deadlock",
+            data={"csrf_token": csrf, "desired": "not-a-bool"},
+            follow_redirects=False,
+        )
+        self.assertEqual(toggle_err.status_code, 400)
+        self.assertIn('<option value="christmas" selected>Christmas</option>', toggle_err.text)
+
+        # Missing, duplicate, and unknown card_theme values return 400 with saved selection and no writes.
+        before_audit_count = self.conn.execute(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'deadlock.card_theme.set'"
+        ).fetchone()[0]
+        for bad_payload in (
+            {"csrf_token": csrf},
+            {"csrf_token": csrf, "card_theme": ["default", "christmas"]},
+            {"csrf_token": csrf, "card_theme": "easter"},
+        ):
+            bad_resp = self.client.post(
+                "/features/deadlock/card-theme",
+                data=bad_payload,
+                follow_redirects=False,
+            )
+            self.assertEqual(bad_resp.status_code, 400)
+            self.assertIn("alert-error", bad_resp.text)
+            self.assertIn('<option value="christmas" selected>Christmas</option>', bad_resp.text)
+            self.assertEqual(
+                json.loads(
+                    self.conn.execute(
+                        "SELECT value_json FROM config WHERE key = 'dl.card_theme'"
+                    ).fetchone()["value_json"]
+                ),
+                "christmas",
+            )
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'deadlock.card_theme.set'"
+                ).fetchone()[0],
+                before_audit_count,
+            )
+
+        # Audit-failure rollback reverts both config and audit writes.
+        self.conn.execute(
+            "CREATE TRIGGER fail_card_theme_audit "
+            "BEFORE INSERT ON audit_log "
+            "WHEN NEW.action = 'deadlock.card_theme.set' "
+            "BEGIN SELECT RAISE(ABORT, 'simulated audit failure'); END;"
+        )
+        try:
+            failed = self.client.post(
+                "/features/deadlock/card-theme",
+                data={"csrf_token": csrf, "card_theme": "default"},
+                follow_redirects=False,
+            )
+            self.assertEqual(failed.status_code, 500)
+            self.assertIn("alert-error", failed.text)
+            self.assertIn('<option value="christmas" selected>Christmas</option>', failed.text)
+            self.assertEqual(
+                json.loads(
+                    self.conn.execute(
+                        "SELECT value_json FROM config WHERE key = 'dl.card_theme'"
+                    ).fetchone()["value_json"]
+                ),
+                "christmas",
+            )
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'deadlock.card_theme.set'"
+                ).fetchone()[0],
+                before_audit_count,
+            )
+        finally:
+            self.conn.execute("DROP TRIGGER IF EXISTS fail_card_theme_audit")
+
+        # Revert Christmas -> Default: 303 redirect, visible toast, exact audit row, unchanged revisions.
+        before_revert_feature = self.conn.execute(
+            "SELECT desired, revision, applied_revision FROM features WHERE key = 'deadlock'"
+        ).fetchone()
+        save_default = self.client.post(
+            "/features/deadlock/card-theme",
+            data={"csrf_token": csrf, "card_theme": "default"},
+            follow_redirects=False,
+        )
+        self.assertEqual(save_default.status_code, 303)
+        self.assertEqual(save_default.headers["location"], "/features?notice=card-theme-saved")
+        default_page = self.client.get(save_default.headers["location"], follow_redirects=False)
+        self.assertEqual(default_page.status_code, 200)
+        self.assertIn('data-toast data-severity="success"', default_page.text)
+        self.assertIn('class="toast-text">Card theme saved</span>', default_page.text)
+        self.assertIn('<option value="default" selected>Default</option>', default_page.text)
+        self.assertEqual(
+            json.loads(
+                self.conn.execute(
+                    "SELECT value_json FROM config WHERE key = 'dl.card_theme'"
+                ).fetchone()["value_json"]
+            ),
+            "default",
+        )
+        audit_rows = self.conn.execute(
+            "SELECT actor, action, target, change_json FROM audit_log "
+            "WHERE action = 'deadlock.card_theme.set' ORDER BY id ASC"
+        ).fetchall()
+        self.assertEqual(len(audit_rows), 2)
+        self.assertEqual(
+            json.loads(audit_rows[1]["change_json"]),
+            {"previous": "christmas", "selected": "default"},
+        )
+        after_revert_feature = self.conn.execute(
+            "SELECT desired, revision, applied_revision FROM features WHERE key = 'deadlock'"
+        ).fetchone()
+        self.assertEqual(tuple(after_revert_feature), tuple(before_revert_feature))
+
+        # SQLite busy error returns 503.
+        with mock.patch(
+            "aibot.panel.app.transaction",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            busy = self.client.post(
+                "/features/deadlock/card-theme",
+                data={"csrf_token": csrf, "card_theme": "christmas"},
+                follow_redirects=False,
+            )
+        self.assertEqual(busy.status_code, 503)
+
     def test_persona_field_errors_preserved_values_counters_guard_restore_and_notices(
         self,
     ) -> None:

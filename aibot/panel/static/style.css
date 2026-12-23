@@ -2038,6 +2038,41 @@ button[aria-disabled="true"],
   margin-top: var(--space-12);
 }
 
+.feature-card-theme-form {
+  margin-top: var(--space-12);
+}
+
+.feature-card-theme-field {
+  margin-bottom: 0;
+}
+
+.feature-card-theme-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.feature-card-theme-form select {
+  min-width: 180px;
+  max-width: 100%;
+  min-height: 44px;
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-control);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: 1.5;
+  background: var(--bg-surface);
+  color: var(--text);
+}
+
+.feature-card-theme-form select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-color: var(--focus);
+}
+
 .rr-page-header {
   display: flex;
   flex-wrap: wrap;
