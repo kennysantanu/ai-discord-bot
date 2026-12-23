@@ -19,6 +19,8 @@ from typing import Any
 
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps, UnidentifiedImageError
 
+from modules.deadlock.theme import DEFAULT_THEME, Theme
+
 CARD_WIDTH = 900
 CARD_HEIGHT = 1404
 MAX_IMAGE_DIMENSION = 4096
@@ -655,6 +657,7 @@ def render_profile_card(
     *,
     avatar_png: bytes | None = None,
     emblem_png: bytes | None = None,
+    theme: Theme = DEFAULT_THEME,
 ) -> bytes:
     """Render a Deadlock player profile card as PNG bytes."""
     canvas = Image.new("RGBA", (CARD_WIDTH, CARD_HEIGHT), COLOR_BG)
@@ -1132,6 +1135,9 @@ def render_profile_card(
                 fill=COLOR_TEXT_SECONDARY,
                 anchor="rm",
             )
+
+    if theme.paint is not None:
+        theme.paint(canvas, (48, 48, 176, 176))
 
     out = io.BytesIO()
     canvas.convert("RGB").save(out, format="PNG", optimize=True)
