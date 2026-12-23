@@ -45,6 +45,7 @@ from modules.deadlock.cog import (
     subrank_progress,
     top_ranked_percent,
 )
+from modules.deadlock.theme import DEFAULT_THEME
 
 AVATAR = "https://avatars.steamstatic.com/abc_medium.jpg"
 BADGE_URL = "https://assets-bucket.deadlock-api.com/rank08_sub1_lg.png"
@@ -619,9 +620,9 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         real_get_card = Deadlock._get_profile_card_png
         real_render = deadlock_cog.render_profile_card
 
-        def recording_render(data, *, avatar_png=None, emblem_png=None):
+        def recording_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             captured_cards.append(data)
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         with (
             mock.patch.object(
@@ -686,9 +687,9 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         real_get_card = Deadlock._get_profile_card_png
         real_render = deadlock_cog.render_profile_card
 
-        def recording_render(data, *, avatar_png=None, emblem_png=None):
+        def recording_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             captured_cards.append(data)
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         with (
             mock.patch.object(
@@ -727,9 +728,9 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         real_get_card = Deadlock._get_profile_card_png
         real_render = deadlock_cog.render_profile_card
 
-        def recording_render(data, *, avatar_png=None, emblem_png=None):
+        def recording_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             captured_cards.append(data)
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         with (
             mock.patch.object(
@@ -774,9 +775,9 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         real_get_card = Deadlock._get_profile_card_png
         real_render = deadlock_cog.render_profile_card
 
-        def recording_render(data, *, avatar_png=None, emblem_png=None):
+        def recording_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             captured_cards.append(data)
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         with (
             mock.patch.object(
@@ -835,9 +836,9 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         real_get_card = Deadlock._get_profile_card_png
         real_render = deadlock_cog.render_profile_card
 
-        def recording_render(data, *, avatar_png=None, emblem_png=None):
+        def recording_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             captured_cards.append(data)
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         with (
             mock.patch.object(
@@ -906,9 +907,9 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         real_get_card = Deadlock._get_profile_card_png
         real_render = deadlock_cog.render_profile_card
 
-        def recording_render(data, *, avatar_png=None, emblem_png=None):
+        def recording_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             captured_cards.append(data)
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         with (
             mock.patch.object(
@@ -1639,10 +1640,10 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         render_calls = 0
         real_render = deadlock_cog.render_profile_card
 
-        def counting_render(data, *, avatar_png=None, emblem_png=None):
+        def counting_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             nonlocal render_calls
             render_calls += 1
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=counting_render):
             first, second = await asyncio.gather(
@@ -1659,7 +1660,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
     async def test_profile_card_cache_evicts_lru_over_cap(self) -> None:
         render_calls = 0
 
-        def stub_render(data, *, avatar_png=None, emblem_png=None):
+        def stub_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             nonlocal render_calls
             render_calls += 1
             return b"\x89PNG\r\n\x1a\n" + bytes(12_000)
@@ -1677,10 +1678,10 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         render_calls = 0
         real_render = deadlock_cog.render_profile_card
 
-        def counting_render(data, *, avatar_png=None, emblem_png=None):
+        def counting_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             nonlocal render_calls
             render_calls += 1
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         before_rank = {
             "badge": 81,
@@ -1722,7 +1723,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         )
         direct_calls = 0
 
-        def stub_render(data, *, avatar_png=None, emblem_png=None):
+        def stub_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             nonlocal direct_calls
             direct_calls += 1
             return b"\x89PNG\r\n\x1a\n" + f"direct-{direct_calls}".encode("ascii") + bytes(12_000)
@@ -1823,7 +1824,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
     async def test_profile_card_failed_image_download_is_not_cached(self) -> None:
         render_calls = 0
 
-        def stub_render(data, *, avatar_png=None, emblem_png=None):
+        def stub_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             nonlocal render_calls
             render_calls += 1
             tag = b"with-avatar" if avatar_png is not None else b"fallback"
@@ -1898,7 +1899,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
     async def test_profile_card_concurrent_failed_image_download_shares_single_render(self) -> None:
         render_calls = 0
 
-        def stub_render(data, *, avatar_png=None, emblem_png=None):
+        def stub_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             nonlocal render_calls
             render_calls += 1
             tag = b"with-avatar" if avatar_png is not None else b"fallback"
@@ -2008,7 +2009,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
     async def test_profile_card_concurrent_renderer_failure_runs_once(self) -> None:
         render_calls = 0
 
-        def flaky_render(data, *, avatar_png=None, emblem_png=None):
+        def flaky_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             nonlocal render_calls
             render_calls += 1
             if render_calls == 1:
@@ -2104,7 +2105,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         now_mono = 1000.0
         render_calls = 0
 
-        def stub_render(data, *, avatar_png=None, emblem_png=None):
+        def stub_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             nonlocal render_calls
             render_calls += 1
             return b"\x89PNG\r\n\x1a\n" + f"render-{render_calls}".encode("ascii") + bytes(12_000)
@@ -2636,9 +2637,9 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         captured: list[deadlock_cog.ProfileCardData] = []
         real_render = deadlock_cog.render_profile_card
 
-        def capturing_render(data, *, avatar_png=None, emblem_png=None):
+        def capturing_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             captured.append(data)
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=capturing_render):
             partial_interaction = await self._invoke_profile(
@@ -2665,9 +2666,9 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         captured: list[deadlock_cog.ProfileCardData] = []
         real_render = deadlock_cog.render_profile_card
 
-        def capturing_render(data, *, avatar_png=None, emblem_png=None):
+        def capturing_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             captured.append(data)
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         history = [
             _make_match(
@@ -2823,10 +2824,10 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         captured_data = None
         real_render = deadlock_cog.render_profile_card
 
-        def capturing_render(data, *, avatar_png=None, emblem_png=None):
+        def capturing_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             nonlocal captured_data
             captured_data = data
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         unsorted_ranks = {
             9: {"name": "CustomNine"},
@@ -2847,7 +2848,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         secret_player = "SensitivePlayerName"
         secret_detail = "internal-renderer-stack-secret"
 
-        def failing_render(data, *, avatar_png=None, emblem_png=None):
+        def failing_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             raise RuntimeError(secret_detail)
 
         with (
@@ -3098,9 +3099,9 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         captured_data: list[deadlock_cog.ProfileCardData] = []
         real_render = deadlock_cog.render_profile_card
 
-        def capturing_render(data, *, avatar_png=None, emblem_png=None):
+        def capturing_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             captured_data.append(data)
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=capturing_render):
             interaction = await self._invoke_profile(
@@ -3225,9 +3226,9 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         captured: list[tuple[deadlock_cog.ProfileCardData, bytes | None, bytes | None]] = []
         real_render = deadlock_cog.render_profile_card
 
-        def capturing_render(data, *, avatar_png=None, emblem_png=None):
+        def capturing_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             captured.append((data, avatar_png, emblem_png))
-            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png)
+            return real_render(data, avatar_png=avatar_png, emblem_png=emblem_png, theme=theme)
 
         with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=capturing_render):
             interaction = await self._invoke_profile(
@@ -3285,7 +3286,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
 
         render_calls = 0
 
-        def stub_render(data, *, avatar_png=None, emblem_png=None):
+        def stub_render(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             nonlocal render_calls
             render_calls += 1
             return b"\x89PNG\r\n\x1a\n" + f"render-{render_calls}".encode("ascii") + bytes(12_000)
@@ -3347,7 +3348,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
             def get(self, url, *, timeout=None, allow_redirects=True):
                 return _FakeResp(b"\x89PNG\r\n\x1a\n" + url.encode("ascii"))
 
-        def capturing_stub(data, *, avatar_png=None, emblem_png=None):
+        def capturing_stub(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             lookup_renders.append(data.recent_matches[0].hero_icon_png if data.recent_matches else None)
             return b"\x89PNG\r\n\x1a\n" + f"lookup-{len(lookup_renders)}".encode("ascii") + bytes(12_000)
 
@@ -3374,7 +3375,7 @@ class ProfileEmbedTests(unittest.IsolatedAsyncioTestCase):
         deadlock_cog._profile_card_cache.clear()
         hero_id_renders = 0
 
-        def counting_stub(data, *, avatar_png=None, emblem_png=None):
+        def counting_stub(data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
             nonlocal hero_id_renders
             hero_id_renders += 1
             return b"\x89PNG\r\n\x1a\n" + f"hid-{hero_id_renders}".encode("ascii") + bytes(12_000)

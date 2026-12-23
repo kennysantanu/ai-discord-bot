@@ -26,6 +26,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from modules.deadlock.card import ProfileCardData, RecentMatch, render_profile_card
+from modules.deadlock.theme import Theme, resolve_card_theme
 from modules.deadlock.matchcard import (
     MatchCardData,
     MatchItem,
@@ -86,9 +87,9 @@ CACHE_TTL_PATRON_ICON_S = 6 * 3600.0
 CARD_IMAGE_TIMEOUT_S = 4.0
 CARD_IMAGE_MAX_BYTES = 2 * 1024 * 1024
 
-_profile_card_cache: OrderedDict[tuple[int, int | None, str], tuple[float, bytes]] = OrderedDict()
+_profile_card_cache: OrderedDict[tuple[int, int | None, str, str], tuple[float, bytes]] = OrderedDict()
 _profile_card_cache_lock = asyncio.Lock()
-_profile_card_inflight: dict[tuple[int, int | None, str], asyncio.Task[bytes]] = {}
+_profile_card_inflight: dict[tuple[int, int | None, str, str], asyncio.Task[bytes]] = {}
 
 MIN_COUNTER_MATCHES = 50
 
@@ -2157,6 +2158,9 @@ class Deadlock(commands.Cog):
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return None
 
+    def _card_theme(self) -> Theme:
+        return resolve_card_theme(getattr(getattr(self, "bot", None), "conn", None))
+
     async def _get_profile_card_png(
         self,
         *,
@@ -2168,6 +2172,7 @@ class Deadlock(commands.Cog):
         recent_hero_ids: Sequence[int | None] = (),
         recent_hero_icon_urls: Sequence[str | None] = (),
     ) -> bytes:
+        theme = self._card_theme()
         row_icon_urls: list[str | None] = []
         for idx, match in enumerate(card_data.recent_matches[:5]):
             if match.hero_icon_png is not None:
@@ -2189,7 +2194,7 @@ class Deadlock(commands.Cog):
             recent_hero_ids=tuple(recent_hero_ids[:5]),
             recent_hero_icon_urls=tuple(row_icon_urls),
         )
-        cache_key = (account_id, season_id, digest)
+        cache_key = (account_id, season_id, digest, theme.slug)
 
         async with _profile_card_cache_lock:
             now_mono = time.monotonic()
@@ -2251,6 +2256,7 @@ class Deadlock(commands.Cog):
                             render_data,
                             avatar_png=avatar_bytes,
                             emblem_png=emblem_bytes,
+                            theme=theme,
                         )
 
                         session = getattr(self, "_image_session", None)
@@ -3221,9 +3227,10 @@ class Deadlock(commands.Cog):
             player_team=queried_team,
         )
 
+        theme = self._card_theme()
         card_png: bytes | None = None
         try:
-            card_png = await asyncio.to_thread(render_match_card, card_data)
+            card_png = await asyncio.to_thread(render_match_card, card_data, theme=theme)
         except Exception as exc:
             logger.warning(
                 "deadlock_match_card_failed account_id=%s match_id=%s error_class=%s",

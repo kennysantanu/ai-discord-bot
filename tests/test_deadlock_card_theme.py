@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+import asyncio
 import io
 import json
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
 from PIL import Image, ImageDraw
 
+import modules.deadlock.cog as deadlock_cog
 from modules.deadlock.card import (
     CARD_HEIGHT,
     CARD_WIDTH,
@@ -568,6 +571,263 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
         for y in range(hat_box[1], hat_box[3]):
             for x in range(hat_box[0], hat_box[2]):
                 self.assertEqual(np[x, y], bp[x, y])
+
+
+def _set_db_theme(conn: sqlite3.Connection, slug: str) -> None:
+    conn.execute(
+        "INSERT INTO config (key, value_json) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        (CARD_THEME_CONFIG_KEY, json.dumps(slug)),
+    )
+    conn.commit()
+
+
+class CogLiveThemeResolutionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        deadlock_cog._profile_card_cache.clear()
+        deadlock_cog._profile_card_inflight.clear()
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._db_path = Path(self._tmpdir.name) / "bot.db"
+        self.bot_conn = sqlite3.connect(self._db_path)
+        self.bot_conn.execute("PRAGMA journal_mode=WAL")
+        self.bot_conn.execute(
+            "CREATE TABLE config (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)"
+        )
+        self.bot_conn.commit()
+        self.writer_conn = sqlite3.connect(self._db_path)
+
+    def tearDown(self) -> None:
+        deadlock_cog._profile_card_cache.clear()
+        deadlock_cog._profile_card_inflight.clear()
+        self.writer_conn.close()
+        self.bot_conn.close()
+        self._tmpdir.cleanup()
+
+    def test_cog_card_theme_handles_missing_bot_magic_mock_and_closed_conn(self) -> None:
+        bare = deadlock_cog.Deadlock.__new__(deadlock_cog.Deadlock)
+        self.assertIs(bare._card_theme(), DEFAULT_THEME)
+
+        mock_cog = deadlock_cog.Deadlock(bot=mock.MagicMock())
+        self.assertIs(mock_cog._card_theme(), DEFAULT_THEME)
+
+        closed_conn = _make_config_db()
+        closed_conn.close()
+        closed_bot = mock.MagicMock()
+        closed_bot.conn = closed_conn
+        closed_cog = deadlock_cog.Deadlock(bot=closed_bot)
+        self.assertIs(closed_cog._card_theme(), DEFAULT_THEME)
+
+    async def test_profile_card_live_theme_switch_with_warm_cache_and_second_connection(self) -> None:
+        bot = mock.MagicMock()
+        bot.conn = self.bot_conn
+        cog = deadlock_cog.Deadlock(bot=bot)
+        data = _profile_fixture()
+
+        real_render = deadlock_cog.render_profile_card
+        observed_themes: list[Theme] = []
+
+        def spy_render(card_data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
+            observed_themes.append(theme)
+            return real_render(
+                card_data,
+                avatar_png=avatar_png,
+                emblem_png=emblem_png,
+                theme=theme,
+            )
+
+        with mock.patch.object(deadlock_cog, "render_profile_card", side_effect=spy_render):
+            # 1. Initial unset DB -> Default (renders once, caches under "default").
+            png_default_1 = await cog._get_profile_card_png(
+                account_id=408107262,
+                season_id=2,
+                card_data=data,
+                avatar_url=None,
+                emblem_url=None,
+            )
+            png_default_warm = await cog._get_profile_card_png(
+                account_id=408107262,
+                season_id=2,
+                card_data=data,
+                avatar_url=None,
+                emblem_url=None,
+            )
+            self.assertEqual(png_default_1, png_default_warm)
+            self.assertEqual(observed_themes, [DEFAULT_THEME])
+
+            # 2. Switch to Christmas via a second SQLite connection -> cache misses Default, renders Christmas.
+            _set_db_theme(self.writer_conn, "christmas")
+            png_xmas_1 = await cog._get_profile_card_png(
+                account_id=408107262,
+                season_id=2,
+                card_data=data,
+                avatar_url=None,
+                emblem_url=None,
+            )
+            png_xmas_warm = await cog._get_profile_card_png(
+                account_id=408107262,
+                season_id=2,
+                card_data=data,
+                avatar_url=None,
+                emblem_url=None,
+            )
+            self.assertEqual(png_xmas_1, png_xmas_warm)
+            self.assertEqual(observed_themes, [DEFAULT_THEME, CHRISTMAS_THEME])
+            self.assertNotEqual(
+                _decode_rgb(png_default_1).tobytes(),
+                _decode_rgb(png_xmas_1).tobytes(),
+            )
+            self.assertEqual(
+                _decode_rgb(png_xmas_1).tobytes(),
+                _decode_rgb(render_profile_card(data, theme=CHRISTMAS_THEME)).tobytes(),
+            )
+
+            # 3. Switch back to Default via second connection -> hits warm Default entry.
+            _set_db_theme(self.writer_conn, "default")
+            png_default_2 = await cog._get_profile_card_png(
+                account_id=408107262,
+                season_id=2,
+                card_data=data,
+                avatar_url=None,
+                emblem_url=None,
+            )
+            self.assertEqual(png_default_2, png_default_1)
+            self.assertEqual(observed_themes, [DEFAULT_THEME, CHRISTMAS_THEME])
+
+        cached_slugs = {key[3] for key in deadlock_cog._profile_card_cache}
+        self.assertEqual(cached_slugs, {"default", "christmas"})
+
+    async def test_profile_card_theme_switch_during_inflight_render(self) -> None:
+        bot = mock.MagicMock()
+        bot.conn = self.bot_conn
+        cog = deadlock_cog.Deadlock(bot=bot)
+        data = _profile_fixture()
+
+        first_fetch_started = asyncio.Event()
+        release_first_fetch = asyncio.Event()
+        fetch_calls = 0
+
+        async def gated_fetch(url, **kwargs):
+            nonlocal fetch_calls
+            fetch_calls += 1
+            if fetch_calls == 1:
+                first_fetch_started.set()
+                await release_first_fetch.wait()
+            return None
+
+        real_render = deadlock_cog.render_profile_card
+        rendered_slugs: list[str] = []
+
+        def spy_render(card_data, *, avatar_png=None, emblem_png=None, theme=DEFAULT_THEME):
+            rendered_slugs.append(theme.slug)
+            return real_render(
+                card_data,
+                avatar_png=avatar_png,
+                emblem_png=emblem_png,
+                theme=theme,
+            )
+
+        with (
+            mock.patch.object(cog, "_fetch_image_bytes", side_effect=gated_fetch),
+            mock.patch.object(deadlock_cog, "render_profile_card", side_effect=spy_render),
+        ):
+            default_task = asyncio.create_task(
+                cog._get_profile_card_png(
+                    account_id=408107262,
+                    season_id=2,
+                    card_data=data,
+                    avatar_url=None,
+                    emblem_url=None,
+                )
+            )
+            await asyncio.wait_for(first_fetch_started.wait(), timeout=2.0)
+
+            # Switch DB theme while the Default render is in flight.
+            _set_db_theme(self.writer_conn, "christmas")
+            xmas_png = await cog._get_profile_card_png(
+                account_id=408107262,
+                season_id=2,
+                card_data=data,
+                avatar_url=None,
+                emblem_url=None,
+            )
+
+            release_first_fetch.set()
+            default_png = await default_task
+
+        self.assertEqual(set(rendered_slugs), {"default", "christmas"})
+        self.assertEqual(
+            _decode_rgb(default_png).tobytes(),
+            _decode_rgb(render_profile_card(data, theme=DEFAULT_THEME)).tobytes(),
+        )
+        self.assertEqual(
+            _decode_rgb(xmas_png).tobytes(),
+            _decode_rgb(render_profile_card(data, theme=CHRISTMAS_THEME)).tobytes(),
+        )
+        cached_slugs = {key[3] for key in deadlock_cog._profile_card_cache}
+        self.assertEqual(cached_slugs, {"default", "christmas"})
+
+    async def test_last_command_live_theme_switch_and_render_failure_fallback(self) -> None:
+        from tests.test_deadlock_last import _FakeInteraction, _make_cog
+
+        cog, _, _ = _make_cog()
+        cog.bot.conn = self.bot_conn
+
+        real_render = deadlock_cog.render_match_card
+        observed_themes: list[Theme] = []
+
+        def spy_render(card_data: MatchCardData, *, theme: Theme = DEFAULT_THEME) -> bytes:
+            observed_themes.append(theme)
+            return real_render(card_data, theme=theme)
+
+        def _extract_png(interaction: _FakeInteraction) -> bytes:
+            self.assertEqual(len(interaction.followup.calls), 1)
+            call = interaction.followup.calls[0]
+            self.assertIn("file", call)
+            self.assertNotIn("embed", call)
+            call["file"].fp.seek(0)
+            return call["file"].fp.read()
+
+        with mock.patch.object(deadlock_cog, "render_match_card", side_effect=spy_render):
+            i1 = _FakeInteraction()
+            await cog.last.callback(cog, i1, "193776855")
+            png_default_1 = _extract_png(i1)
+
+            _set_db_theme(self.writer_conn, "christmas")
+            i2 = _FakeInteraction()
+            await cog.last.callback(cog, i2, "193776855")
+            png_christmas = _extract_png(i2)
+
+            _set_db_theme(self.writer_conn, "default")
+            i3 = _FakeInteraction()
+            await cog.last.callback(cog, i3, "193776855")
+            png_default_2 = _extract_png(i3)
+
+        self.assertEqual(observed_themes, [DEFAULT_THEME, CHRISTMAS_THEME, DEFAULT_THEME])
+        self.assertEqual(
+            _decode_rgb(png_default_1).tobytes(),
+            _decode_rgb(png_default_2).tobytes(),
+        )
+        self.assertNotEqual(
+            _decode_rgb(png_default_1).tobytes(),
+            _decode_rgb(png_christmas).tobytes(),
+        )
+
+        # Render failure while Christmas is active still falls back to the text embed.
+        _set_db_theme(self.writer_conn, "christmas")
+        i_fail = _FakeInteraction()
+        with (
+            mock.patch.object(
+                deadlock_cog,
+                "render_match_card",
+                side_effect=RuntimeError("boom"),
+            ),
+            self.assertLogs("modules.deadlock.cog", level="WARNING"),
+        ):
+            await cog.last.callback(cog, i_fail, "193776855")
+
+        self.assertEqual(len(i_fail.followup.calls), 1)
+        self.assertIn("embed", i_fail.followup.calls[0])
+        self.assertNotIn("file", i_fail.followup.calls[0])
 
 
 if __name__ == "__main__":
