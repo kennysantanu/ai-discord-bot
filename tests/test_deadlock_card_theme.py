@@ -603,7 +603,8 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
             self.assertGreater(count, 0, f"Expected ornament pixels in corner box {idx}")
 
         # Verify straight frame segments (width 2) are drawn along all four sides,
-        # and that every frame pixel remains pure frame gold (clear of snow and corner marks).
+        # and that every frame pixel remains pure frame gold after the corner marks draw.
+        # The painter places snow clear of the frame before compositing the frame on top.
         inset = CHRISTMAS_FRAME_INSET
         radius = CHRISTMAS_FRAME_RADIUS
         for offset in range(CHRISTMAS_FRAME_WIDTH):
