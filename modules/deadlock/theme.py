@@ -27,15 +27,15 @@ COLOR_CHRISTMAS_SNOW = "#818D9C"
 # Shared Christmas painter geometry constants
 CHRISTMAS_MARGIN = 24
 CHRISTMAS_SNOW_RIGHT_INSET = 23
-CHRISTMAS_FRAME_INSET = 7
-CHRISTMAS_FRAME_RADIUS = 4
-CHRISTMAS_FRAME_WIDTH = 1
-CHRISTMAS_CORNER_BOX_OUTER = 12
+CHRISTMAS_FRAME_INSET = 6
+CHRISTMAS_FRAME_RADIUS = 6
+CHRISTMAS_FRAME_WIDTH = 2
+CHRISTMAS_CORNER_BOX_OUTER = 8
 CHRISTMAS_CORNER_BOX_INNER = 24
-CHRISTMAS_SNOW_COUNT = 96
+CHRISTMAS_SNOW_COUNT = 132
 CHRISTMAS_SNOW_SEED = 1225
-CHRISTMAS_SNOW_DIAMETERS: tuple[int, ...] = (1, 2)
-CHRISTMAS_HAT_OFFSETS: tuple[int, int, int, int] = (36, -20, 92, 12)
+CHRISTMAS_SNOW_DIAMETERS: tuple[int, ...] = (2, 3, 4)
+CHRISTMAS_HAT_OFFSETS: tuple[int, int, int, int] = (30, -22, 98, 18)
 
 
 @dataclass(frozen=True)
@@ -105,53 +105,50 @@ def _render_holly_corner(box_w: int, box_h: int, *, flip_x: bool, flip_y: bool) 
     tile = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
     draw = ImageDraw.Draw(tile)
 
-    # Top-left canonical orientation: two holly leaves fanning right and down
-    # from the inner corner with a 3-berry cluster and gold glint.
+    # Top-left canonical orientation: two bold holly leaves fanning right and
+    # down, two red berries at the crook, and a warm-gold highlight. Kept clear
+    # of the outer corner pixels (0,0), (1,0), (0,1) occupied by the 2 px frame.
     draw.polygon(
         [
-            (int(sw * 0.28), int(sh * 0.24)),
-            (int(sw * 0.56), int(sh * 0.08)),
-            (int(sw * 0.94), int(sh * 0.22)),
-            (int(sw * 0.66), int(sh * 0.44)),
+            (int(sw * 0.34), int(sh * 0.30)),
+            (int(sw * 0.50), int(sh * 0.11)),
+            (int(sw * 0.66), int(sh * 0.17)),
+            (int(sw * 0.82), int(sh * 0.10)),
+            (int(sw * 0.98), int(sh * 0.28)),
+            (int(sw * 0.80), int(sh * 0.48)),
+            (int(sw * 0.62), int(sh * 0.43)),
+            (int(sw * 0.48), int(sh * 0.50)),
         ],
         fill=COLOR_CHRISTMAS_GREEN,
     )
     draw.polygon(
         [
-            (int(sw * 0.24), int(sh * 0.28)),
-            (int(sw * 0.08), int(sh * 0.56)),
-            (int(sw * 0.22), int(sh * 0.94)),
-            (int(sw * 0.44), int(sh * 0.66)),
+            (int(sw * 0.30), int(sh * 0.34)),
+            (int(sw * 0.11), int(sh * 0.50)),
+            (int(sw * 0.17), int(sh * 0.66)),
+            (int(sw * 0.10), int(sh * 0.82)),
+            (int(sw * 0.28), int(sh * 0.98)),
+            (int(sw * 0.48), int(sh * 0.80)),
+            (int(sw * 0.43), int(sh * 0.62)),
+            (int(sw * 0.50), int(sh * 0.48)),
         ],
         fill=COLOR_CHRISTMAS_GREEN,
-    )
-    # Leaf center veins in subtle gold highlight
-    draw.line(
-        [(int(sw * 0.34), int(sh * 0.25)), (int(sw * 0.78), int(sh * 0.23))],
-        fill=COLOR_CHRISTMAS_FRAME,
-        width=max(1, scale // 2),
-    )
-    draw.line(
-        [(int(sw * 0.25), int(sh * 0.34)), (int(sw * 0.23), int(sh * 0.78))],
-        fill=COLOR_CHRISTMAS_FRAME,
-        width=max(1, scale // 2),
     )
 
-    # Three berries clustered at the corner stem
-    berry_r = sw * 0.14
+    # Two bold red berries clustered at the corner stem
+    berry_r = sw * 0.16
     for cx, cy in (
-        (sw * 0.24, sh * 0.24),
-        (sw * 0.42, sh * 0.34),
-        (sw * 0.34, sh * 0.44),
+        (sw * 0.31, sh * 0.45),
+        (sw * 0.45, sh * 0.31),
     ):
         draw.ellipse(
             (cx - berry_r, cy - berry_r, cx + berry_r, cy + berry_r),
             fill=COLOR_CHRISTMAS_RED,
         )
 
-    # Crisp gold highlight glint on the main berry
-    glint_r = max(1.0, sw * 0.05)
-    gx, gy = sw * 0.21, sh * 0.20
+    # Warm-gold highlight accent at the berry crook
+    glint_r = max(1.0, sw * 0.075)
+    gx, gy = sw * 0.33, sh * 0.33
     draw.ellipse(
         (gx - glint_r, gy - glint_r, gx + glint_r, gy + glint_r),
         fill=COLOR_CHRISTMAS_FRAME,
@@ -173,67 +170,37 @@ def _render_santa_hat(hat_w: int, hat_h: int) -> Image.Image:
     layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
 
-    # Red cap crown curving from left side of brim up and drooping toward right pom-pom.
+    # Red cap crown curving up from left of brim and drooping to right pom-pom.
     crown_points = [
-        (int(sw * 0.12), int(sh * 0.78)),
-        (int(sw * 0.18), int(sh * 0.40)),
-        (int(sw * 0.32), int(sh * 0.12)),
-        (int(sw * 0.50), int(sh * 0.04)),
-        (int(sw * 0.68), int(sh * 0.12)),
-        (int(sw * 0.84), int(sh * 0.34)),
+        (int(sw * 0.09), int(sh * 0.82)),
+        (int(sw * 0.14), int(sh * 0.42)),
+        (int(sw * 0.28), int(sh * 0.14)),
+        (int(sw * 0.46), int(sh * 0.04)),
+        (int(sw * 0.66), int(sh * 0.11)),
+        (int(sw * 0.82), int(sh * 0.30)),
         (int(sw * 0.90), int(sh * 0.52)),
-        (int(sw * 0.78), int(sh * 0.56)),
-        (int(sw * 0.72), int(sh * 0.42)),
-        (int(sw * 0.66), int(sh * 0.78)),
+        (int(sw * 0.77), int(sh * 0.56)),
+        (int(sw * 0.70), int(sh * 0.40)),
+        (int(sw * 0.72), int(sh * 0.82)),
     ]
     draw.polygon(crown_points, fill=COLOR_CHRISTMAS_RED)
 
-    # Soft highlight rib along the upper crown curve
-    draw.line(
-        [
-            (int(sw * 0.26), int(sh * 0.34)),
-            (int(sw * 0.44), int(sh * 0.16)),
-            (int(sw * 0.64), int(sh * 0.20)),
-        ],
-        fill=COLOR_CHRISTMAS_FRAME,
-        width=max(2, scale // 2),
-        joint="curve",
-    )
-
-    # Plush cream brim spanning the lower 8 px (local y = 24..32 on a 32 px hat box)
-    brim_y0 = int(sh * 0.75)
+    # Cream trim band along the lower 8 px (local y = 32..40, canvas y = 58..66).
+    brim_y0 = int(sh * 0.80)
     brim_y1 = sh - 1
     draw.rounded_rectangle(
-        (int(sw * 0.05), brim_y0, int(sw * 0.79), brim_y1),
+        (int(sw * 0.04), brim_y0, int(sw * 0.79), brim_y1),
         radius=max(4, (brim_y1 - brim_y0) // 2),
         fill=COLOR_CHRISTMAS_CREAM,
     )
 
-    # Gold stitch accent line just above the brim
-    draw.line(
-        [(int(sw * 0.11), brim_y0), (int(sw * 0.73), brim_y0)],
-        fill=COLOR_CHRISTMAS_FRAME,
-        width=max(1, scale // 2),
-    )
-
-    # Fluffy cream pom-pom at the drooping tip on the right
+    # Cream pom-pom at the drooping right tip.
     pom_cx = sw * 0.88
-    pom_cy = sh * 0.54
-    pom_r = min(sw * 0.105, sh * 0.19)
+    pom_cy = sh * 0.57
+    pom_r = min(sw * 0.11, sh * 0.18)
     draw.ellipse(
         (pom_cx - pom_r, pom_cy - pom_r, pom_cx + pom_r, pom_cy + pom_r),
         fill=COLOR_CHRISTMAS_CREAM,
-    )
-    # Subtle highlight on pom-pom
-    hg_r = pom_r * 0.28
-    draw.ellipse(
-        (
-            pom_cx - pom_r * 0.32 - hg_r,
-            pom_cy - pom_r * 0.32 - hg_r,
-            pom_cx - pom_r * 0.32 + hg_r,
-            pom_cy - pom_r * 0.32 + hg_r,
-        ),
-        fill=COLOR_CHRISTMAS_FRAME,
     )
 
     return layer.resize((hat_w, hat_h), resample=Image.Resampling.LANCZOS)
@@ -318,13 +285,10 @@ def _paint_christmas(
 
         for px, py in pixels:
             occupied.add((px, py))
-        if diameter == 1:
-            snow_draw.point((x, y), fill=COLOR_CHRISTMAS_SNOW)
-        else:
-            snow_draw.rectangle(
-                (x, y, x + diameter - 1, y + diameter - 1),
-                fill=COLOR_CHRISTMAS_SNOW,
-            )
+        snow_draw.rectangle(
+            (x, y, x + diameter - 1, y + diameter - 1),
+            fill=COLOR_CHRISTMAS_SNOW,
+        )
         placed += 1
 
     canvas.alpha_composite(snow_layer)

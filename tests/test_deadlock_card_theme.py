@@ -44,6 +44,7 @@ from modules.deadlock.theme import (
     CHRISTMAS_FRAME_WIDTH,
     CHRISTMAS_MARGIN,
     CHRISTMAS_SNOW_COUNT,
+    CHRISTMAS_SNOW_DIAMETERS,
     CHRISTMAS_SNOW_RIGHT_INSET,
     CHRISTMAS_SNOW_SEED,
     CHRISTMAS_THEME,
@@ -423,9 +424,13 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
     def test_christmas_geometry_constants_and_boxes(self) -> None:
         self.assertEqual(CHRISTMAS_MARGIN, 24)
         self.assertEqual(CHRISTMAS_SNOW_RIGHT_INSET, 23)
-        self.assertEqual(CHRISTMAS_SNOW_COUNT, 96)
+        self.assertEqual(CHRISTMAS_SNOW_COUNT, 132)
         self.assertEqual(CHRISTMAS_SNOW_SEED, 1225)
-        self.assertEqual(christmas_hat_box((48, 48, 176, 176)), (84, 28, 140, 60))
+        self.assertEqual(CHRISTMAS_SNOW_DIAMETERS, (2, 3, 4))
+        self.assertEqual(CHRISTMAS_FRAME_WIDTH, 2)
+        self.assertEqual(CHRISTMAS_FRAME_INSET, 6)
+        self.assertEqual(CHRISTMAS_FRAME_RADIUS, 6)
+        self.assertEqual(christmas_hat_box((48, 48, 176, 176)), (78, 26, 146, 66))
 
         for w, h in (
             (CARD_WIDTH, CARD_HEIGHT),
@@ -435,10 +440,10 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
                 self.assertEqual(
                     christmas_corner_boxes(w, h),
                     (
-                        (12, 12, 24, 24),
-                        (w - 24, 12, w - 12, 24),
-                        (12, h - 24, 24, h - 12),
-                        (w - 24, h - 24, w - 12, h - 12),
+                        (8, 8, 24, 24),
+                        (w - 24, 8, w - 8, 24),
+                        (8, h - 24, 24, h - 8),
+                        (w - 24, h - 24, w - 8, h - 8),
                     ),
                 )
 
@@ -591,21 +596,31 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
             )
             snow_changes.append((x, y))
 
-        # 96 non-overlapping 1x1 or 2x2 snow dots must paint at least 96 pixels.
-        self.assertGreaterEqual(len(snow_changes), 96, "Expected at least 96 snow pixels in margins")
+        # 132 non-overlapping 2x2, 3x3, or 4x4 snow dots (4 to 16 px each) paint at least 528 pixels.
+        self.assertGreaterEqual(len(snow_changes), 528, "Expected at least 528 snow pixels in margins")
         self.assertGreater(hat_hits, 0, "Expected hat pixels in hat box")
         for idx, count in enumerate(corner_hits):
             self.assertGreater(count, 0, f"Expected ornament pixels in corner box {idx}")
 
-        # Verify straight frame segments are drawn along all four sides.
+        # Verify straight frame segments (width 2) are drawn along all four sides,
+        # and that every frame pixel remains pure frame gold (clear of snow and corner marks).
         inset = CHRISTMAS_FRAME_INSET
         radius = CHRISTMAS_FRAME_RADIUS
-        for y in range(inset + radius, h - inset - radius):
-            self.assertIn((inset, y), frame_changes)
-            self.assertIn((w - inset - 1, y), frame_changes)
-        for x in range(inset + radius, w - inset - radius):
-            self.assertIn((x, inset), frame_changes)
-            self.assertIn((x, h - inset - 1), frame_changes)
+        for offset in range(CHRISTMAS_FRAME_WIDTH):
+            for y in range(inset + radius, h - inset - radius):
+                self.assertIn((inset + offset, y), frame_changes)
+                self.assertIn((w - inset - 1 - offset, y), frame_changes)
+            for x in range(inset + radius, w - inset - radius):
+                self.assertIn((x, inset + offset), frame_changes)
+                self.assertIn((x, h - inset - 1 - offset), frame_changes)
+        frame_rgb = ImageColor.getrgb(COLOR_CHRISTMAS_FRAME)
+        themed_px = themed_img.load()
+        for fx, fy in frame_pixels:
+            self.assertEqual(
+                themed_px[fx, fy],
+                frame_rgb,
+                msg=f"Frame pixel ({fx}, {fy}) was overwritten",
+            )
 
     def test_christmas_profile_card_deterministic_and_confined_image_and_fallback_avatar(self) -> None:
         profile_data = _profile_fixture()
