@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageColor, ImageDraw
 
 import modules.deadlock.cog as deadlock_cog
 from modules.deadlock.card import (
@@ -23,6 +23,7 @@ from modules.deadlock.card import (
     COLOR_BG,
     COLOR_PANEL,
     COLOR_PANEL_BORDER,
+    COLOR_SURFACE,
     ProfileCardData,
     RecentMatch,
     render_profile_card,
@@ -42,6 +43,9 @@ from modules.deadlock.theme import (
     CHRISTMAS_FRAME_RADIUS,
     CHRISTMAS_FRAME_WIDTH,
     CHRISTMAS_MARGIN,
+    CHRISTMAS_SNOW_COUNT,
+    CHRISTMAS_SNOW_RIGHT_INSET,
+    CHRISTMAS_SNOW_SEED,
     CHRISTMAS_THEME,
     COLOR_CHRISTMAS_FRAME,
     DEFAULT_THEME,
@@ -285,6 +289,29 @@ def _in_box(x: int, y: int, box: tuple[int, int, int, int]) -> bool:
     return box[0] <= x < box[2] and box[1] <= y < box[3]
 
 
+def _boxes_overlap(
+    a: tuple[int, int, int, int],
+    b: tuple[int, int, int, int],
+) -> bool:
+    return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+
+def _fallback_initial_pixels(img: Image.Image) -> list[tuple[int, int]]:
+    surface_rgb = ImageColor.getrgb(COLOR_SURFACE)
+    left, top, right, bottom = AVATAR_BOX
+    cx = (left + right - 1) / 2.0
+    cy = (top + bottom - 1) / 2.0
+    # Stay strictly inside the 64 px radius / 2 px avatar outline.
+    max_r_sq = 58.0 * 58.0
+    px = img.load()
+    return [
+        (x, y)
+        for y in range(top, bottom)
+        for x in range(left, right)
+        if (x - cx) ** 2 + (y - cy) ** 2 <= max_r_sq and px[x, y] != surface_rgb
+    ]
+
+
 def _make_config_db() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE config (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)")
@@ -393,6 +420,74 @@ class ResolveCardThemeTests(unittest.TestCase):
 
 
 class ChristmasPainterAndRendererTests(unittest.TestCase):
+    def test_christmas_geometry_constants_and_boxes(self) -> None:
+        self.assertEqual(CHRISTMAS_MARGIN, 24)
+        self.assertEqual(CHRISTMAS_SNOW_RIGHT_INSET, 23)
+        self.assertEqual(CHRISTMAS_SNOW_COUNT, 96)
+        self.assertEqual(CHRISTMAS_SNOW_SEED, 1225)
+        self.assertEqual(christmas_hat_box((48, 48, 176, 176)), (84, 28, 140, 60))
+
+        for w, h in (
+            (CARD_WIDTH, CARD_HEIGHT),
+            (MATCH_CARD_WIDTH, MATCH_CARD_HEIGHT),
+        ):
+            with self.subTest(size=(w, h)):
+                self.assertEqual(
+                    christmas_corner_boxes(w, h),
+                    (
+                        (12, 12, 24, 24),
+                        (w - 24, 12, w - 12, 24),
+                        (12, h - 24, 24, h - 12),
+                        (w - 24, h - 24, w - 12, h - 12),
+                    ),
+                )
+
+    def test_renderers_invoke_theme_paint_hook_contract(self) -> None:
+        profile_data = _profile_fixture()
+        match_data = _match_fixture(include_avatar=True)
+
+        profile_calls: list[tuple[tuple[int, int], str, tuple[int, int, int, int] | None]] = []
+
+        def profile_spy(
+            canvas: Image.Image,
+            avatar_box: tuple[int, int, int, int] | None,
+        ) -> None:
+            self.assertIsInstance(canvas, Image.Image)
+            profile_calls.append((canvas.size, canvas.mode, avatar_box))
+
+        render_profile_card(profile_data, theme=Theme("x", "X", profile_spy))
+        self.assertEqual(
+            profile_calls,
+            [((CARD_WIDTH, CARD_HEIGHT), "RGBA", (48, 48, 176, 176))],
+        )
+
+        match_calls: list[tuple[tuple[int, int], str, tuple[int, int, int, int] | None]] = []
+
+        def match_spy(
+            canvas: Image.Image,
+            avatar_box: tuple[int, int, int, int] | None,
+        ) -> None:
+            self.assertIsInstance(canvas, Image.Image)
+            match_calls.append((canvas.size, canvas.mode, avatar_box))
+
+        render_match_card(match_data, theme=Theme("x", "X", match_spy))
+        self.assertEqual(
+            match_calls,
+            [((MATCH_CARD_WIDTH, MATCH_CARD_HEIGHT), "RGBA", (48, 48, 176, 176))],
+        )
+
+        # A theme with paint=None performs no extra painting on either card.
+        noop_theme = Theme("noop", "Noop", None)
+        self.assertIsNone(noop_theme.paint)
+        self.assertEqual(
+            _decode_rgb(render_profile_card(profile_data, theme=noop_theme)).tobytes(),
+            _decode_rgb(render_profile_card(profile_data, theme=DEFAULT_THEME)).tobytes(),
+        )
+        self.assertEqual(
+            _decode_rgb(render_match_card(match_data, theme=noop_theme)).tobytes(),
+            _decode_rgb(render_match_card(match_data, theme=DEFAULT_THEME)).tobytes(),
+        )
+
     def test_implicit_and_explicit_default_match_decoded_rgb_on_both_cards(self) -> None:
         avatar = _make_sample_png((128, 128), (180, 90, 90, 255))
         emblem = _make_sample_png((160, 160), (90, 110, 220, 255))
@@ -422,6 +517,8 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
         default_png: bytes,
         christmas_png: bytes,
         expected_size: tuple[int, int],
+        *,
+        check_fallback_initial: bool = False,
     ) -> None:
         base_img = _decode_rgb(default_png)
         themed_img = _decode_rgb(christmas_png)
@@ -434,11 +531,29 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
         assert hat_box is not None
         frame_pixels = _frame_pixel_set(w, h)
 
-        # Hat stays strictly left of header text (x=200) and clear of fallback initial.
+        # Hat stays strictly left of header text (x=200).
         self.assertLessEqual(hat_box[2], 200)
 
         changed = _changed_pixels(base_img, themed_img)
         self.assertTrue(changed)
+
+        if check_fallback_initial:
+            initial_pixels = _fallback_initial_pixels(base_img)
+            self.assertTrue(initial_pixels, "Expected drawn fallback initial pixels inside avatar")
+            initial_bbox = (
+                min(x for x, _ in initial_pixels),
+                min(y for _, y in initial_pixels),
+                max(x for x, _ in initial_pixels) + 1,
+                max(y for _, y in initial_pixels) + 1,
+            )
+            self.assertFalse(
+                _boxes_overlap(hat_box, initial_bbox),
+                msg=f"Hat box {hat_box} overlaps fallback initial {initial_bbox}",
+            )
+            self.assertTrue(
+                set(changed).isdisjoint(initial_pixels),
+                msg="Christmas overlay modified drawn fallback initial pixels",
+            )
 
         snow_changes: list[tuple[int, int]] = []
         frame_changes: set[tuple[int, int]] = set()
@@ -476,7 +591,8 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
             )
             snow_changes.append((x, y))
 
-        self.assertGreater(len(snow_changes), 0, "Expected snow pixels in margins")
+        # 96 non-overlapping 1x1 or 2x2 snow dots must paint at least 96 pixels.
+        self.assertGreaterEqual(len(snow_changes), 96, "Expected at least 96 snow pixels in margins")
         self.assertGreater(hat_hits, 0, "Expected hat pixels in hat box")
         for idx, count in enumerate(corner_hits):
             self.assertGreater(count, 0, f"Expected ornament pixels in corner box {idx}")
@@ -518,7 +634,12 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
                     theme=CHRISTMAS_THEME,
                 )
                 self.assertEqual(first, second)
-                self._assert_christmas_diff(default_png, first, (CARD_WIDTH, CARD_HEIGHT))
+                self._assert_christmas_diff(
+                    default_png,
+                    first,
+                    (CARD_WIDTH, CARD_HEIGHT),
+                    check_fallback_initial=(avatar is None),
+                )
 
     def test_christmas_match_card_deterministic_and_confined_image_and_fallback_avatar(self) -> None:
         for include_avatar in (True, False):
@@ -532,6 +653,7 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
                     default_png,
                     first,
                     (MATCH_CARD_WIDTH, MATCH_CARD_HEIGHT),
+                    check_fallback_initial=(not include_avatar),
                 )
 
     def test_avatar_box_none_skips_only_hat_pixels(self) -> None:
@@ -739,19 +861,30 @@ class CogLiveThemeResolutionTests(unittest.IsolatedAsyncioTestCase):
                     emblem_url=None,
                 )
             )
-            await asyncio.wait_for(first_fetch_started.wait(), timeout=2.0)
+            try:
+                await asyncio.wait_for(first_fetch_started.wait(), timeout=2.0)
 
-            # Switch DB theme while the Default render is in flight.
-            _set_db_theme(self.writer_conn, "christmas")
-            xmas_png = await cog._get_profile_card_png(
-                account_id=408107262,
-                season_id=2,
-                card_data=data,
-                avatar_url=None,
-                emblem_url=None,
-            )
+                # Switch DB theme while the Default render is in flight.
+                _set_db_theme(self.writer_conn, "christmas")
+                xmas_png = await asyncio.wait_for(
+                    cog._get_profile_card_png(
+                        account_id=408107262,
+                        season_id=2,
+                        card_data=data,
+                        avatar_url=None,
+                        emblem_url=None,
+                    ),
+                    timeout=5.0,
+                )
+            finally:
+                release_first_fetch.set()
+                if not default_task.done():
+                    try:
+                        await asyncio.wait_for(default_task, timeout=5.0)
+                    except BaseException:
+                        default_task.cancel()
+                        raise
 
-            release_first_fetch.set()
             default_png = await default_task
 
         self.assertEqual(set(rendered_slugs), {"default", "christmas"})
