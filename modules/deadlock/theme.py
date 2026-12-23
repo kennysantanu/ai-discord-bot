@@ -30,11 +30,11 @@ CHRISTMAS_SNOW_RIGHT_INSET = 23
 CHRISTMAS_FRAME_INSET = 6
 CHRISTMAS_FRAME_RADIUS = 6
 CHRISTMAS_FRAME_WIDTH = 2
-CHRISTMAS_CORNER_BOX_OUTER = 8
-CHRISTMAS_CORNER_BOX_INNER = 24
+CHRISTMAS_CORNER_BOX_OUTER = 0
+CHRISTMAS_CORNER_BOX_INNER = 60
 CHRISTMAS_SNOW_COUNT = 132
 CHRISTMAS_SNOW_SEED = 1225
-CHRISTMAS_SNOW_DIAMETERS: tuple[int, ...] = (2, 3, 4)
+CHRISTMAS_SNOW_DIAMETERS: tuple[int, ...] = (2, 3, 4, 5, 6, 8)
 CHRISTMAS_HAT_OFFSETS: tuple[int, int, int, int] = (30, -22, 98, 18)
 
 
@@ -106,8 +106,7 @@ def _render_holly_corner(box_w: int, box_h: int, *, flip_x: bool, flip_y: bool) 
     draw = ImageDraw.Draw(tile)
 
     # Top-left canonical orientation: two bold holly leaves fanning right and
-    # down, two red berries at the crook, and a warm-gold highlight. Kept clear
-    # of the outer corner pixels (0,0), (1,0), (0,1) occupied by the 2 px frame.
+    # down, two red berries at the crook, and a warm-gold highlight.
     draw.polygon(
         [
             (int(sw * 0.34), int(sh * 0.30)),

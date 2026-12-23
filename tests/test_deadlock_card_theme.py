@@ -426,7 +426,7 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
         self.assertEqual(CHRISTMAS_SNOW_RIGHT_INSET, 23)
         self.assertEqual(CHRISTMAS_SNOW_COUNT, 132)
         self.assertEqual(CHRISTMAS_SNOW_SEED, 1225)
-        self.assertEqual(CHRISTMAS_SNOW_DIAMETERS, (2, 3, 4))
+        self.assertEqual(CHRISTMAS_SNOW_DIAMETERS, (2, 3, 4, 5, 6, 8))
         self.assertEqual(CHRISTMAS_FRAME_WIDTH, 2)
         self.assertEqual(CHRISTMAS_FRAME_INSET, 6)
         self.assertEqual(CHRISTMAS_FRAME_RADIUS, 6)
@@ -440,10 +440,10 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
                 self.assertEqual(
                     christmas_corner_boxes(w, h),
                     (
-                        (8, 8, 24, 24),
-                        (w - 24, 8, w - 8, 24),
-                        (8, h - 24, 24, h - 8),
-                        (w - 24, h - 24, w - 8, h - 8),
+                        (0, 0, 60, 60),
+                        (w - 60, 0, w, 60),
+                        (0, h - 60, 60, h),
+                        (w - 60, h - 60, w, h),
                     ),
                 )
 
@@ -568,9 +568,13 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
         for x, y in changed:
             in_hat = _in_box(x, y, hat_box)
             in_margin = is_in_christmas_margin(x, y, w, h)
+            in_corner = any(_in_box(x, y, box) for box in corner_boxes)
             self.assertTrue(
-                in_margin or in_hat,
-                msg=f"Unexpected changed pixel outside margins and hat box: ({x}, {y})",
+                in_margin or in_corner or in_hat,
+                msg=(
+                    "Unexpected changed pixel outside margins, corner boxes, "
+                    f"and hat box: ({x}, {y})"
+                ),
             )
             if in_hat:
                 hat_hits += 1
@@ -596,15 +600,20 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
             )
             snow_changes.append((x, y))
 
-        # 132 non-overlapping 2x2, 3x3, or 4x4 snow dots (4 to 16 px each) paint at least 528 pixels.
-        self.assertGreaterEqual(len(snow_changes), 528, "Expected at least 528 snow pixels in margins")
+        # 132 non-overlapping snow dots with diameters (2, 3, 4, 5, 6, 8) (4 to 64 px each;
+        # theoretical floor 528 px, actual ~2800-2911 px) safely exceed 2000 px.
+        self.assertGreaterEqual(
+            len(snow_changes),
+            2000,
+            "Expected at least 2000 snow pixels in margins",
+        )
         self.assertGreater(hat_hits, 0, "Expected hat pixels in hat box")
         for idx, count in enumerate(corner_hits):
-            self.assertGreater(count, 0, f"Expected ornament pixels in corner box {idx}")
+            self.assertGreater(count, 0, f"Expected holly pixels in corner box {idx}")
 
         # Verify straight frame segments (width 2) are drawn along all four sides,
-        # and that every frame pixel remains pure frame gold after the corner marks draw.
-        # The painter places snow clear of the frame before compositing the frame on top.
+        # and that every frame pixel outside the corner boxes remains pure frame gold
+        # (corner holly intentionally overlaps the frame corners).
         inset = CHRISTMAS_FRAME_INSET
         radius = CHRISTMAS_FRAME_RADIUS
         for offset in range(CHRISTMAS_FRAME_WIDTH):
@@ -617,10 +626,12 @@ class ChristmasPainterAndRendererTests(unittest.TestCase):
         frame_rgb = ImageColor.getrgb(COLOR_CHRISTMAS_FRAME)
         themed_px = themed_img.load()
         for fx, fy in frame_pixels:
+            if any(_in_box(fx, fy, box) for box in corner_boxes):
+                continue
             self.assertEqual(
                 themed_px[fx, fy],
                 frame_rgb,
-                msg=f"Frame pixel ({fx}, {fy}) was overwritten",
+                msg=f"Frame pixel ({fx}, {fy}) outside corner boxes was overwritten",
             )
 
     def test_christmas_profile_card_deterministic_and_confined_image_and_fallback_avatar(self) -> None:
