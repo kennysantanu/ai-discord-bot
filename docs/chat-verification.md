@@ -125,16 +125,18 @@ fixture suite exercises simulated responses. Do not deploy as part of verificati
    rejection, and a full fake-provider → fake-SearXNG → fake-provider canary round
    trip verifying query/title/snippet log redaction.
 2. **Isolated Compose verification**: use a dedicated project (`-p aibot-verify`)
-   with a disposable env file (`AIBOT_PANEL_PUBLISH_PORT=18080`,
-   `AIBOT_SEARXNG_PUBLISH_PORT=18888`, dummy Discord settings) without touching
-   production data or volumes. Validate `docker compose config --format json` for
-   base and `docker-compose.chat.yml`, verify `searxng` publishes only
-   `127.0.0.1:<port>:8080` and joins only the non-internal bridge `search`
-   network, confirm `bot` receives `AIBOT_SEARXNG_ORIGIN`, and run a one-shot
-   `bot` probe (`--no-deps`) testing `/healthz`, the real `aibot.core.searxng`
-   client, and a raw `timeout_limit=10` JSON query completing under `3.5` seconds.
-   Confirm `127.0.0.1:18888/healthz` answers on loopback and fails from a LAN peer,
-   repeat after `docker compose restart searxng`, and clean up with `down -v`.
+   with a disposable env file (`AIBOT_PANEL_PUBLISH_PORT=18080`, dummy Discord
+   settings) without touching production data or volumes. Validate
+   `docker compose config --format json` for the base file and again with the
+   `docker-compose.chat.yml` overlay. Confirm `searxng`
+   publishes no host port, joins only the non-internal `search` bridge, and
+   `bot` receives `AIBOT_SEARXNG_ORIGIN=http://searxng:8080`.
+   Run the [in-container health probe](operations.md#local-searxng-search-service)
+   in the verification project with its env file. From a one-shot `bot`
+   container (`--no-deps`), check `/healthz` at the internal origin, exercise the
+   real `aibot.core.searxng` client, and confirm a raw `timeout_limit=10` JSON
+   query completes under `3.5` seconds. Repeat the probes after restarting
+   `searxng`, then run `down -v` for the verification project.
 3. **Gateway timing and Discord smoke test**: before opting in any live channel,
    measure repeated max-length (`max_tokens: 512`) round-one direct answers with
    tools advertised and verify p95 is at or below the derived first-round cap

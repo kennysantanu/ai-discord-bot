@@ -2723,7 +2723,9 @@ class TestSearxngComposeFilesStatic(unittest.TestCase):
         env_example = (root / "stack.env.example").read_text(encoding="utf-8")
 
         self.assertIn("AIBOT_SEARXNG_ORIGIN: ${AIBOT_SEARXNG_ORIGIN:-http://searxng:8080}", compose_text)
-        self.assertIn('"127.0.0.1:${AIBOT_SEARXNG_PUBLISH_PORT:-8888}:8080"', compose_text)
+        searxng_service = re.search(r"(?ms)^  searxng:\n.*?(?=^ {0,2}[^\s#]|\Z)", compose_text)
+        self.assertIsNotNone(searxng_service)
+        self.assertNotRegex(searxng_service.group(), r"(?m)^    [\"']?ports[\"']?[ \t]*:")
         self.assertIn("driver: bridge", compose_text)
         self.assertNotIn("internal: true", compose_text)
         self.assertIn("start_period: 20s", compose_text)
@@ -2749,8 +2751,7 @@ class TestSearxngComposeFilesStatic(unittest.TestCase):
         self.assertIn("request_timeout: 2.0", settings_text)
         self.assertIn("max_request_timeout: 2.5", settings_text)
 
-        self.assertIn("AIBOT_SEARXNG_ORIGIN=http://searxng:8080", env_example)
-        self.assertIn("AIBOT_SEARXNG_PUBLISH_PORT=8888", env_example)
+        self.assertNotRegex(env_example, r"(?m)^[ \t]*(?:export[ \t]+)?AIBOT_SEARXNG_\w+[ \t]*=")
 
 
 if __name__ == "__main__":

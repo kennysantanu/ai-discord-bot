@@ -116,9 +116,18 @@ on a separate non-internal `search` bridge network:
   leaving chat available.
 - `panel` stays on `default` only. `searxng` joins `search` only and receives no
   application volume, Discord token, or provider API key.
-- `searxng` publishes `"127.0.0.1:${AIBOT_SEARXNG_PUBLISH_PORT:-8888}:8080"` on
-  loopback only for host health checks (`127.0.0.1:8888/healthz`). Confirm from a
-  LAN peer that the published port is unreachable before opting in any channel.
+- `searxng` publishes no host port. Check its health from inside the container.
+  The command prints `200` when healthy.
+
+  ```sh
+  docker compose --env-file stack.env exec -T searxng \
+    /usr/local/searxng/.venv/bin/python -c \
+    "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=1.5); print(r.status); raise SystemExit(r.status != 200)"
+  ```
+
+  For a stack running under a different project name, such as a Portainer stack,
+  pass `-p <stack>` to target its container, or run the Python command in the
+  container console.
 - Container logs use Docker's `local` driver (`max-size: "5m"`, `max-file: "2"`)
   with Granian HTTP access logs disabled (`GRANIAN_LOG_ACCESS_ENABLED=false`) so
   search queries are not retained in request logs.
