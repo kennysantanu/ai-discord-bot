@@ -83,8 +83,6 @@ services:
     pull_policy: build
     networks:
       - search
-    ports:
-      - "127.0.0.1:${AIBOT_SEARXNG_PUBLISH_PORT:-8888}:8080"
     restart: unless-stopped
     logging:
       driver: local
