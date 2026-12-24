@@ -157,6 +157,11 @@ from aibot.panel.auth import (
 )
 
 from aibot.panel.reaction_roles import register_reaction_role_routes
+from modules.deadlock.theme import (
+    CARD_THEME_CONFIG_KEY,
+    THEMES as DEADLOCK_CARD_THEMES,
+    resolve_card_theme,
+)
 
 logger = get_logger("aibot.panel.http")
 
@@ -229,6 +234,7 @@ NOTICES: dict[str, tuple[str, str, str]] = {
     "feature-updated": ("success", "Feature setting saved", "/features"),
     "feature-pending": ("info", "Feature change pending.", "/features"),
     "feature-failed": ("warning", "Could not apply the feature change.", "/features"),
+    "card-theme-saved": ("success", "Card theme saved", "/features"),
     "reaction-role-created": (
         "success",
         "Reaction role board created and queued for posting.",
@@ -971,6 +977,17 @@ def _load_features_view(
             }
         )
     return items
+
+
+def _load_features_page_context(
+    conn: sqlite3.Connection,
+    manifests: tuple[FeatureManifest, ...],
+) -> dict[str, Any]:
+    return {
+        "features": _load_features_view(conn, manifests),
+        "card_theme": resolve_card_theme(conn).slug,
+        "card_themes": tuple(DEADLOCK_CARD_THEMES.values()),
+    }
 
 
 def _current_guild_id(conn: sqlite3.Connection) -> str | None:
@@ -2179,13 +2196,94 @@ def create_app(
 
     @app.get("/features")
     async def features_get(request: Request) -> Response:
-        with db_lock:
-            features = _load_features_view(active_conn, manifest_tuple)
+        try:
+            with db_lock:
+                page_ctx = _load_features_page_context(active_conn, manifest_tuple)
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
         return templates.TemplateResponse(
             request,
             "features.html",
-            _template_ctx(request, features=features, error=None),
+            _template_ctx(request, error=None, **page_ctx),
         )
+
+    @app.post("/features/deadlock/card-theme")
+    async def features_deadlock_card_theme_post(request: Request) -> Response:
+        form = await request.form()
+        csrf_error = _check_csrf(request, form.get("csrf_token"))
+        if csrf_error is not None:
+            return csrf_error
+
+        raw_values = form.getlist("card_theme")
+        selected = (
+            raw_values[0]
+            if len(raw_values) == 1 and isinstance(raw_values[0], str)
+            else None
+        )
+        if selected is None or selected not in DEADLOCK_CARD_THEMES:
+            try:
+                with db_lock:
+                    page_ctx = _load_features_page_context(active_conn, manifest_tuple)
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+            return templates.TemplateResponse(
+                request,
+                "features.html",
+                _template_ctx(
+                    request,
+                    status_code=400,
+                    error="Invalid card theme.",
+                    **page_ctx,
+                ),
+                status_code=400,
+            )
+
+        now_iso = clock().astimezone(timezone.utc).isoformat()
+        try:
+            with db_lock:
+                with transaction(active_conn):
+                    previous = resolve_card_theme(active_conn).slug
+                    active_conn.execute(
+                        "INSERT INTO config (key, value_json) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                        (CARD_THEME_CONFIG_KEY, json.dumps(selected)),
+                    )
+                    change = json.dumps(
+                        {"previous": previous, "selected": selected},
+                        sort_keys=True,
+                    )
+                    active_conn.execute(
+                        "INSERT INTO audit_log (at, actor, action, target, change_json) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (
+                            now_iso,
+                            PANEL_ACTOR,
+                            "deadlock.card_theme.set",
+                            CARD_THEME_CONFIG_KEY,
+                            change,
+                        ),
+                    )
+        except sqlite3.OperationalError:
+            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+        except sqlite3.Error:
+            try:
+                with db_lock:
+                    page_ctx = _load_features_page_context(active_conn, manifest_tuple)
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+            return templates.TemplateResponse(
+                request,
+                "features.html",
+                _template_ctx(
+                    request,
+                    status_code=500,
+                    error="Could not save card theme due to a database error.",
+                    **page_ctx,
+                ),
+                status_code=500,
+            )
+
+        return RedirectResponse("/features?notice=card-theme-saved", status_code=303)
 
     @app.post("/features/{key}")
     async def features_toggle_post(request: Request, key: str) -> Response:
@@ -2209,15 +2307,19 @@ def create_app(
                 except sqlite3.OperationalError:
                     return _feature_json_error(key, _DB_BUSY_MESSAGE, 503)
                 return JSONResponse(payload, status_code=400)
-            with db_lock:
-                features = _load_features_view(active_conn, manifest_tuple)
+            try:
+                with db_lock:
+                    page_ctx = _load_features_page_context(active_conn, manifest_tuple)
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
             return templates.TemplateResponse(
                 request,
                 "features.html",
                 _template_ctx(
                     request,
-                    features=features,
+                    status_code=400,
                     error="Invalid toggle value.",
+                    **page_ctx,
                 ),
                 status_code=400,
             )
@@ -2236,12 +2338,15 @@ def create_app(
         except UnknownFeatureError as exc:
             if is_json:
                 return _feature_json_error(key, str(exc), 404)
-            with db_lock:
-                features = _load_features_view(active_conn, manifest_tuple)
+            try:
+                with db_lock:
+                    page_ctx = _load_features_page_context(active_conn, manifest_tuple)
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
             return templates.TemplateResponse(
                 request,
                 "features.html",
-                _template_ctx(request, features=features, error=str(exc)),
+                _template_ctx(request, status_code=400, error=str(exc), **page_ctx),
                 status_code=400,
             )
         except ToggleError as exc:
@@ -2256,12 +2361,15 @@ def create_app(
                 except sqlite3.OperationalError:
                     return _feature_json_error(key, _DB_BUSY_MESSAGE, 503)
                 return JSONResponse(rej_payload, status_code=400)
-            with db_lock:
-                features = _load_features_view(active_conn, manifest_tuple)
+            try:
+                with db_lock:
+                    page_ctx = _load_features_page_context(active_conn, manifest_tuple)
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
             return templates.TemplateResponse(
                 request,
                 "features.html",
-                _template_ctx(request, features=features, error=str(exc)),
+                _template_ctx(request, status_code=400, error=str(exc), **page_ctx),
                 status_code=400,
             )
         except sqlite3.OperationalError:

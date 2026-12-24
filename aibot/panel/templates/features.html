@@ -84,6 +84,33 @@
         <span class="feature-reason-label">Reason:</span>
         <span data-feature-reason-text>{{ f.reason or "" }}</span>
       </div>
+      {% if f.key == "deadlock" %}
+      <form
+        method="post"
+        action="/features/deadlock/card-theme"
+        class="feature-card-theme-form"
+        data-card-theme-form
+      >
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field feature-card-theme-field">
+          <label for="deadlock-card-theme">Card theme</label>
+          <div class="feature-card-theme-controls">
+            <select
+              id="deadlock-card-theme"
+              name="card_theme"
+              data-card-theme-select
+            >
+              {% for theme in card_themes %}
+              <option value="{{ theme.slug }}"{% if card_theme == theme.slug %} selected{% endif %}>{{ theme.label }}</option>
+              {% endfor %}
+            </select>
+            <span class="feature-fallback-control">
+              <button type="submit" class="btn btn-secondary">Save</button>
+            </span>
+          </div>
+        </div>
+      </form>
+      {% endif %}
       {% if f.key == "reaction_roles" %}
       <div class="feature-extra-links">
         <a href="/reaction-roles" class="btn btn-secondary">Manage reaction role boards</a>

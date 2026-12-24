@@ -29,6 +29,7 @@ from modules.deadlock.cog import (
     item_icon_url,
 )
 from modules.deadlock.matchcard import MatchCardData
+from modules.deadlock.theme import DEFAULT_THEME
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -680,9 +681,9 @@ class DeadlockLastCommandTests(unittest.IsolatedAsyncioTestCase):
         captured_data: list[MatchCardData] = []
         orig_render = deadlock_cog.render_match_card
 
-        def _spy_render(card_data: MatchCardData) -> bytes:
+        def _spy_render(card_data: MatchCardData, *, theme=DEFAULT_THEME) -> bytes:
             captured_data.append(card_data)
-            return orig_render(card_data)
+            return orig_render(card_data, theme=theme)
 
         with mock.patch.object(deadlock_cog, "render_match_card", side_effect=_spy_render):
             await cog.last.callback(cog, interaction, "Zoidus")
@@ -936,9 +937,9 @@ class DeadlockLastCommandTests(unittest.IsolatedAsyncioTestCase):
         captured: list[MatchCardData] = []
         orig_render = deadlock_cog.render_match_card
 
-        def _spy_render(card_data: MatchCardData) -> bytes:
+        def _spy_render(card_data: MatchCardData, *, theme=DEFAULT_THEME) -> bytes:
             captured.append(card_data)
-            return orig_render(card_data)
+            return orig_render(card_data, theme=theme)
 
         interaction = _FakeInteraction()
         with mock.patch.object(deadlock_cog, "render_match_card", side_effect=_spy_render):
@@ -958,9 +959,9 @@ class DeadlockLastCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         captured_fail: list[MatchCardData] = []
 
-        def _spy_render_fail(card_data: MatchCardData) -> bytes:
+        def _spy_render_fail(card_data: MatchCardData, *, theme=DEFAULT_THEME) -> bytes:
             captured_fail.append(card_data)
-            return orig_render(card_data)
+            return orig_render(card_data, theme=theme)
 
         interaction_fail = _FakeInteraction()
         with mock.patch.object(deadlock_cog, "render_match_card", side_effect=_spy_render_fail):

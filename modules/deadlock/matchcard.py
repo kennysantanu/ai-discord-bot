@@ -37,6 +37,7 @@ from modules.deadlock.card import (
     _load_font,
     _truncate_text,
 )
+from modules.deadlock.theme import DEFAULT_THEME, Theme
 
 MATCH_CARD_WIDTH = CARD_WIDTH
 MATCH_CARD_HEIGHT = 1622
@@ -1258,7 +1259,11 @@ def _draw_team_block(
         )
 
 
-def render_match_card(data: MatchCardData) -> bytes:
+def render_match_card(
+    data: MatchCardData,
+    *,
+    theme: Theme = DEFAULT_THEME,
+) -> bytes:
     """Render a Deadlock post-match result card as PNG bytes."""
     canvas = Image.new("RGBA", (MATCH_CARD_WIDTH, MATCH_CARD_HEIGHT), COLOR_BG)
     draw = ImageDraw.Draw(canvas)
@@ -1578,6 +1583,12 @@ def render_match_card(data: MatchCardData) -> bytes:
         font_stat=font_stat,
         font_mvp=font_mvp,
     )
+
+    if theme.paint is not None:
+        theme.paint(
+            canvas,
+            (_AVATAR_X, _AVATAR_Y, _AVATAR_X + _AVATAR_SIZE, _AVATAR_Y + _AVATAR_SIZE),
+        )
 
     out = io.BytesIO()
     canvas.convert("RGB").save(out, format="PNG", optimize=True)

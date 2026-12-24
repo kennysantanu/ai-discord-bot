@@ -1030,6 +1030,26 @@
 (function () {
   "use strict";
 
+  var themeForm = document.querySelector("[data-card-theme-form]");
+  if (!themeForm) {
+    return;
+  }
+  var themeSelect = themeForm.querySelector("[data-card-theme-select]");
+  if (!themeSelect) {
+    return;
+  }
+  themeSelect.addEventListener("change", function () {
+    if (typeof themeForm.requestSubmit === "function") {
+      themeForm.requestSubmit();
+    } else {
+      themeForm.submit();
+    }
+  });
+})();
+
+(function () {
+  "use strict";
+
   function byId(id) {
     return document.getElementById(id);
   }
