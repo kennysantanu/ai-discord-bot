@@ -45,19 +45,19 @@ from aibot.core.registry import MANIFESTS, REQUIRED_INTENTS, seed_features
 from aibot.panel.auth import (
     PANEL_ACTOR,
     PROD_SESSION_COOKIE_NAME,
-    SESSION_COOKIE_NAME,
     SESSION_IDLE_TTL,
     SESSION_SECRET_CONFIG_KEY,
     SETTINGS_PASSWORD_ACCOUNT,
     SETTINGS_PASSWORD_MAX_FAILURES,
-    SETUP_COOKIE_NAME,
     create_credential,
     create_session,
     get_credential_hash,
     hash_session_token,
     needs_setup,
     record_login_failure,
+    session_cookie_name,
     set_credential,
+    setup_cookie_name,
     verify_credential,
 )
 
@@ -213,6 +213,7 @@ class TestPanelApp(unittest.TestCase):
             panel_port=8080,
             session_secret=Secret(self.session_secret),
         )
+        self.cookie_name = session_cookie_name(self.config.env, self.session_secret)
         self.app = create_app(
             self.config,
             self.conn,
@@ -311,6 +312,7 @@ class TestPanelApp(unittest.TestCase):
             )
 
             # Complete setup on app1, then restart app2 without env secret: session stays valid.
+            generated_cookie_name = session_cookie_name(no_secret_cfg.env, generated_secret)
             with TestClient(app1) as client1:
                 get_setup = client1.get("/setup")
                 self.assertEqual(get_setup.status_code, 200)
@@ -325,7 +327,7 @@ class TestPanelApp(unittest.TestCase):
                     follow_redirects=False,
                 )
                 self.assertEqual(done.status_code, 303)
-                session_cookie = client1.cookies.get(SESSION_COOKIE_NAME)
+                session_cookie = client1.cookies.get(generated_cookie_name)
                 self.assertTrue(session_cookie)
 
             app2 = self._create_app(no_secret_cfg, fresh_conn, now_fn=self.clock)
@@ -335,7 +337,7 @@ class TestPanelApp(unittest.TestCase):
             ).fetchone()
             self.assertEqual(json.loads(row2["value_json"]), generated_secret)
             with TestClient(app2) as client2:
-                client2.cookies.set(SESSION_COOKIE_NAME, session_cookie)
+                client2.cookies.set(generated_cookie_name, session_cookie)
                 self.assertEqual(client2.get("/api/status").status_code, 200)
 
             # run_panel starts cleanly with no env secrets.
@@ -424,15 +426,17 @@ class TestPanelApp(unittest.TestCase):
         self.assertEqual(ok.headers["location"], "/?notice=signed-in")
         self.assertEqual(self.sleeps[-1], 4.0)
         set_cookie = ok.headers.get("set-cookie", "")
-        self.assertIn(f"{SESSION_COOKIE_NAME}=", set_cookie)
-        self.assertNotIn(f"{PROD_SESSION_COOKIE_NAME}=", set_cookie)
+        test_cookie_name = session_cookie_name("test", self.session_secret)
+        prod_cookie_name = session_cookie_name("prod", self.session_secret)
+        self.assertIn(f"{test_cookie_name}=", set_cookie)
+        self.assertNotIn(f"{PROD_SESSION_COOKIE_NAME}", set_cookie)
         self.assertIn("HttpOnly", set_cookie)
         self.assertIn("SameSite=lax", set_cookie)
         self.assertIn("Path=/", set_cookie)
         self.assertNotIn("Secure", set_cookie)  # env="test" -> no Secure flag
         self.assertNotIn("Domain=", set_cookie)
 
-        # Verify __Host-aibot_session with Secure, Path=/, no Domain when AIBOT_ENV=prod.
+        # Verify __Host-aibot_session_<suffix> with Secure, Path=/, no Domain when AIBOT_ENV=prod.
         prod_cfg = Config(
             env="prod",
             db_path=self.db_path,
@@ -455,7 +459,7 @@ class TestPanelApp(unittest.TestCase):
             )
             self.assertEqual(prod_resp.status_code, 303)
             prod_cookie = prod_resp.headers.get("set-cookie", "")
-            self.assertIn(f"{PROD_SESSION_COOKIE_NAME}=", prod_cookie)
+            self.assertIn(f"{prod_cookie_name}=", prod_cookie)
             self.assertIn("Secure", prod_cookie)
             self.assertIn("Path=/", prod_cookie)
             self.assertIn("HttpOnly", prod_cookie)
@@ -465,7 +469,7 @@ class TestPanelApp(unittest.TestCase):
 
         # Dev cookie name is not accepted by prod app.
         with TestClient(prod_app, base_url="https://testserver") as wrong_cookie_client:
-            wrong_cookie_client.cookies.set(SESSION_COOKIE_NAME, "not-a-prod-cookie")
+            wrong_cookie_client.cookies.set(test_cookie_name, "not-a-prod-cookie")
             self.assertEqual(wrong_cookie_client.get("/api/status").status_code, 401)
 
     def test_spoofed_x_forwarded_for_does_not_bypass_throttle_and_proxy_headers_disabled(
@@ -2822,13 +2826,13 @@ class TestPanelApp(unittest.TestCase):
 
     def test_settings_sessions_list_prune_revoke_single_current_and_all(self) -> None:
         csrf1 = self._login(self.client)
-        tok1 = self.client.cookies.get(SESSION_COOKIE_NAME) or ""
+        tok1 = self.client.cookies.get(self.cookie_name) or ""
         hash1 = hash_session_token(self.session_secret, tok1)
 
         self.clock.advance(minutes=2)
         with TestClient(self.app) as client2:
             self._login(client2)
-            tok2 = client2.cookies.get(SESSION_COOKIE_NAME) or ""
+            tok2 = client2.cookies.get(self.cookie_name) or ""
             hash2 = hash_session_token(self.session_secret, tok2)
 
             # Insert an already-expired session directly so GET /settings must prune it.
@@ -3056,7 +3060,7 @@ class TestPanelApp(unittest.TestCase):
             async with httpx.AsyncClient(
                 transport=transport,
                 base_url="http://testserver",
-                cookies={SESSION_COOKIE_NAME: self.client.cookies.get(SESSION_COOKIE_NAME, "")},
+                cookies={self.cookie_name: self.client.cookies.get(self.cookie_name, "")},
             ) as admin_c, httpx.AsyncClient(
                 transport=transport,
                 base_url="http://testserver",
@@ -3096,7 +3100,7 @@ class TestPanelApp(unittest.TestCase):
         import aibot.panel.app as app_mod
 
         csrf = self._login()
-        cookie_val = self.client.cookies.get(SESSION_COOKIE_NAME, "")
+        cookie_val = self.client.cookies.get(self.cookie_name, "")
         real_verify = app_mod.verify_password
 
         active_verifies = 0
@@ -3144,7 +3148,7 @@ class TestPanelApp(unittest.TestCase):
             async with httpx.AsyncClient(
                 transport=transport,
                 base_url="http://testserver",
-                cookies={SESSION_COOKIE_NAME: cookie_val},
+                cookies={self.cookie_name: cookie_val},
             ) as async_client:
                 tasks = [
                     asyncio.create_task(
@@ -3220,7 +3224,7 @@ class TestPanelApp(unittest.TestCase):
         import aibot.panel.app as app_mod
 
         csrf = self._login()
-        cookie_val = self.client.cookies.get(SESSION_COOKIE_NAME, "")
+        cookie_val = self.client.cookies.get(self.cookie_name, "")
         real_verify = app_mod.verify_password
         entered = threading.Event()
         release = threading.Event()
@@ -3235,7 +3239,7 @@ class TestPanelApp(unittest.TestCase):
             async with httpx.AsyncClient(
                 transport=transport,
                 base_url="http://testserver",
-                cookies={SESSION_COOKIE_NAME: cookie_val},
+                cookies={self.cookie_name: cookie_val},
             ) as async_client:
                 pw_task = asyncio.create_task(
                     async_client.post(
@@ -3687,6 +3691,14 @@ class TestPanelSetupFlow(unittest.TestCase):
             now_fn=self.clock,
             sleep_fn=self._sleep_fn,
         )
+        secret_row = self.conn.execute(
+            "SELECT value_json FROM config WHERE key = ?",
+            (SESSION_SECRET_CONFIG_KEY,),
+        ).fetchone()
+        assert secret_row is not None
+        self.session_secret = json.loads(secret_row["value_json"])
+        self.cookie_name = session_cookie_name(self.config.env, self.session_secret)
+        self.setup_cookie_name = setup_cookie_name(self.session_secret)
         self.client = TestClient(self.app)
 
     def tearDown(self) -> None:
@@ -3739,7 +3751,7 @@ class TestPanelSetupFlow(unittest.TestCase):
         self.assertIn('name="confirm"', setup_page.text)
         self.assertTrue(_extract_csrf(setup_page.text))
         set_cookie = setup_page.headers.get("set-cookie", "")
-        self.assertIn(f"{SETUP_COOKIE_NAME}=", set_cookie)
+        self.assertIn(f"{self.setup_cookie_name}=", set_cookie)
         self.assertIn("HttpOnly", set_cookie)
         self.assertIn("SameSite=lax", set_cookie)
 
@@ -3816,7 +3828,7 @@ class TestPanelSetupFlow(unittest.TestCase):
         )
         self.assertEqual(ok.status_code, 303)
         self.assertEqual(ok.headers["location"], "/?notice=setup-complete")
-        self.assertIn(f"{SESSION_COOKIE_NAME}=", ok.headers.get("set-cookie", ""))
+        self.assertIn(f"{self.cookie_name}=", ok.headers.get("set-cookie", ""))
 
         cred_count = self.conn.execute("SELECT COUNT(*) FROM admin_credentials").fetchone()[0]
         self.assertEqual(cred_count, 1)
@@ -3978,7 +3990,7 @@ class TestPanelSetupFlow(unittest.TestCase):
         self.assertEqual(dry.returncode, 1)
         self.assertEqual(self.client.get("/api/status").status_code, 200)
 
-        old_session_cookie = self.client.cookies.get(SESSION_COOKIE_NAME)
+        old_session_cookie = self.client.cookies.get(self.cookie_name)
         self.assertTrue(old_session_cookie)
 
         # Reset with --force removes row, revokes sessions, and returns panel to setup mode.
@@ -4013,7 +4025,7 @@ class TestPanelSetupFlow(unittest.TestCase):
             self.assertEqual(resetup_client.get("/api/status").status_code, 200)
 
         with TestClient(self.app) as stale_client:
-            stale_client.cookies.set(SESSION_COOKIE_NAME, old_session_cookie)
+            stale_client.cookies.set(self.cookie_name, old_session_cookie)
             self.assertEqual(stale_client.get("/api/status").status_code, 401)
 
     def test_setup_csrf_cross_client_missing_field_and_post_after_configured(self) -> None:
@@ -4066,7 +4078,7 @@ class TestPanelSetupFlow(unittest.TestCase):
 
         # Setup POST after a credential exists returns 403 even without the nonce cookie.
         with TestClient(self.app) as no_cookie_client:
-            self.assertNotIn(SETUP_COOKIE_NAME, no_cookie_client.cookies)
+            self.assertNotIn(self.setup_cookie_name, no_cookie_client.cookies)
             after_done = no_cookie_client.post(
                 "/setup",
                 data={
@@ -4083,12 +4095,12 @@ class TestPanelSetupFlow(unittest.TestCase):
         first = self.client.get("/setup")
         self.assertEqual(first.status_code, 200)
         first_set_cookie = first.headers.get("set-cookie", "")
-        self.assertIn(f"{SETUP_COOKIE_NAME}=", first_set_cookie)
+        self.assertIn(f"{self.setup_cookie_name}=", first_set_cookie)
         self.assertIn("Max-Age=3600", first_set_cookie)
         self.assertIn("HttpOnly", first_set_cookie)
         self.assertIn("SameSite=lax", first_set_cookie)
 
-        first_nonce = self.client.cookies.get(SETUP_COOKIE_NAME)
+        first_nonce = self.client.cookies.get(self.setup_cookie_name)
         self.assertIsNotNone(first_nonce)
         assert first_nonce is not None
         self.assertRegex(first_nonce, r"^[0-9a-f]{64}$")
@@ -4097,13 +4109,13 @@ class TestPanelSetupFlow(unittest.TestCase):
         second = self.client.get("/setup")
         self.assertEqual(second.status_code, 200)
         second_set_cookie = second.headers.get("set-cookie", "")
-        self.assertIn(f"{SETUP_COOKIE_NAME}={first_nonce}", second_set_cookie)
+        self.assertIn(f"{self.setup_cookie_name}={first_nonce}", second_set_cookie)
         self.assertIn("Max-Age=3600", second_set_cookie)
         self.assertIn("Path=/", second_set_cookie)
         self.assertIn("HttpOnly", second_set_cookie)
         self.assertIn("SameSite=lax", second_set_cookie)
-        self.assertEqual(second.cookies.get(SETUP_COOKIE_NAME), first_nonce)
-        self.assertEqual(self.client.cookies.get(SETUP_COOKIE_NAME), first_nonce)
+        self.assertEqual(second.cookies.get(self.setup_cookie_name), first_nonce)
+        self.assertEqual(self.client.cookies.get(self.setup_cookie_name), first_nonce)
         second_csrf = _extract_csrf(second.text)
         self.assertEqual(second_csrf, first_csrf)
 
@@ -4135,28 +4147,28 @@ class TestPanelSetupFlow(unittest.TestCase):
                 with TestClient(self.app) as client:
                     resp = client.get(
                         "/setup",
-                        headers={"Cookie": f"{SETUP_COOKIE_NAME}={bad_nonce}"},
+                        headers={"Cookie": f"{self.setup_cookie_name}={bad_nonce}"},
                     )
                     self.assertEqual(resp.status_code, 200)
                     self.assertIn('name="password"', resp.text)
                     set_cookie = resp.headers.get("set-cookie", "")
-                    self.assertIn(f"{SETUP_COOKIE_NAME}=", set_cookie)
+                    self.assertIn(f"{self.setup_cookie_name}=", set_cookie)
                     self.assertIn("Max-Age=3600", set_cookie)
                     self.assertIn("HttpOnly", set_cookie)
                     self.assertIn("SameSite=lax", set_cookie)
-                    fresh_nonce = resp.cookies.get(SETUP_COOKIE_NAME)
+                    fresh_nonce = resp.cookies.get(self.setup_cookie_name)
                     self.assertIsNotNone(fresh_nonce)
                     assert fresh_nonce is not None
                     self.assertNotEqual(fresh_nonce, bad_nonce)
                     self.assertRegex(fresh_nonce, r"^[0-9a-f]{64}$")
-                    self.assertEqual(client.cookies.get(SETUP_COOKIE_NAME), fresh_nonce)
+                    self.assertEqual(client.cookies.get(self.setup_cookie_name), fresh_nonce)
                     self.assertTrue(_extract_csrf(resp.text))
 
         # Submitting with the freshly issued nonce and token completes setup.
         with TestClient(self.app) as client:
             resp = client.get(
                 "/setup",
-                headers={"Cookie": f"{SETUP_COOKIE_NAME}=malformed!"},
+                headers={"Cookie": f"{self.setup_cookie_name}=malformed!"},
             )
             self.assertEqual(resp.status_code, 200)
             csrf = _extract_csrf(resp.text)
@@ -4278,6 +4290,7 @@ class TestPanelSetupFlow(unittest.TestCase):
             ).fetchone()
             self.assertIsNotNone(row1)
             secret1 = json.loads(row1["value_json"])
+            cookie_name1 = session_cookie_name(cfg.env, secret1)
 
             setup_page = client1.get("/setup")
             self.assertEqual(setup_page.status_code, 200)
@@ -4292,7 +4305,7 @@ class TestPanelSetupFlow(unittest.TestCase):
                 follow_redirects=False,
             )
             self.assertEqual(done.status_code, 303)
-            session_cookie = client1.cookies.get(SESSION_COOKIE_NAME)
+            session_cookie = client1.cookies.get(cookie_name1)
             self.assertTrue(session_cookie)
 
         app2 = self._create_app(cfg, now_fn=self.clock)
@@ -4304,7 +4317,7 @@ class TestPanelSetupFlow(unittest.TestCase):
             self.assertIsNotNone(row2)
             self.assertEqual(json.loads(row2["value_json"]), secret1)
 
-            client2.cookies.set(SESSION_COOKIE_NAME, session_cookie)
+            client2.cookies.set(cookie_name1, session_cookie)
             self.assertEqual(client2.get("/api/status").status_code, 200)
 
 

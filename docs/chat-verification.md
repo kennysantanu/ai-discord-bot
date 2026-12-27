@@ -125,7 +125,7 @@ fixture suite exercises simulated responses. Do not deploy as part of verificati
    rejection, and a full fake-provider → fake-SearXNG → fake-provider canary round
    trip verifying query/title/snippet log redaction.
 2. **Isolated Compose verification**: use a dedicated project (`-p aibot-verify`)
-   with a disposable env file (`AIBOT_PANEL_PUBLISH_PORT=18080`, dummy Discord
+   with a disposable env file (`AIBOT_PANEL_PORT=18080`, dummy Discord
    settings) without touching production data or volumes. Validate
    `docker compose config --format json` for the base file and again with the
    `docker-compose.chat.yml` overlay. Confirm `searxng`

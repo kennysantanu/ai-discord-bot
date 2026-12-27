@@ -56,7 +56,10 @@ class _ChatPanelFixture(unittest.IsolatedAsyncioTestCase):
         token = create_session(self.conn, "fixture-session-secret")
         self.csrf = csrf_token("fixture-session-secret", token)
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://test")
-        self.client.cookies.set(session_cookie_name("test"), token)
+        self.client.cookies.set(
+            session_cookie_name("test", "fixture-session-secret"),
+            token,
+        )
 
     async def asyncTearDown(self):
         await self.client.aclose()
@@ -153,7 +156,7 @@ class TestChatPanel(_ChatPanelFixture):
             old_app.state.chat_provider = self.provider
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=old_app),
                                          base_url="http://test") as client:
-                client.cookies.set(session_cookie_name("test"), token)
+                client.cookies.set(session_cookie_name("test", "fixture-session-secret"), token)
                 form = dict(csrf_token=csrf_token("fixture-session-secret", token),
                             revision="0", fallback_reply="zzz", api_key="PRIVATE_CANDIDATE")
                 for method, kwargs in ((client.get, {}), (client.post, {"data": form})):
@@ -1191,7 +1194,7 @@ class TestChatPanel(_ChatPanelFixture):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app2), base_url="http://test"
             ) as client:
-                client.cookies.set(session_cookie_name("test"), token)
+                client.cookies.set(session_cookie_name("test", "fixture-session-secret"), token)
                 before_page = await client.get("/chat")
                 self.assertEqual(before_page.status_code, 200)
                 self.assertIn(">ready<", before_page.text)
@@ -1234,7 +1237,7 @@ class TestChatPanel(_ChatPanelFixture):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app3), base_url="http://test"
             ) as client:
-                client.cookies.set(session_cookie_name("test"), token)
+                client.cookies.set(session_cookie_name("test", "fixture-session-secret"), token)
                 unreadable_page = await client.get("/chat")
                 self.assertEqual(unreadable_page.status_code, 200)
                 self.assertIn(">unreadable<", unreadable_page.text)
@@ -1273,7 +1276,7 @@ class TestChatPanel(_ChatPanelFixture):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                client.cookies.set(session_cookie_name("test"), token)
+                client.cookies.set(session_cookie_name("test", "fixture-session-secret"), token)
                 page = await client.get("/chat")
                 self.assertEqual(page.status_code, 200)
                 self.assertIn(">unavailable<", page.text)
@@ -2405,7 +2408,7 @@ class TestChatToolsPanel(_ChatPanelFixture):
                 transport=httpx.ASGITransport(app=other_app),
                 base_url="http://test",
             ) as client2:
-                client2.cookies.set(session_cookie_name("test"), token2)
+                client2.cookies.set(session_cookie_name("test", "fixture-session-secret"), token2)
                 rev = str(load_chat_settings_row(self.conn).revision)
                 chat_form = self.form(revision=rev, fallback_reply="concurrent-fallback")
                 tools_form = {
@@ -2726,6 +2729,22 @@ class TestSearxngComposeFilesStatic(unittest.TestCase):
         searxng_service = re.search(r"(?ms)^  searxng:\n.*?(?=^ {0,2}[^\s#]|\Z)", compose_text)
         self.assertIsNotNone(searxng_service)
         self.assertNotRegex(searxng_service.group(), r"(?m)^    [\"']?ports[\"']?[ \t]*:")
+        panel_service = re.search(r"(?ms)^  panel:\n.*?(?=^ {0,2}[^\s#]|\Z)", compose_text)
+        self.assertIsNotNone(panel_service)
+        assert panel_service is not None
+        panel_block = panel_service.group()
+        self.assertRegex(
+            panel_block,
+            r'(?m)^    ports:\n      - "\$\{AIBOT_PANEL_ADDRESS:-127\.0\.0\.1\}:\$\{AIBOT_PANEL_PORT:-8080\}:8080"$',
+        )
+        self.assertRegex(
+            panel_block,
+            r"(?m)^      AIBOT_PANEL_ADDRESS: \$\{AIBOT_PANEL_ADDRESS:-127\.0\.0\.1\}$",
+        )
+        self.assertRegex(
+            panel_block,
+            r'(?m)^      AIBOT_PANEL_LISTEN_HOST: "0\.0\.0\.0"$',
+        )
         self.assertIn("driver: bridge", compose_text)
         self.assertNotIn("internal: true", compose_text)
         self.assertIn("start_period: 20s", compose_text)

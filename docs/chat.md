@@ -34,10 +34,10 @@ the existing ciphertext is not silently orphaned.
 
 ### Optional: separate read-only key mount
 
-A separate read-only mount via `AIBOT_CHAT_KEY_FILE` is still available for
-stronger separation between the encryption key and the SQLite data volume. When
-`AIBOT_CHAT_KEY_FILE` is set explicitly, a missing file is never auto-created
-and fails closed.
+The standard Compose stack stores `chat.key` beside SQLite. To keep the key on
+a separate read-only mount, use `docker-compose.chat.yml` with the existing
+Fernet file. When `AIBOT_CHAT_KEY_FILE` is set explicitly, a missing file is
+never auto-created and fails closed.
 
 1. Generate a dedicated Fernet key in a file outside the SQLite data volume.
 
@@ -137,7 +137,8 @@ back to `aibot-default`. Requests to other hosts do not send these headers.
 
 ## Configure keyless LM Studio HTTP
 
-Set `AIBOT_CHAT_LOCAL_ORIGIN` and `AIBOT_CHAT_LOCAL_IP` in both services. For example,
+Set `AIBOT_CHAT_LOCAL_ORIGIN` and `AIBOT_CHAT_LOCAL_IP` in both services; base
+Compose passes both stack variables through to `bot` and `panel`. For example,
 use `http://lmstudio.test:1234` and the one expected address reachable from the
 containers. Set the panel base URL to that origin plus its API base path, such as
 `http://lmstudio.test:1234/v1`. Clear the stored API key.
@@ -644,7 +645,8 @@ those sessions.
 
 Search engines can still infer the host's approximate location from its
 connection. To protect known host or search egress addresses, set
-`AIBOT_PRIVACY_HOST_IPS` to a comma-separated list of IP literals.
+`AIBOT_PRIVACY_HOST_IPS` to a comma-separated list of IP literals; base Compose
+passes this stack variable through to `bot`.
 
 Chat always suppresses reply embeds and mention notifications. The bundled
 search service omits the plugin that reports the requesting client's IP.

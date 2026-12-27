@@ -308,7 +308,10 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             transport=httpx.ASGITransport(app=self.app),
             base_url="http://test",
         )
-        self.client.cookies.set(session_cookie_name("test"), token)
+        self.client.cookies.set(
+            session_cookie_name("test", "fixture-session-secret"),
+            token,
+        )
 
     async def asyncTearDown(self) -> None:
         await self.client.aclose()

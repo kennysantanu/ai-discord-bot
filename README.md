@@ -40,9 +40,8 @@ python -m aibot run bot
 
 Configuration is read from the environment. `stack.env.example` exists for
 compose deployments, and nothing in the Python process loads that file, so a
-local run needs the variables exported in your shell. `AIBOT_DB_PATH` defaults
-to `data/aibot.db` when unset; the example file points it at `/app/data/aibot.db`,
-which is a container path.
+local run needs the variables exported in your shell. Native runs use
+`data/aibot.db` by default. Compose defaults to `/app/data/aibot.db`.
 
 The panel runs as its own process and needs the same database:
 
@@ -50,7 +49,11 @@ The panel runs as its own process and needs the same database:
 python -m aibot run panel
 ```
 
-It listens on `127.0.0.1:8080` by default. On a fresh database the first visitor is sent to `/setup` to create the admin password, so finish that straight away and keep the port on loopback.
+It listens on `127.0.0.1:8080` by default. To bind a different local port in a
+native run, set `AIBOT_PANEL_PORT` (for example,
+`AIBOT_PANEL_PORT=9080 python -m aibot run panel`). On a fresh database the
+first visitor is sent to `/setup` to create the admin password, so finish that
+straight away and keep the port on loopback.
 
 ## Configuration
 
@@ -58,27 +61,22 @@ It listens on `127.0.0.1:8080` by default. On a fresh database the first visitor
 | --- | --- |
 | `DISCORD_TOKEN` | Bot token. Required. |
 | `AIBOT_GUILD_ID` | The single guild the bot serves. Required. |
-| `AIBOT_DB_PATH` | SQLite file, default `/app/data/aibot.db` in the image. |
-| `AIBOT_SESSION_SECRET` | Panel cookie signing secret. Generated and stored if blank. |
-| `AIBOT_PANEL_PORT` | Container listening port, default `8080`. |
-| `AIBOT_PANEL_PUBLISH_PORT` | Host loopback port, default `8080`. |
+| `AIBOT_PANEL_ADDRESS` | Host bind address for the panel, default `127.0.0.1` (loopback HTTP). Set to `0.0.0.0` for LAN HTTPS after setting an admin password. |
+| `AIBOT_PANEL_PORT` | Published host port for Compose (and listener port for native runs), default `8080`. |
 | `DEADLOCK_API_KEY` | Optional key for the Deadlock stats module. |
-| `AIBOT_REACTION_ROLES_MEMBER_INTENT` | Optional bot-only flag (`1` or `0`, default `0`) to request the privileged Server Members Intent for immediate rejoin role restoration. |
-| `AIBOT_CHAT_KEY_FILE` | Optional Fernet key file path. When unset, the panel creates `<db directory>/chat.key` on first run only when no encrypted provider key is stored, so no env or extra mount is required. By default the key and database share the data volume and should be backed up together. A separate read-only mount is still available for stronger separation. |
-| `AIBOT_CHAT_LOCAL_ORIGIN`, `AIBOT_CHAT_LOCAL_IP` | Exact HTTP origin and expected IP for one keyless local provider. Both must be set together. |
-| `AIBOT_ENV`, `AIBOT_LOG_LEVEL` | `dev`, `test` or `prod`, defaulting to `dev`; and a log level. |
+| `AIBOT_SERVER_MEMBERS_INTENT` | Optional bot-only flag (`1` or `0`, default off) to request the privileged Server Members Intent for immediate rejoin role restoration. |
 
 No admin password or password hash belongs in the environment.
 
 ## Deploy
 
-Both services build from `docker/Dockerfile` and share the `aibot-data` volume:
+The bot and panel build from `docker/Dockerfile` and share the `aibot-data` volume:
 
 ```sh
 docker compose --env-file stack.env up -d --build
 ```
 
-The panel is published on loopback only, so put a tunnel or reverse proxy in front of it if you need remote access. See `docs/operations.md` for the Portainer stack steps, volume ownership, and the password CLI.
+Open `http://localhost:8080` on the Docker host and finish `/setup`, or use `python -m aibot admin set-password` against the same database. An existing Tailscale Serve or reverse-proxy rule can expose `/setup` even while Docker publishes on loopback. Check those routes before exposing a fresh stack. Once the admin password is set, set `AIBOT_PANEL_ADDRESS=0.0.0.0`, redeploy, and open `https://<docker-host-lan-ip>:8080`. Accept the self-signed certificate warning. Prefer `0.0.0.0` over a specific LAN IP because an address change can cause Docker to fail to bind. After switching to `AIBOT_PANEL_ADDRESS=0.0.0.0`, an existing Tailscale Serve or reverse-proxy upstream pointing at `http://127.0.0.1:<port>` will fail. For Tailscale Serve, change the upstream to `https+insecure://127.0.0.1:<port>`; for other proxies, use `https://` with upstream certificate verification disabled for this hop. Or remove the rule. If Safari does not keep the `Secure` setup cookie over `http://localhost`, use another browser for loopback setup or run `python -m aibot admin set-password` followed by LAN HTTPS. See `docs/operations.md` for the Portainer stack steps, volume ownership, upgrade notes, and the password CLI.
 
 ## CLI
 
@@ -86,8 +84,8 @@ The panel is published on loopback only, so put a tunnel or reverse proxy in fro
 python -m aibot migrate                          # apply migrations and seed features
 python -m aibot run bot|panel                    # run one service
 python -m aibot commands clear-global --yes      # manually clear global app commands
-python -m aibot admin set-password               # rotate the panel password
-python -m aibot admin reset-password --force     # return the panel to setup mode
+python -m aibot admin set-password               # initialize or rotate the panel password
+python -m aibot admin reset-password --force     # reopen /setup (including on an exposed stack)
 ```
 
 ## Tests
