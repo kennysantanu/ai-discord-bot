@@ -7,8 +7,15 @@ root and a `stack.env` file created from `stack.env.example`.
 
 Set `DISCORD_TOKEN` and `AIBOT_GUILD_ID`, plus `DEADLOCK_API_KEY` if `/dl`
 should use an API key. No admin password or hash goes in the environment; the
-panel stores its own scrypt credential in SQLite and generates its own session
-secret when `AIBOT_SESSION_SECRET` is left blank.
+panel stores its own scrypt credential in SQLite and, in production, loads or
+generates its session secret in SQLite.
+
+When upgrading an existing stack that used the retired variables, copy the old
+`AIBOT_PANEL_PUBLISH_PORT` value into `AIBOT_PANEL_PORT` (if the old
+`AIBOT_PANEL_PUBLISH_PORT` and `AIBOT_PANEL_PORT` values differed, the publish
+port determined the host URL). Production ignores `AIBOT_SESSION_SECRET` and
+uses the SQLite signing secret with stack-scoped cookie names, so users sign in
+once after the upgrade.
 
 ## Storage
 
@@ -162,12 +169,14 @@ and confirm `reaction_roles` is seeded `disabled` before enabling it.
 ### Server Members Intent and fallback
 
 Immediate role restoration on `on_member_join` is opt-in via the bot-only
-environment variable `AIBOT_REACTION_ROLES_MEMBER_INTENT=1` (off by default).
+environment variable `AIBOT_SERVER_MEMBERS_INTENT=1` (off by default; the
+deprecated alias `AIBOT_REACTION_ROLES_MEMBER_INTENT` is still accepted when
+`AIBOT_SERVER_MEMBERS_INTENT` is unset or blank).
 To use it, enable **Server Members Intent** under **Bot → Privileged Gateway Intents**
 in the Discord Developer Portal, obtain Discord approval if required, and restart
 the bot.
 
-When `AIBOT_REACTION_ROLES_MEMBER_INTENT=1` is set and Discord rejects privileged
+When `AIBOT_SERVER_MEMBERS_INTENT=1` is set and Discord rejects privileged
 intents at Gateway Identify (`4014`), the bot retries up to three attempts:
 both privileged intents, then Message Content alone, then neither. When the
 option is off, it tries Message Content and then neither. When Members intent is
@@ -195,41 +204,90 @@ database restore cannot undo.
 
 On a fresh database the panel redirects to `/setup`, where you set the initial
 password once. The first visitor while no credential exists becomes the admin,
-so finish `/setup` immediately after the first deploy, and keep the panel port
-on loopback.
+so finish `/setup` immediately after the first deploy while the panel stays on
+loopback.
 
-Rotate or reset later inside the panel container console, or with
+Use `python -m aibot admin set-password` against the stack's database for
+rotation, headless setup, and initialization before LAN exposure. It works on a
+fresh database, revokes active sessions on rotation, and completes setup without
+reopening `/setup`. Run it inside the panel container console or with
 `docker compose exec`:
 
 ```sh
-python -m aibot admin set-password
-python -m aibot admin reset-password --force
+docker compose --env-file stack.env exec panel python -m aibot admin set-password
 ```
 
-`set-password` prompts twice, revokes all active sessions, and accepts
-`--stdin` to read one password line from standard input. `--stdin` disables
-`getpass`, so a password typed at a terminal echoes.
+`set-password` prompts twice and accepts `--stdin` to read one password line
+from standard input for non-interactive sources. `--stdin` disables `getpass`,
+so a password typed at a terminal echoes.
 
-`reset-password` deletes the stored credential, revokes every session, and
-returns the panel to first-run mode. Without `--force` it refuses and exits 1.
+For recovery when you must return a stack to first-run mode, `reset-password --force`
+deletes the stored credential, revokes every session, and reopens `/setup`
+immediately, including on a LAN-bound stack. Without `--force` it refuses and
+exits 1. Before running it, restrict the panel publish to `127.0.0.1` and close
+any Tailscale Serve or reverse-proxy route to that port, then finish setup
+before restoring access:
+
+```sh
+docker compose --env-file stack.env exec panel python -m aibot admin reset-password --force
+```
 
 ## Panel port
 
-The panel is published on loopback only:
+Compose publishes the panel using `AIBOT_PANEL_ADDRESS` and `AIBOT_PANEL_PORT`,
+forwarding to container port `8080`:
 
 ```yaml
 ports:
-  - "127.0.0.1:${AIBOT_PANEL_PUBLISH_PORT:-8080}:${AIBOT_PANEL_PORT:-8080}"
+  - "${AIBOT_PANEL_ADDRESS:-127.0.0.1}:${AIBOT_PANEL_PORT:-8080}:8080"
 ```
 
-`AIBOT_PANEL_PUBLISH_PORT` changes the host loopback port.
-`AIBOT_PANEL_PORT` changes the container listening port, and the healthcheck
-reads it too. Keep `127.0.0.1` as the host bind address so the panel stays
-private.
+In Compose, `AIBOT_PANEL_PORT` sets the published host port while Uvicorn always
+listens on port `8080` inside the container. In native Python runs
+(`python -m aibot run panel`), `AIBOT_PANEL_PORT` sets Uvicorn's listening port
+directly. To publish Compose on a different host port:
 
 ```sh
-AIBOT_PANEL_PUBLISH_PORT=9080 docker compose -f docker-compose.yml \
+AIBOT_PANEL_PORT=9080 docker compose -f docker-compose.yml \
   --env-file stack.env up -d
+```
+
+Keep `AIBOT_PANEL_ADDRESS=127.0.0.1` for first-run setup. Open
+`http://localhost:8080` on the Docker host and finish `/setup`, or run
+`python -m aibot admin set-password` against the same database. Check that no
+existing Tailscale Serve or reverse-proxy rule exposes `/setup` before
+initializing a fresh stack. If Safari opens `http://localhost` and does not keep
+the `Secure` setup cookie, use another browser for loopback setup or run
+`python -m aibot admin set-password` followed by LAN HTTPS rather than weakening
+the cookie.
+
+Once the admin password is set, set `AIBOT_PANEL_ADDRESS=0.0.0.0`, redeploy, and
+open `https://<docker-host-lan-ip>:8080` (accepting the self-signed certificate
+warning). Prefer `0.0.0.0` for hosts with changing addresses because binding a
+stale LAN IP can prevent Docker from starting the container. If a deployment
+needs a specific bind address, use a reserved address. After switching to
+`AIBOT_PANEL_ADDRESS=0.0.0.0`, an existing Tailscale Serve or reverse-proxy
+upstream pointing at `http://127.0.0.1:<port>` will fail. For Tailscale Serve,
+change the upstream to `https+insecure://127.0.0.1:<port>`; for other proxies,
+use `https://` with upstream certificate verification disabled for this hop.
+Or remove the rule.
+
+For any non-loopback `AIBOT_PANEL_ADDRESS`, the panel serves HTTPS on container
+port `8080` using a self-signed ECDSA P-256 certificate and private key stored
+together at `<db directory>/panel-tls.pem` (mode `0600`). Certificates are
+issued for 365 days and reused on restart while valid with at least 30 days
+remaining and the required SANs. Renewal runs at HTTPS startup, so a process
+that stays up through expiry needs a restart to pick up a replacement
+certificate. Loopback binds serve HTTP and leave any existing bundle untouched.
+
+Verify health according to the active mode:
+
+```sh
+# Loopback HTTP
+curl --fail http://127.0.0.1:8080/healthz
+
+# LAN HTTPS (self-signed certificate)
+curl --fail --insecure https://<docker-host-lan-ip>:8080/healthz
 ```
 
 ## Portainer stack
@@ -239,12 +297,16 @@ AIBOT_PANEL_PUBLISH_PORT=9080 docker compose -f docker-compose.yml \
    `docker-compose.yml`. A private repository needs Git credentials.
 3. In **Environment variables**, use **Load variables from .env file** with
    `stack.env.example`, then fill in `DISCORD_TOKEN` and `AIBOT_GUILD_ID`.
-   Optional values: `DEADLOCK_API_KEY`, `AIBOT_SESSION_SECRET`,
-   `AIBOT_PANEL_PORT`, `AIBOT_PANEL_PUBLISH_PORT`.
-4. Deploy, then open the panel and finish first-run setup at `/setup`. Portainer
-   names the data volume `<stack>_aibot-data`.
-5. After pushing to Git, redeploy with **Re-pull image and redeploy** or a
-   forced rebuild, because `pull_policy: build` can reuse a cached image. GitOps
-   polling or a webhook can automate it.
-6. If Portainer targets a remote Docker host, `127.0.0.1:8080` binds on that
-   remote host, so Tailscale Serve belongs there, not on your laptop.
+   Optional values: `AIBOT_PANEL_ADDRESS`, `AIBOT_PANEL_PORT`,
+   `DEADLOCK_API_KEY`, `AIBOT_SERVER_MEMBERS_INTENT`.
+4. Deploy on loopback first, then finish setup. Portainer names the data volume
+   `<stack>_aibot-data`.
+5. If Portainer targets a remote Docker host, `127.0.0.1:8080` binds on that
+   remote host's loopback interface, not your laptop. For headless setup on a
+   remote host, run `python -m aibot admin set-password` in the panel container
+   console before setting `AIBOT_PANEL_ADDRESS=0.0.0.0` (or placing Tailscale
+   Serve on that host).
+6. After pushing to Git, redeploy with **Re-pull image and redeploy** or a
+   forced rebuild, because `pull_policy: build` can reuse a cached image.
+   Repository polling or a configured webhook can also redeploy a `develop`
+   stack automatically when a PR merges.

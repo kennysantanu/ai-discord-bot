@@ -72,6 +72,51 @@ class Config:
     searxng_origin: str | None = None
     privacy_host_ips: frozenset[str] = field(default_factory=frozenset, repr=False)
     reaction_roles_member_intent: bool = False
+    panel_address: str = "127.0.0.1"
+
+    @property
+    def panel_tls(self) -> bool:
+        """Return True when the configured panel address is non-loopback and requires HTTPS."""
+        if self.panel_address.lower() == "localhost":
+            return False
+        addr_text = self.panel_address
+        if addr_text.startswith("[") and addr_text.endswith("]"):
+            addr_text = addr_text[1:-1]
+        try:
+            return not ipaddress.ip_address(addr_text).is_loopback
+        except ValueError:
+            return True
+
+
+def _parse_panel_address(raw_address: str | None) -> str:
+    if not raw_address:
+        return "127.0.0.1"
+    if raw_address.lower() == "localhost":
+        return "localhost"
+    if "%" in raw_address:
+        raise ConfigError(
+            f"AIBOT_PANEL_ADDRESS must not include a scope ID, got {raw_address!r}"
+        )
+    if raw_address.startswith("[") or raw_address.endswith("]"):
+        if not (raw_address.startswith("[") and raw_address.endswith("]")):
+            raise ConfigError(
+                f"AIBOT_PANEL_ADDRESS must be localhost or a valid IP address, got {raw_address!r}"
+            )
+        inner = raw_address[1:-1]
+        try:
+            addr = ipaddress.IPv6Address(inner)
+        except ValueError as exc:
+            raise ConfigError(
+                f"AIBOT_PANEL_ADDRESS must be localhost or a valid IP address, got {raw_address!r}"
+            ) from exc
+        return addr.compressed
+    try:
+        addr = ipaddress.ip_address(raw_address)
+    except ValueError as exc:
+        raise ConfigError(
+            f"AIBOT_PANEL_ADDRESS must be localhost or a valid IP address, got {raw_address!r}"
+        ) from exc
+    return addr.compressed
 
 
 def canonical_privacy_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
@@ -306,13 +351,8 @@ def load_config(
             f"AIBOT_LOG_LEVEL must be one of ({allowed_levels}), got {raw_log_level!r}"
         )
 
-    raw_panel_host = _get_stripped(source, "AIBOT_PANEL_HOST")
-    if raw_panel_host is None:
-        panel_host = "127.0.0.1"
-    elif not raw_panel_host:
-        raise ConfigError("AIBOT_PANEL_HOST must not be empty")
-    else:
-        panel_host = raw_panel_host
+    panel_address = _parse_panel_address(_get_stripped(source, "AIBOT_PANEL_ADDRESS"))
+    panel_host = _get_stripped(source, "AIBOT_PANEL_LISTEN_HOST") or panel_address
 
     raw_panel_port = _get_stripped(source, "AIBOT_PANEL_PORT")
     if raw_panel_port is None:
@@ -327,8 +367,11 @@ def load_config(
         if not 1 <= panel_port <= 65535:
             raise ConfigError(f"AIBOT_PANEL_PORT must be in 1-65535, got {panel_port}")
 
-    raw_session_secret = _get_stripped(source, "AIBOT_SESSION_SECRET")
-    session_secret = Secret(raw_session_secret) if raw_session_secret else None
+    if app_env in {"dev", "test"}:
+        raw_session_secret = _get_stripped(source, "AIBOT_SESSION_SECRET")
+        session_secret = Secret(raw_session_secret) if raw_session_secret else None
+    else:
+        session_secret = None
 
     raw_chat_key_file = _get_stripped(source, "AIBOT_CHAT_KEY_FILE")
     if raw_chat_key_file:
@@ -364,8 +407,23 @@ def load_config(
     if require_panel and not require_bot:
         reaction_roles_member_intent = False
     else:
-        raw_member_intent = _get_stripped(source, "AIBOT_REACTION_ROLES_MEMBER_INTENT")
-        if raw_member_intent is None or raw_member_intent == "":
+        raw_new_intent = _get_stripped(source, "AIBOT_SERVER_MEMBERS_INTENT")
+        if raw_new_intent:
+            intent_key = "AIBOT_SERVER_MEMBERS_INTENT"
+            raw_member_intent: str | None = raw_new_intent
+        else:
+            raw_legacy_intent = _get_stripped(source, "AIBOT_REACTION_ROLES_MEMBER_INTENT")
+            if raw_legacy_intent:
+                intent_key = "AIBOT_REACTION_ROLES_MEMBER_INTENT"
+                raw_member_intent = raw_legacy_intent
+                logger.warning(
+                    "AIBOT_REACTION_ROLES_MEMBER_INTENT is deprecated; use AIBOT_SERVER_MEMBERS_INTENT instead",
+                    extra={"category": "deprecated_env_var"},
+                )
+            else:
+                intent_key = "AIBOT_SERVER_MEMBERS_INTENT"
+                raw_member_intent = None
+        if raw_member_intent is None:
             reaction_roles_member_intent = False
         elif raw_member_intent.lower() in {"1", "true", "yes"}:
             reaction_roles_member_intent = True
@@ -373,7 +431,7 @@ def load_config(
             reaction_roles_member_intent = False
         else:
             raise ConfigError(
-                f"AIBOT_REACTION_ROLES_MEMBER_INTENT must be 0 or 1, got {raw_member_intent!r}"
+                f"{intent_key} must be 0 or 1, got {raw_member_intent!r}"
             )
 
     if require_bot:
@@ -401,4 +459,5 @@ def load_config(
         searxng_origin=searxng_origin,
         privacy_host_ips=privacy_host_ips,
         reaction_roles_member_intent=reaction_roles_member_intent,
+        panel_address=panel_address,
     )

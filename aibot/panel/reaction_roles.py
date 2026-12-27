@@ -101,7 +101,7 @@ def _members_intent_banner(catalog: CatalogStatus) -> dict[str, Any]:
         "delayed": True,
         "title": "Rejoin restore delayed",
         "detail": (
-            "Server Members Intent is off (AIBOT_REACTION_ROLES_MEMBER_INTENT is not enabled). "
+            "Server Members Intent is off (AIBOT_SERVER_MEMBERS_INTENT is not enabled). "
             "Normal reaction handling continues; rejoin restores run on the next READY or enable sweep."
         ),
     }

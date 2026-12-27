@@ -72,7 +72,7 @@ class TestReactionRolesPanel(unittest.IsolatedAsyncioTestCase):
             now=self.now,
         )
         self.csrf = csrf_token(self.session_secret, self.session_token)
-        self.cookie_name = session_cookie_name(self.config.env)
+        self.cookie_name = session_cookie_name(self.config.env, self.session_secret)
 
         self.guild_id = "1001"
         self._seed_catalog()
@@ -311,7 +311,7 @@ class TestReactionRolesPanel(unittest.IsolatedAsyncioTestCase):
             r_list = await client.get("/reaction-roles")
             self.assertEqual(r_list.status_code, 200)
             self.assertIn("Rejoin restore delayed", r_list.text)
-            self.assertIn("AIBOT_REACTION_ROLES_MEMBER_INTENT", r_list.text)
+            self.assertIn("AIBOT_SERVER_MEMBERS_INTENT", r_list.text)
 
             # GET /reaction-roles/new shows unlocked channel (#alpha-room) and ineligible role reason.
             r_new = await client.get("/reaction-roles/new")

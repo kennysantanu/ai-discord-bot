@@ -70,9 +70,19 @@ def validate_password_policy(password: str) -> None:
         )
 
 
-def session_cookie_name(env: str) -> str:
-    """Return the session cookie name for the configured ``AIBOT_ENV``."""
-    return PROD_SESSION_COOKIE_NAME if env == "prod" else SESSION_COOKIE_NAME
+def _cookie_suffix(session_secret: str) -> str:
+    return hashlib.sha256(session_secret.encode("utf-8")).hexdigest()[:16]
+
+
+def session_cookie_name(env: str, session_secret: str) -> str:
+    """Return the stack-scoped session cookie name for ``env`` and ``session_secret``."""
+    prefix = PROD_SESSION_COOKIE_NAME if env == "prod" else SESSION_COOKIE_NAME
+    return f"{prefix}_{_cookie_suffix(session_secret)}"
+
+
+def setup_cookie_name(session_secret: str) -> str:
+    """Return the stack-scoped setup cookie name for ``session_secret``."""
+    return f"{SETUP_COOKIE_NAME}_{_cookie_suffix(session_secret)}"
 
 
 def _now_utc(now: datetime | None = None) -> datetime:

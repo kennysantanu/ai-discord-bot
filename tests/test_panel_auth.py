@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -27,6 +28,7 @@ from aibot.panel.auth import (
     SESSION_TTL,
     SETTINGS_PASSWORD_ACCOUNT,
     SETTINGS_PASSWORD_MAX_FAILURES,
+    SETUP_COOKIE_NAME,
     PasswordPolicyError,
     clear_login_failures,
     count_recent_failures,
@@ -50,6 +52,7 @@ from aibot.panel.auth import (
     session_cookie_name,
     session_ref_id,
     set_credential,
+    setup_cookie_name,
     setup_csrf_token,
     validate_password_policy,
     validate_session,
@@ -332,8 +335,33 @@ class TestSessionsCsrfAndThrottling(unittest.TestCase):
         )
 
     def test_cookie_name_by_env(self) -> None:
-        self.assertEqual(session_cookie_name("prod"), PROD_SESSION_COOKIE_NAME)
-        self.assertEqual(session_cookie_name("prod"), "__Host-aibot_session")
+        known_secret = "known-stack-session-secret-0123456789"
+        expected_suffix = hashlib.sha256(known_secret.encode("utf-8")).hexdigest()[:16]
+
+        self.assertEqual(
+            session_cookie_name("prod", known_secret),
+            f"{PROD_SESSION_COOKIE_NAME}_{expected_suffix}",
+        )
+        self.assertEqual(
+            session_cookie_name("prod", known_secret),
+            f"__Host-aibot_session_{expected_suffix}",
+        )
+        self.assertEqual(
+            session_cookie_name("dev", known_secret),
+            f"{SESSION_COOKIE_NAME}_{expected_suffix}",
+        )
+        self.assertEqual(
+            session_cookie_name("test", known_secret),
+            f"aibot_session_{expected_suffix}",
+        )
+        self.assertEqual(
+            setup_cookie_name(known_secret),
+            f"{SETUP_COOKIE_NAME}_{expected_suffix}",
+        )
+        self.assertEqual(
+            setup_cookie_name(known_secret),
+            f"aibot_setup_{expected_suffix}",
+        )
 
     def test_list_sessions_prunes_orders_marks_current_and_hides_hashes(self) -> None:
         self.assertEqual(SETTINGS_PASSWORD_ACCOUNT, "settings-password")
@@ -484,8 +512,15 @@ class TestSessionsCsrfAndThrottling(unittest.TestCase):
             for tok in (tok1, tok2, tok3):
                 self.assertNotIn(tok, row["change_json"])
                 self.assertNotIn(hash_session_token(self.secret, tok), row["change_json"])
-        self.assertEqual(session_cookie_name("dev"), SESSION_COOKIE_NAME)
-        self.assertEqual(session_cookie_name("test"), SESSION_COOKIE_NAME)
+        expected_suffix = hashlib.sha256(self.secret.encode("utf-8")).hexdigest()[:16]
+        self.assertEqual(
+            session_cookie_name("dev", self.secret),
+            f"{SESSION_COOKIE_NAME}_{expected_suffix}",
+        )
+        self.assertEqual(
+            session_cookie_name("test", self.secret),
+            f"{SESSION_COOKIE_NAME}_{expected_suffix}",
+        )
 
     def test_clear_login_failures_targets_only_named_account(self) -> None:
         record_login_failure(self.conn, "127.0.0.1", SETTINGS_PASSWORD_ACCOUNT, now=self.t0)

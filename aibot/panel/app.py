@@ -128,7 +128,6 @@ from aibot.panel.auth import (
     SESSION_TTL,
     SETTINGS_PASSWORD_ACCOUNT,
     SETTINGS_PASSWORD_MAX_FAILURES,
-    SETUP_COOKIE_NAME,
     SETUP_NONCE_BYTES,
     PasswordPolicyError,
     clear_login_failures,
@@ -148,6 +147,7 @@ from aibot.panel.auth import (
     revoke_session_by_id,
     session_cookie_name,
     set_credential,
+    setup_cookie_name,
     setup_csrf_token,
     validate_password_policy,
     validate_session,
@@ -1692,7 +1692,6 @@ def create_app(
 ) -> FastAPI:
     """Build the configured FastAPI admin panel application."""
     secure_cookie = config.env == "prod"
-    cookie_name = session_cookie_name(config.env)
     clock = _default_now if now_fn is None else now_fn
     sleep = asyncio.sleep if sleep_fn is None else sleep_fn
     manifest_tuple = tuple(manifests)
@@ -1712,6 +1711,8 @@ def create_app(
         session_secret, secret_generated = load_or_create_session_secret(
             active_conn, env_secret
         )
+        cookie_name = session_cookie_name(config.env, session_secret)
+        setup_cookie = setup_cookie_name(session_secret)
         if secret_generated:
             logger.info("generated and persisted panel session secret")
 
@@ -1890,7 +1891,7 @@ def create_app(
         if not in_setup:
             return PlainTextResponse("Not Found", status_code=404)
 
-        existing_nonce = request.cookies.get(SETUP_COOKIE_NAME)
+        existing_nonce = request.cookies.get(setup_cookie)
         if existing_nonce and _SETUP_NONCE_RE.fullmatch(existing_nonce):
             nonce = existing_nonce
         else:
@@ -1909,7 +1910,7 @@ def create_app(
             ),
         )
         response.set_cookie(
-            key=SETUP_COOKIE_NAME,
+            key=setup_cookie,
             value=nonce,
             max_age=3600,
             path="/",
@@ -1931,7 +1932,7 @@ def create_app(
         if not in_setup:
             return PlainTextResponse("Forbidden: setup already completed", status_code=403)
 
-        nonce = request.cookies.get(SETUP_COOKIE_NAME)
+        nonce = request.cookies.get(setup_cookie)
         raw_csrf = form.get("csrf_token")
         submitted_csrf = raw_csrf if isinstance(raw_csrf, str) else None
         if not verify_setup_csrf(session_secret, nonce, submitted_csrf):
@@ -2025,7 +2026,7 @@ def create_app(
             secure=secure_cookie,
         )
         response.delete_cookie(
-            key=SETUP_COOKIE_NAME,
+            key=setup_cookie,
             path="/",
             httponly=True,
             samesite="lax",

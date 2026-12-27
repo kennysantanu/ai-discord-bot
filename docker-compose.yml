@@ -16,7 +16,8 @@ services:
       AIBOT_CHAT_LOCAL_IP: ${AIBOT_CHAT_LOCAL_IP:-}
       AIBOT_SEARXNG_ORIGIN: ${AIBOT_SEARXNG_ORIGIN:-http://searxng:8080}
       AIBOT_PRIVACY_HOST_IPS: ${AIBOT_PRIVACY_HOST_IPS:-}
-      AIBOT_REACTION_ROLES_MEMBER_INTENT: ${AIBOT_REACTION_ROLES_MEMBER_INTENT:-0}
+      AIBOT_SERVER_MEMBERS_INTENT: ${AIBOT_SERVER_MEMBERS_INTENT:-}
+      AIBOT_REACTION_ROLES_MEMBER_INTENT: ${AIBOT_REACTION_ROLES_MEMBER_INTENT:-}
     networks:
       - default
       - search
@@ -46,31 +47,36 @@ services:
       AIBOT_DB_PATH: ${AIBOT_DB_PATH:-/app/data/aibot.db}
       AIBOT_ENV: ${AIBOT_ENV:-prod}
       AIBOT_LOG_LEVEL: ${AIBOT_LOG_LEVEL:-INFO}
-      AIBOT_SESSION_SECRET: ${AIBOT_SESSION_SECRET:-}
       AIBOT_CHAT_KEY_FILE: ${AIBOT_CHAT_KEY_FILE:-}
       AIBOT_CHAT_LOCAL_ORIGIN: ${AIBOT_CHAT_LOCAL_ORIGIN:-}
       AIBOT_CHAT_LOCAL_IP: ${AIBOT_CHAT_LOCAL_IP:-}
-      # Listen on all container interfaces so Docker's loopback port map reaches uvicorn.
-      AIBOT_PANEL_HOST: "0.0.0.0"
-      AIBOT_PANEL_PORT: ${AIBOT_PANEL_PORT:-8080}
+      # Docker publishes the host address. Uvicorn listens inside the container.
+      AIBOT_PANEL_LISTEN_HOST: "0.0.0.0"
+      AIBOT_PANEL_ADDRESS: ${AIBOT_PANEL_ADDRESS:-127.0.0.1}
     networks:
       - default
     volumes:
       - aibot-data:/app/data
     ports:
-      - "127.0.0.1:${AIBOT_PANEL_PUBLISH_PORT:-8080}:${AIBOT_PANEL_PORT:-8080}"
+      - "${AIBOT_PANEL_ADDRESS:-127.0.0.1}:${AIBOT_PANEL_PORT:-8080}:8080"
     depends_on:
       bot:
         condition: service_started
     restart: unless-stopped
     healthcheck:
       test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import os, sys, urllib.request; port = os.environ.get('AIBOT_PANEL_PORT') or '8080'; r = urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=4); sys.exit(0 if r.status == 200 else 1)"
-        ]
+        - CMD
+        - python
+        - "-c"
+        - >-
+          import http.client, ssl, sys;
+          from aibot.core.config import load_config;
+          tls = load_config(require_panel=True).panel_tls;
+          port = 8080;
+          c = http.client.HTTPSConnection('127.0.0.1', port, timeout=4, context=ssl._create_unverified_context())
+          if tls else http.client.HTTPConnection('127.0.0.1', port, timeout=4);
+          c.request('GET', '/healthz');
+          sys.exit(0 if c.getresponse().status == 200 else 1)
       interval: 30s
       timeout: 5s
       retries: 3
