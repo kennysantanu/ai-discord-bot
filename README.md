@@ -66,7 +66,9 @@ straight away and keep the port on loopback.
 | `DEADLOCK_API_KEY` | Optional key for the Deadlock stats module. |
 | `AIBOT_SERVER_MEMBERS_INTENT` | Optional bot-only flag (`1` or `0`, default off) to request the privileged Server Members Intent for immediate rejoin role restoration. |
 
-No admin password or password hash belongs in the environment.
+No admin password or password hash belongs in the environment. The panel's
+username field is a browser password-manager hint only (default `admin`,
+editable on Settings); sign-in needs only the admin password.
 
 ## Deploy
 

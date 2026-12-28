@@ -11,6 +11,10 @@
   {% endif %}
   <form method="post" action="/login">
     <div class="field">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" autocomplete="username" value="{{ login_username }}" autocapitalize="none" spellcheck="false">
+    </div>
+    <div class="field">
       <label for="password">Admin Password</label>
       <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
     </div>

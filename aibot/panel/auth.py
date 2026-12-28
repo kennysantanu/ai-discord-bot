@@ -12,6 +12,7 @@ import json
 import secrets
 import sqlite3
 import time
+import unicodedata
 
 from aibot.core.db import DatabaseError, transaction
 
@@ -83,6 +84,61 @@ def session_cookie_name(env: str, session_secret: str) -> str:
 def setup_cookie_name(session_secret: str) -> str:
     """Return the stack-scoped setup cookie name for ``session_secret``."""
     return f"{SETUP_COOKIE_NAME}_{_cookie_suffix(session_secret)}"
+
+
+LOGIN_USERNAME_CONFIG_KEY = "panel.login_username"
+DEFAULT_LOGIN_USERNAME = "admin"
+MAX_LOGIN_USERNAME_LENGTH = 64
+
+
+class LoginUsernameError(ValueError):
+    """Raised when a login username fails validation."""
+
+
+def normalize_login_username(raw: object) -> str:
+    """Validate and return the trimmed login username."""
+    if not isinstance(raw, str):
+        raise LoginUsernameError("Username must be text.")
+    value = raw.strip()
+    if not value:
+        raise LoginUsernameError("Username must not be empty.")
+    if len(value) > MAX_LOGIN_USERNAME_LENGTH:
+        raise LoginUsernameError(
+            f"Username must be at most {MAX_LOGIN_USERNAME_LENGTH} characters."
+        )
+    if any(unicodedata.category(ch) == "Cc" for ch in value):
+        raise LoginUsernameError("Username must not contain control characters.")
+    return value
+
+
+def get_login_username(conn: sqlite3.Connection) -> str:
+    """Return the stored login username, falling back to the default."""
+    row = conn.execute(
+        "SELECT value_json FROM config WHERE key = ?",
+        (LOGIN_USERNAME_CONFIG_KEY,),
+    ).fetchone()
+    if row is not None:
+        try:
+            parsed = json.loads(row["value_json"])
+        except ValueError:
+            parsed = None
+        try:
+            return normalize_login_username(parsed)
+        except LoginUsernameError:
+            pass
+    return DEFAULT_LOGIN_USERNAME
+
+
+def set_login_username(conn: sqlite3.Connection, raw: object) -> str:
+    """Validate and upsert the login username; return the previous value."""
+    previous = get_login_username(conn)
+    normalized = normalize_login_username(raw)
+    conn.execute(
+        "INSERT INTO config (key, value_json) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        (LOGIN_USERNAME_CONFIG_KEY, json.dumps(normalized)),
+    )
+    return previous
 
 
 def _now_utc(now: datetime | None = None) -> datetime:
