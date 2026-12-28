@@ -7,9 +7,38 @@
 <div class="page-header">
   <div class="page-header-text">
     <h1>Settings</h1>
-    <p class="page-subtitle muted">Manage the panel login password and active sessions.</p>
+    <p class="page-subtitle muted">Manage the panel login, password and active sessions.</p>
   </div>
 </div>
+
+<section class="card settings-username-card" aria-labelledby="login-username-heading">
+  <h2 id="login-username-heading" class="card-heading">Login username</h2>
+  <p class="help card-intro">
+    Shown on the sign-in form so browsers can offer to save the password. It is a label only; signing in still uses the admin password.
+  </p>
+
+  {% if username_error %}
+  <div class="alert alert-error" role="alert">{{ username_error }}</div>
+  {% endif %}
+
+  <form id="settings-username-form" method="post" action="/settings/username">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="field">
+      <label for="settings_login_username">Username</label>
+      <input
+        id="settings_login_username"
+        name="username"
+        type="text"
+        autocomplete="off"
+        maxlength="64"
+        value="{{ login_username }}"
+      >
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary">Save username</button>
+    </div>
+  </form>
+</section>
 
 <section class="card settings-password-card" aria-labelledby="change-password-heading">
   <h2 id="change-password-heading" class="card-heading">Change password</h2>

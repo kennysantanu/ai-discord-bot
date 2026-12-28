@@ -21,6 +21,10 @@
   <form method="post" action="/setup">
     <input type="hidden" name="csrf_token" value="{{ setup_csrf_token }}">
     <div class="field">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" autocomplete="username" value="{{ login_username }}" autocapitalize="none" spellcheck="false">
+    </div>
+    <div class="field">
       <label for="password">Admin Password</label>
       <input id="password" name="password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required autofocus>
     </div>
