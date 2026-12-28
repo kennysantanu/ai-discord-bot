@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% set error = password_error or session_error %}
-{% block title %}Settings | Bot Admin{% endblock %}
+{% block title %}Settings | {{ bot_name }}{% endblock %}
 {% block page_title %}Settings{% endblock %}
 {% block extra_scripts %}<script src="/static/settings.js" defer></script>{% endblock %}
 {% block content %}

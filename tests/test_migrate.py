@@ -609,10 +609,12 @@ class TestMigrate(unittest.TestCase):
         before_status = dict(self.conn.execute("SELECT * FROM bot_status WHERE id = 1").fetchone())
 
         latest = latest_migration_version()
-        self.assertEqual(latest, 17)
-        self.assertEqual(migrate(self.conn), [17])
+        self.assertGreaterEqual(latest, 17)
+        up_to_17 = self._copy_migrations_up_to(self.tmp / "through_reaction_roles", 17)
+        self.assertEqual(migrate(self.conn, up_to_17), [17])
         self.assertEqual(current_version(self.conn), 17)
-        self.assertEqual(migrate(self.conn), [])
+        self.assertEqual(migrate(self.conn, up_to_17), [])
+        self.assertEqual(migrate(self.conn), list(range(18, latest + 1)))
 
         after_status = dict(self.conn.execute("SELECT * FROM bot_status WHERE id = 1").fetchone())
         for key, value in before_status.items():
@@ -628,7 +630,7 @@ class TestMigrate(unittest.TestCase):
 
         fresh = connect(self.tmp / "fresh_reaction_roles.db")
         self.addCleanup(fresh.close)
-        self.assertEqual(migrate(fresh), list(range(1, 18)))
+        self.assertEqual(migrate(fresh), list(range(1, latest + 1)))
         self.assertEqual(migrate(fresh), [])
 
         for conn in (self.conn, fresh):

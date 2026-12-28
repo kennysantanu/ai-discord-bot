@@ -990,6 +990,32 @@ def _load_features_page_context(
     }
 
 
+DEFAULT_PANEL_BOT_NAME = "Bot Admin"
+
+
+def read_panel_bot_name(db_path: Path) -> str:
+    """Return the bot display name stored in bot_status, or the generic title."""
+    try:
+        conn = sqlite3.connect(
+            f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=1.0
+        )
+    except sqlite3.Error:
+        return DEFAULT_PANEL_BOT_NAME
+    try:
+        row = conn.execute(
+            "SELECT bot_global_name, bot_username FROM bot_status WHERE id = 1"
+        ).fetchone()
+    except sqlite3.Error:
+        return DEFAULT_PANEL_BOT_NAME
+    finally:
+        conn.close()
+    if row is not None:
+        for value in row:
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return DEFAULT_PANEL_BOT_NAME
+
+
 def _current_guild_id(conn: sqlite3.Connection) -> str | None:
     row = conn.execute("SELECT guild_id FROM bot_status WHERE id = 1").fetchone()
     if row is None or row["guild_id"] is None:
@@ -1791,6 +1817,7 @@ def create_app(
             "csrf_token": getattr(request.state, "csrf_token", ""),
             "field_errors": {},
             "notice": None,
+            "bot_name": read_panel_bot_name(config.db_path),
         }
         if request.method == "GET" and status_code < 400:
             entry = NOTICES.get(request.query_params.get("notice", "").strip())
