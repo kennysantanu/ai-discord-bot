@@ -2241,7 +2241,12 @@ def _apply_last_source_opt_out(
     role_id: str,
     ts: str,
 ) -> bool:
-    """Apply last-source opt-out rules after a source is removed. Returns True if removal queued."""
+    """Apply last-source opt-out rules after a source is removed. Returns True if removal queued.
+
+    Queues a removal for any confirmed member-role row (module-owned or preexisting)
+    or any row already pending removal. Unconfirmed provisional first grants are
+    cancelled and deleted without removing the role.
+    """
     remaining = conn.execute(
         "SELECT 1 FROM reaction_role_sources WHERE member_id = ? AND role_id = ? LIMIT 1",
         (member_id, role_id),
@@ -2250,16 +2255,14 @@ def _apply_last_source_opt_out(
         return False
 
     mr = conn.execute(
-        "SELECT ownership, confirmed, pending_action FROM reaction_role_member_roles "
+        "SELECT confirmed, pending_action FROM reaction_role_member_roles "
         "WHERE member_id = ? AND role_id = ?",
         (member_id, role_id),
     ).fetchone()
     if mr is None:
         return False
 
-    if str(mr["ownership"]) == "module" and (
-        int(mr["confirmed"]) == 1 or mr["pending_action"] == "remove"
-    ):
+    if int(mr["confirmed"]) == 1 or mr["pending_action"] == "remove":
         conn.execute(
             "UPDATE reaction_role_member_roles "
             "SET pending_action = 'remove', pending_joined_at = NULL, updated_at = ? "
@@ -2268,7 +2271,7 @@ def _apply_last_source_opt_out(
         )
         return True
 
-    # Preexisting role (never removed) or unconfirmed provisional first grant (cancelled).
+    # Unconfirmed provisional first grant (cancelled before confirmation).
     conn.execute(
         "DELETE FROM reaction_role_member_roles WHERE member_id = ? AND role_id = ?",
         (member_id, role_id),
@@ -2397,9 +2400,7 @@ def _record_add_in_tx(
             action = "grant"
     else:
         if mr["pending_action"] == "remove":
-            if str(mr["ownership"]) != "module" or (
-                member_has_role and confirm_held_module_role
-            ):
+            if member_has_role and confirm_held_module_role:
                 conn.execute(
                     "UPDATE reaction_role_member_roles "
                     "SET confirmed = CASE WHEN ownership = 'module' THEN 1 ELSE confirmed END, "
@@ -2410,11 +2411,15 @@ def _record_add_in_tx(
                 )
                 action = "cancelled_remove"
             else:
+                new_ownership = (
+                    str(mr["ownership"]) if member_has_role else "module"
+                )
                 conn.execute(
                     "UPDATE reaction_role_member_roles "
-                    "SET pending_action = 'add', pending_joined_at = ?, updated_at = ? "
+                    "SET ownership = ?, pending_action = 'add', "
+                    "pending_joined_at = ?, updated_at = ? "
                     "WHERE member_id = ? AND role_id = ?",
-                    (member_joined_at, ts, member_id, role_id),
+                    (new_ownership, member_joined_at, ts, member_id, role_id),
                 )
                 needs_grant = True
                 action = "grant"

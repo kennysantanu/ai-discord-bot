@@ -1242,7 +1242,7 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         assert board is not None and board.message_id is not None
         msg = self.channel.messages[int(board.message_id)]
 
-        # Preexisting holder never loses role on unreact.
+        # Preexisting holder who reacts then un-reacts loses the role (no grant on add).
         m_pre = _FakeMember(7701, roles=[self.guild.default_role, self.role_a], guild=self.guild)
         m_mod = _FakeMember(7702, roles=[self.guild.default_role], guild=self.guild)
         self.guild.members[7701] = m_pre
@@ -1251,10 +1251,16 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_raw_reaction_add(
             _raw_payload(guild_id=self.guild.id, channel_id=self.channel.id, message_id=msg.id, user_id=7701, emoji_name="👍", member=m_pre)
         )
+        self.assertEqual(m_pre.add_calls, [])
+        mr_pre = get_member_role(self.conn, "7701", "3001")
+        assert mr_pre is not None
+        self.assertEqual(mr_pre.ownership, "preexisting")
         await self.cog.on_raw_reaction_remove(
             _raw_payload(guild_id=self.guild.id, channel_id=self.channel.id, message_id=msg.id, user_id=7701, emoji_name="👍")
         )
-        self.assertEqual(m_pre.remove_calls, [])
+        self.assertEqual(m_pre.remove_calls, [3001])
+        self.assertNotIn(self.role_a, m_pre.roles)
+        self.assertIsNone(get_member_role(self.conn, "7701", "3001"))
 
         # Module-owned member adds normal + burst, removes burst (keeps role), removes normal (removes role), zero REST scans.
         await self.cog.on_raw_reaction_add(
@@ -1422,6 +1428,87 @@ class TestReactionRolesCog(unittest.IsolatedAsyncioTestCase):
         rem_count = len(m1.remove_calls)
         await self.cog.drain_pending_role_writes()
         self.assertEqual(len(m1.remove_calls), rem_count)
+
+    async def test_preexisting_readd_survives_in_flight_removal_landed_and_uncertain(self) -> None:
+        board = self._create_and_apply_board(create_key="ck_readd_pre_001")
+        await self.cog.reconcile_board(board.id)
+        board = get_board(self.conn, board.id)
+        assert board is not None and board.message_id is not None
+        msg_id = int(board.message_id)
+
+        # Preexisting holder reacts -> recorded as preexisting without granting.
+        m_pre = _FakeMember(7902, roles=[self.guild.default_role, self.role_a], guild=self.guild)
+        self.guild.members[7902] = m_pre
+        await self.cog.on_raw_reaction_add(
+            _raw_payload(
+                guild_id=self.guild.id,
+                channel_id=self.channel.id,
+                message_id=msg_id,
+                user_id=7902,
+                emoji_name="👍",
+                member=m_pre,
+            )
+        )
+        self.assertEqual(m_pre.add_calls, [])
+        mr_initial = get_member_role(self.conn, "7902", "3001")
+        assert mr_initial is not None
+        self.assertEqual(mr_initial.ownership, "preexisting")
+
+        # Removal lands remotely on Discord, then times out locally (uncertain) while re-add waits.
+        rem_started = asyncio.Event()
+        rem_release = asyncio.Event()
+
+        async def _landed_then_timeout_remove(member, role) -> None:
+            rem_started.set()
+            await rem_release.wait()
+            member.roles = [r for r in member.roles if r.id != role.id]
+            raise asyncio.TimeoutError("uncertain remove after landing")
+
+        m_pre.remove_hook = _landed_then_timeout_remove
+        rem_task = asyncio.create_task(
+            self.cog.on_raw_reaction_remove(
+                _raw_payload(
+                    guild_id=self.guild.id,
+                    channel_id=self.channel.id,
+                    message_id=msg_id,
+                    user_id=7902,
+                    emoji_name="👍",
+                )
+            )
+        )
+        await asyncio.wait_for(rem_started.wait(), timeout=2.0)
+
+        readd_task = asyncio.create_task(
+            self.cog.on_raw_reaction_add(
+                _raw_payload(
+                    guild_id=self.guild.id,
+                    channel_id=self.channel.id,
+                    message_id=msg_id,
+                    user_id=7902,
+                    emoji_name="👍",
+                    member=m_pre,
+                )
+            )
+        )
+        await asyncio.sleep(0.02)
+        rem_release.set()
+        await asyncio.gather(rem_task, readd_task)
+
+        # Re-add sees member_has_role=False and re-grants the role as confirmed module ownership.
+        self.assertEqual(m_pre.remove_calls, [3001])
+        self.assertEqual(m_pre.add_calls, [3001])
+        self.assertIn(self.role_a, m_pre.roles)
+        mr_after = get_member_role(self.conn, "7902", "3001")
+        assert mr_after is not None
+        self.assertEqual(mr_after.ownership, "module")
+        self.assertTrue(mr_after.confirmed)
+        self.assertIsNone(mr_after.pending_action)
+
+        # Drain does NOT retry the superseded removal.
+        rem_count = len(m_pre.remove_calls)
+        await self.cog.drain_pending_role_writes()
+        self.assertEqual(len(m_pre.remove_calls), rem_count)
+        self.assertIn(self.role_a, m_pre.roles)
 
     # --- Extra: Emoji rename/delete after startup, message delete invalidation, copied message ---
     async def test_emoji_update_message_delete_and_copied_message(self) -> None:
