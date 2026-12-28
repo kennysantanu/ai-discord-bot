@@ -1038,6 +1038,186 @@ class TestReactionRolesStorage(unittest.TestCase):
         self.assertFalse(mr_pending2.confirmed)
         self.assertEqual(mr_pending2.pending_action, "add")
 
+    def test_preexisting_role_opt_out_and_cancel_vs_provisional_add(self) -> None:
+        board, _ = create_board(
+            self.conn,
+            guild_id=self.guild_id,
+            channel_id=self.channel_id,
+            title="Board",
+            description="Desc",
+            bindings=[BindingInput(position=0, emoji_input="👍", role_id="3001")],
+            create_key="preexisting_optout_001",
+            actor="admin",
+            now=self.now,
+        )
+        assert board.staged_edit is not None
+        record_confirmed_post_message(self.conn, board.id, message_id="9103", now=self.now)
+        promote_board_bindings(
+            self.conn, board.id, 1, staged_bindings=board.staged_edit.bindings, now=self.now
+        )
+        binding = list_bindings(self.conn, board.id)[0]
+
+        # Preexisting holder 8301 reacts then removes last source -> removal queued, ownership stays preexisting.
+        add_pre = record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=binding.id,
+            member_id="8301",
+            kind_bit=KIND_NORMAL,
+            member_has_role=True,
+            member_joined_at="2026-01-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+        self.assertEqual(add_pre["action"], "recorded_preexisting")
+        self.assertFalse(add_pre["needs_grant"])
+
+        # Preexisting holder 8302 keeps reaction present -> remains unaffected.
+        record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=binding.id,
+            member_id="8302",
+            kind_bit=KIND_NORMAL,
+            member_has_role=True,
+            member_joined_at="2026-01-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+
+        rem_pre = record_reaction_remove(
+            self.conn,
+            binding_id=binding.id,
+            member_id="8301",
+            kind_bit=KIND_NORMAL,
+            now=self.now,
+        )
+        self.assertEqual(rem_pre["action"], "remove")
+        self.assertTrue(rem_pre["needs_remove"])
+        self.assertEqual(rem_pre["role_id"], "3001")
+        self.assertEqual(count_sources_for_member_role(self.conn, "8301", "3001"), 0)
+        mr_pre = get_member_role(self.conn, "8301", "3001")
+        assert mr_pre is not None
+        self.assertEqual(mr_pre.ownership, "preexisting")
+        self.assertTrue(mr_pre.confirmed)
+        self.assertEqual(mr_pre.pending_action, "remove")
+
+        # Preexisting holder 8302 still holding their reaction is unaffected.
+        mr_keep = get_member_role(self.conn, "8302", "3001")
+        assert mr_keep is not None
+        self.assertEqual(mr_keep.ownership, "preexisting")
+        self.assertTrue(mr_keep.confirmed)
+        self.assertIsNone(mr_keep.pending_action)
+        self.assertEqual(count_sources_for_member_role(self.conn, "8302", "3001"), 1)
+
+        # Member 8303 with no source at all is unaffected.
+        rem_none = record_reaction_remove(
+            self.conn,
+            binding_id=binding.id,
+            member_id="8303",
+            kind_bit=KIND_NORMAL,
+            now=self.now,
+        )
+        self.assertEqual(rem_none["action"], "noop")
+        self.assertFalse(rem_none["needs_remove"])
+        self.assertIsNone(rem_none["role_id"])
+        self.assertIsNone(get_member_role(self.conn, "8303", "3001"))
+
+        # Re-adding the reaction while preexisting removal is pending cancels the removal when role is still held.
+        readd_pre = record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=binding.id,
+            member_id="8301",
+            kind_bit=KIND_NORMAL,
+            member_has_role=True,
+            member_joined_at="2026-01-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+        self.assertEqual(readd_pre["action"], "cancelled_remove")
+        self.assertFalse(readd_pre["needs_grant"])
+        mr_cancelled = get_member_role(self.conn, "8301", "3001")
+        assert mr_cancelled is not None
+        self.assertEqual(mr_cancelled.ownership, "preexisting")
+        self.assertTrue(mr_cancelled.confirmed)
+        self.assertIsNone(mr_cancelled.pending_action)
+        self.assertEqual(count_sources_for_member_role(self.conn, "8301", "3001"), 1)
+
+        # Preexisting holder 8305 un-reacts, then re-adds with member_has_role=False while removal is pending ->
+        # queues a module-owned grant instead of cancelling removal.
+        record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=binding.id,
+            member_id="8305",
+            kind_bit=KIND_NORMAL,
+            member_has_role=True,
+            member_joined_at="2026-01-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+        rem_pre_lost = record_reaction_remove(
+            self.conn,
+            binding_id=binding.id,
+            member_id="8305",
+            kind_bit=KIND_NORMAL,
+            now=self.now,
+        )
+        self.assertEqual(rem_pre_lost["action"], "remove")
+        self.assertTrue(rem_pre_lost["needs_remove"])
+
+        readd_pre_lost = record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=binding.id,
+            member_id="8305",
+            kind_bit=KIND_NORMAL,
+            member_has_role=False,
+            member_joined_at="2026-01-02T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+        self.assertEqual(readd_pre_lost["action"], "grant")
+        self.assertTrue(readd_pre_lost["needs_grant"])
+        mr_regrant = get_member_role(self.conn, "8305", "3001")
+        assert mr_regrant is not None
+        self.assertEqual(mr_regrant.ownership, "module")
+        self.assertEqual(mr_regrant.pending_action, "add")
+        self.assertEqual(mr_regrant.pending_joined_at, "2026-01-02T00:00:00+00:00")
+        self.assertEqual(count_sources_for_member_role(self.conn, "8305", "3001"), 1)
+
+        # Unconfirmed provisional first grant (confirmed=0, pending_action='add') still cancels and deletes row.
+        add_prov = record_reaction_add(
+            self.conn,
+            guild_id=self.guild_id,
+            binding_id=binding.id,
+            member_id="8304",
+            kind_bit=KIND_NORMAL,
+            member_has_role=False,
+            member_joined_at="2026-01-01T00:00:00+00:00",
+            board_eligible_for_new=True,
+            now=self.now,
+        )
+        self.assertTrue(add_prov["needs_grant"])
+        mr_prov = get_member_role(self.conn, "8304", "3001")
+        assert mr_prov is not None
+        self.assertEqual(mr_prov.ownership, "module")
+        self.assertFalse(mr_prov.confirmed)
+        self.assertEqual(mr_prov.pending_action, "add")
+
+        rem_prov = record_reaction_remove(
+            self.conn,
+            binding_id=binding.id,
+            member_id="8304",
+            kind_bit=KIND_NORMAL,
+            now=self.now,
+        )
+        self.assertEqual(rem_prov["action"], "source_retired")
+        self.assertFalse(rem_prov["needs_remove"])
+        self.assertIsNone(get_member_role(self.conn, "8304", "3001"))
+        self.assertEqual(count_sources_for_member_role(self.conn, "8304", "3001"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
