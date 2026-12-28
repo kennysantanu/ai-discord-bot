@@ -418,8 +418,7 @@ pre {
 }
 
 .persona-editor,
-.settings-password-card,
-.settings-username-card {
+.settings-password-card {
   max-width: 760px;
 }
 
