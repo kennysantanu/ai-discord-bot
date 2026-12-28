@@ -52,7 +52,6 @@ from aibot.panel.auth import (
     create_credential,
     create_session,
     get_credential_hash,
-    get_login_username,
     hash_session_token,
     needs_setup,
     record_login_failure,
@@ -402,7 +401,6 @@ class TestPanelApp(unittest.TestCase):
             bad = self.client.post("/login", data={"password": "nope"}, follow_redirects=False)
             self.assertEqual(bad.status_code, 401)
             self.assertIn("Invalid credentials.", bad.text)
-            self.assertIn('value="admin"', bad.text)
             self.assertNotIn("nope", bad.text)
 
         self.assertEqual(self.sleeps, [0.5, 1.0, 2.0, 4.0])
@@ -3042,10 +3040,6 @@ class TestPanelApp(unittest.TestCase):
                 "/settings/sessions/revoke-all",
                 {"csrf_token": "bad-csrf"},
             ),
-            (
-                "/settings/username",
-                {"csrf_token": "bad-csrf", "username": "changed"},
-            ),
         ):
             with self.subTest(path=path):
                 resp = self.client.post(path, data=body, follow_redirects=False)
@@ -3055,7 +3049,6 @@ class TestPanelApp(unittest.TestCase):
                     self.conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0],
                     initial_sessions,
                 )
-        self.assertEqual(get_login_username(self.conn), "admin")
 
     def test_settings_password_rotation_and_concurrent_old_login_no_surviving_session(self) -> None:
         csrf = self._login()
@@ -3660,87 +3653,6 @@ class TestPanelApp(unittest.TestCase):
         )
 
 
-    def test_login_username_setting_updates_login_prefill_and_audit(self) -> None:
-        anon = TestClient(self.app)
-        default_page = anon.get("/login")
-        self.assertEqual(default_page.status_code, 200)
-        self.assertIn('name="username"', default_page.text)
-        self.assertIn('autocomplete="username"', default_page.text)
-        self.assertIn('value="admin"', default_page.text)
-
-        csrf = self._login()
-        resp = self.client.post(
-            "/settings/username",
-            data={"csrf_token": csrf, "username": "  kennysbot  "},
-            follow_redirects=False,
-        )
-        self.assertEqual(resp.status_code, 303)
-        self.assertEqual(
-            resp.headers["location"], "/settings?notice=login-username-saved"
-        )
-
-        rows = self.conn.execute(
-            "SELECT actor, action, target, change_json FROM audit_log "
-            "WHERE action = 'panel.login_username.set'"
-        ).fetchall()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["actor"], PANEL_ACTOR)
-        self.assertEqual(rows[0]["target"], "panel.login_username")
-        self.assertEqual(
-            json.loads(rows[0]["change_json"]),
-            {"previous": "admin", "selected": "kennysbot"},
-        )
-
-        settings_page = self.client.get(resp.headers["location"])
-        self.assertEqual(settings_page.status_code, 200)
-        self.assertIn("Login username saved.", settings_page.text)
-        self.assertIn('value="kennysbot"', settings_page.text)
-
-        login_page = anon.get("/login")
-        self.assertIn('value="kennysbot"', login_page.text)
-
-        other = TestClient(self.app)
-        accepted = other.post(
-            "/login",
-            data={"username": "someone-else", "password": self.password},
-            follow_redirects=False,
-        )
-        self.assertEqual(accepted.status_code, 303)
-        self.assertEqual(accepted.headers["location"], "/?notice=signed-in")
-        anon.close()
-        other.close()
-
-    def test_settings_username_validation_leaves_setting_unchanged(self) -> None:
-        csrf = self._login()
-        for bad, expected in (
-            ("", "Username must not be empty."),
-            ("   ", "Username must not be empty."),
-            ("a" * 65, "Username must be at most 64 characters."),
-            ("bad\nname", "Username must not contain control characters."),
-        ):
-            with self.subTest(username=bad):
-                resp = self.client.post(
-                    "/settings/username",
-                    data={"csrf_token": csrf, "username": bad},
-                    follow_redirects=False,
-                )
-                self.assertEqual(resp.status_code, 400)
-                self.assertIn(expected, resp.text)
-                self.assertIn('value="admin"', resp.text)
-        self.assertIsNone(
-            self.conn.execute(
-                "SELECT value_json FROM config WHERE key = 'panel.login_username'"
-            ).fetchone()
-        )
-        self.assertEqual(
-            self.conn.execute(
-                "SELECT COUNT(*) FROM audit_log "
-                "WHERE action = 'panel.login_username.set'"
-            ).fetchone()[0],
-            0,
-        )
-
-
 class TestPanelSetupFlow(unittest.TestCase):
     def setUp(self) -> None:
         if not HAS_FASTAPI:
@@ -3842,29 +3754,6 @@ class TestPanelSetupFlow(unittest.TestCase):
         self.assertIn(f"{self.setup_cookie_name}=", set_cookie)
         self.assertIn("HttpOnly", set_cookie)
         self.assertIn("SameSite=lax", set_cookie)
-
-    def test_setup_page_has_username_hint(self) -> None:
-        page = self.client.get("/setup")
-        self.assertEqual(page.status_code, 200)
-        self.assertIn('name="username"', page.text)
-        self.assertIn('autocomplete="username"', page.text)
-        self.assertIn('value="admin"', page.text)
-
-        match = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
-        self.assertIsNotNone(match)
-        mismatch = self.client.post(
-            "/setup",
-            data={
-                "csrf_token": match.group(1),
-                "username": "someone-else",
-                "password": "valid-password-123",
-                "confirm": "different-password-123",
-            },
-            follow_redirects=False,
-        )
-        self.assertEqual(mismatch.status_code, 400)
-        self.assertIn("Passwords do not match.", mismatch.text)
-        self.assertIn('value="admin"', mismatch.text)
 
     def test_setup_validation_csrf_success_and_subsequent_login(self) -> None:
         # Missing nonce cookie -> 403.

@@ -221,11 +221,6 @@ docker compose --env-file stack.env exec panel python -m aibot admin set-passwor
 from standard input for non-interactive sources. `--stdin` disables `getpass`,
 so a password typed at a terminal echoes.
 
-The sign-in and first-run forms include a username field prefilled from the
-**Login username** setting on the Settings page (default `admin`). It exists so
-browsers offer to save the password; the server ignores it and the admin
-password is the only credential.
-
 For recovery when you must return a stack to first-run mode, `reset-password --force`
 deletes the stored credential, revokes every session, and reopens `/setup`
 immediately, including on a LAN-bound stack. Without `--force` it refuses and

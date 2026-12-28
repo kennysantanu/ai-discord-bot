@@ -124,26 +124,22 @@ from aibot.core.registry import (
     list_features,
 )
 from aibot.panel.auth import (
-    LOGIN_USERNAME_CONFIG_KEY,
     PANEL_ACTOR,
     SESSION_TTL,
     SETTINGS_PASSWORD_ACCOUNT,
     SETTINGS_PASSWORD_MAX_FAILURES,
     SETUP_NONCE_BYTES,
-    LoginUsernameError,
     PasswordPolicyError,
     clear_login_failures,
     count_recent_failures,
     create_session,
     csrf_token,
     get_credential_hash,
-    get_login_username,
     hash_password,
     list_sessions,
     load_or_create_session_secret,
     login_failure_delay,
     needs_setup,
-    normalize_login_username,
     prune_login_failures,
     record_login_failure,
     revoke_all_sessions_audited,
@@ -151,7 +147,6 @@ from aibot.panel.auth import (
     revoke_session_by_id,
     session_cookie_name,
     set_credential,
-    set_login_username,
     setup_cookie_name,
     setup_csrf_token,
     validate_password_policy,
@@ -240,7 +235,6 @@ NOTICES: dict[str, tuple[str, str, str]] = {
     "feature-pending": ("info", "Feature change pending.", "/features"),
     "feature-failed": ("warning", "Could not apply the feature change.", "/features"),
     "card-theme-saved": ("success", "Card theme saved", "/features"),
-    "login-username-saved": ("success", "Login username saved.", "/settings"),
     "reaction-role-created": (
         "success",
         "Reaction role board created and queued for posting.",
@@ -1891,7 +1885,6 @@ def create_app(
         try:
             with db_lock:
                 in_setup = needs_setup(active_conn)
-                login_username = get_login_username(active_conn)
         except sqlite3.OperationalError:
             return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
 
@@ -1914,7 +1907,6 @@ def create_app(
                 setup_csrf_token=token,
                 error=None,
                 already_completed=False,
-                login_username=login_username,
             ),
         )
         response.set_cookie(
@@ -1934,7 +1926,6 @@ def create_app(
         try:
             with db_lock:
                 in_setup = needs_setup(active_conn)
-                login_username = get_login_username(active_conn)
         except sqlite3.OperationalError:
             return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
 
@@ -1967,7 +1958,6 @@ def create_app(
                     setup_csrf_token=current_csrf,
                     error=str(exc),
                     already_completed=False,
-                    login_username=login_username,
                 ),
                 status_code=400,
             )
@@ -1982,7 +1972,6 @@ def create_app(
                     setup_csrf_token=current_csrf,
                     error="Passwords do not match.",
                     already_completed=False,
-                    login_username=login_username,
                 ),
                 status_code=400,
             )
@@ -2021,7 +2010,6 @@ def create_app(
                     setup_csrf_token=current_csrf,
                     error="Setup already completed.",
                     already_completed=True,
-                    login_username=login_username,
                 ),
                 status_code=409,
             )
@@ -2049,24 +2037,17 @@ def create_app(
     @app.get("/login")
     async def login_get(request: Request) -> Response:
         token = request.cookies.get(cookie_name)
-        try:
-            with db_lock:
-                if token and validate_session(
-                    active_conn, session_secret, token, now=clock()
-                ):
-                    return RedirectResponse("/", status_code=303)
-                login_username = get_login_username(active_conn)
-        except sqlite3.OperationalError:
-            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
+        if token:
+            try:
+                with db_lock:
+                    if validate_session(active_conn, session_secret, token, now=clock()):
+                        return RedirectResponse("/", status_code=303)
+            except sqlite3.OperationalError:
+                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
         return templates.TemplateResponse(
             request,
             "login.html",
-            _template_ctx(
-                request,
-                authenticated=False,
-                error=None,
-                login_username=login_username,
-            ),
+            _template_ctx(request, authenticated=False, error=None),
         )
 
     @app.post("/login")
@@ -2131,7 +2112,6 @@ def create_app(
                                     change,
                                 ),
                             )
-                        login_username = get_login_username(active_conn)
                 except sqlite3.OperationalError:
                     return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
                 return templates.TemplateResponse(
@@ -2141,7 +2121,6 @@ def create_app(
                         request,
                         authenticated=False,
                         error="Invalid credentials.",
-                        login_username=login_username,
                     ),
                     status_code=401,
                 )
@@ -3987,7 +3966,6 @@ def create_app(
                 sessions = _load_sessions_view(
                     active_conn, session_secret, current_token, now=clock()
                 )
-                login_username = get_login_username(active_conn)
         except sqlite3.OperationalError:
             return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
         return templates.TemplateResponse(
@@ -3998,73 +3976,7 @@ def create_app(
                 sessions=sessions,
                 password_error=None,
                 session_error=None,
-                username_error=None,
-                login_username=login_username,
             ),
-        )
-
-    @app.post("/settings/username")
-    async def settings_username_post(request: Request) -> Response:
-        form = await request.form()
-        csrf_error = _check_csrf(request, form.get("csrf_token"))
-        if csrf_error is not None:
-            return csrf_error
-
-        raw_username = form.get("username")
-        current_token = getattr(request.state, "session_token", None)
-        username_error: str | None = None
-        normalized_username: str | None = None
-        try:
-            normalized_username = normalize_login_username(raw_username)
-        except LoginUsernameError as exc:
-            username_error = str(exc)
-
-        if username_error is None:
-            assert normalized_username is not None
-            now_iso = clock().astimezone(timezone.utc).isoformat()
-            try:
-                with db_lock:
-                    with transaction(active_conn):
-                        previous = set_login_username(active_conn, normalized_username)
-                        change = json.dumps(
-                            {"previous": previous, "selected": normalized_username},
-                            sort_keys=True,
-                        )
-                        active_conn.execute(
-                            "INSERT INTO audit_log (at, actor, action, target, change_json) "
-                            "VALUES (?, ?, ?, ?, ?)",
-                            (
-                                now_iso,
-                                PANEL_ACTOR,
-                                "panel.login_username.set",
-                                LOGIN_USERNAME_CONFIG_KEY,
-                                change,
-                            ),
-                        )
-            except sqlite3.OperationalError:
-                return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
-            return RedirectResponse("/settings?notice=login-username-saved", status_code=303)
-
-        try:
-            with db_lock:
-                sessions = _load_sessions_view(
-                    active_conn, session_secret, current_token, now=clock()
-                )
-                login_username = get_login_username(active_conn)
-        except sqlite3.OperationalError:
-            return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
-        return templates.TemplateResponse(
-            request,
-            "settings.html",
-            _template_ctx(
-                request,
-                sessions=sessions,
-                password_error=None,
-                session_error=None,
-                username_error=username_error,
-                login_username=login_username,
-            ),
-            status_code=400,
         )
 
     @app.post("/settings/password")
@@ -4132,7 +4044,6 @@ def create_app(
                     sessions = _load_sessions_view(
                         active_conn, session_secret, current_token, now=clock()
                     )
-                    login_username = get_login_username(active_conn)
             except sqlite3.OperationalError:
                 return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
             return templates.TemplateResponse(
@@ -4143,8 +4054,6 @@ def create_app(
                     sessions=sessions,
                     password_error="Too many failed password attempts. Try again in 15 minutes.",
                     session_error=None,
-                    username_error=None,
-                    login_username=login_username,
                 ),
                 status_code=429,
                 headers={"Retry-After": "900"},
@@ -4164,7 +4073,6 @@ def create_app(
                     sessions = _load_sessions_view(
                         active_conn, session_secret, current_token, now=clock()
                     )
-                    login_username = get_login_username(active_conn)
             except sqlite3.OperationalError:
                 return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
             return templates.TemplateResponse(
@@ -4176,8 +4084,6 @@ def create_app(
                     field_errors=errors,
                     password_error=None,
                     session_error=None,
-                    username_error=None,
-                    login_username=login_username,
                 ),
                 status_code=400,
             )
@@ -4224,7 +4130,6 @@ def create_app(
                     sessions = _load_sessions_view(
                         active_conn, session_secret, current_token, now=clock()
                     )
-                    login_username = get_login_username(active_conn)
             except sqlite3.OperationalError:
                 return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
             return templates.TemplateResponse(
@@ -4236,8 +4141,6 @@ def create_app(
                     field_errors={"current_password": "Current password is incorrect."},
                     password_error=None,
                     session_error=None,
-                    username_error=None,
-                    login_username=login_username,
                 ),
                 status_code=400,
             )
@@ -4280,7 +4183,6 @@ def create_app(
                         active_conn, session_secret, current_token, now=clock()
                     )
                 )
-                login_username = get_login_username(active_conn)
         except sqlite3.OperationalError:
             return PlainTextResponse(_DB_BUSY_MESSAGE, status_code=503)
 
@@ -4293,8 +4195,6 @@ def create_app(
                     sessions=sessions,
                     password_error=None,
                     session_error="Session not found or already expired.",
-                    username_error=None,
-                    login_username=login_username,
                 ),
                 status_code=404,
             )

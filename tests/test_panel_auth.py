@@ -4,19 +4,16 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
-import json
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 from unittest import mock
 
-from aibot.core.db import DatabaseError, connect, transaction
+from aibot.core.db import DatabaseError, connect
 from aibot.core.migrate import migrate
 from aibot.panel.auth import (
-    DEFAULT_LOGIN_USERNAME,
     LOGIN_FAILURE_RETENTION,
-    LOGIN_USERNAME_CONFIG_KEY,
     LOGIN_WINDOW,
     MAX_PASSWORD_LENGTH,
     MIN_PASSWORD_LENGTH,
@@ -32,7 +29,6 @@ from aibot.panel.auth import (
     SETTINGS_PASSWORD_ACCOUNT,
     SETTINGS_PASSWORD_MAX_FAILURES,
     SETUP_COOKIE_NAME,
-    LoginUsernameError,
     PasswordPolicyError,
     clear_login_failures,
     count_recent_failures,
@@ -40,14 +36,12 @@ from aibot.panel.auth import (
     create_session,
     csrf_token,
     delete_credential,
-    get_login_username,
     hash_password,
     hash_session_token,
     list_sessions,
     load_or_create_session_secret,
     login_failure_delay,
     needs_setup,
-    normalize_login_username,
     prune_expired_sessions,
     prune_login_failures,
     record_login_failure,
@@ -58,7 +52,6 @@ from aibot.panel.auth import (
     session_cookie_name,
     session_ref_id,
     set_credential,
-    set_login_username,
     setup_cookie_name,
     setup_csrf_token,
     validate_password_policy,
@@ -890,49 +883,6 @@ class TestCredentialsAndSessionSecret(unittest.TestCase):
                 )
         self.assertEqual(bad_tx.call_count, 1)
         self.assertEqual(sleeps, [])
-
-
-class TestLoginUsernameSetting(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmpdir = tempfile.TemporaryDirectory()
-        self.conn = connect(Path(self._tmpdir.name) / "username.db")
-        migrate(self.conn)
-
-    def tearDown(self) -> None:
-        self.conn.close()
-        self._tmpdir.cleanup()
-
-    def test_default_validation_and_fallback(self) -> None:
-        self.assertEqual(get_login_username(self.conn), DEFAULT_LOGIN_USERNAME)
-        self.assertEqual(normalize_login_username("  arky-admin  "), "arky-admin")
-        for bad in (None, 5, "", "   ", "a" * 65, "bad\nname", "bad\x7fname", "bad\x85name"):
-            with self.subTest(username=bad):
-                with self.assertRaises(LoginUsernameError):
-                    normalize_login_username(bad)
-
-        with transaction(self.conn):
-            previous = set_login_username(self.conn, "  kennysbot ")
-        self.assertEqual(previous, DEFAULT_LOGIN_USERNAME)
-        self.assertEqual(get_login_username(self.conn), "kennysbot")
-        row = self.conn.execute(
-            "SELECT value_json FROM config WHERE key = ?",
-            (LOGIN_USERNAME_CONFIG_KEY,),
-        ).fetchone()
-        self.assertEqual(json.loads(row["value_json"]), "kennysbot")
-
-        with transaction(self.conn):
-            self.conn.execute(
-                "UPDATE config SET value_json = ? WHERE key = ?",
-                (json.dumps("   "), LOGIN_USERNAME_CONFIG_KEY),
-            )
-        self.assertEqual(get_login_username(self.conn), DEFAULT_LOGIN_USERNAME)
-
-        with transaction(self.conn):
-            self.conn.execute(
-                "UPDATE config SET value_json = '{bad' WHERE key = ?",
-                (LOGIN_USERNAME_CONFIG_KEY,),
-            )
-        self.assertEqual(get_login_username(self.conn), DEFAULT_LOGIN_USERNAME)
 
 
 if __name__ == "__main__":
