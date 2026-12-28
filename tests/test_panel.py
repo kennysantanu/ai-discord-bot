@@ -2575,6 +2575,65 @@ class TestPanelApp(unittest.TestCase):
         self.assertIn("alert-success", after_restore.text)
 
 
+    def test_panel_shows_bot_name_from_status_and_falls_back(self) -> None:
+        anon = TestClient(self.app)
+        fallback = anon.get("/login")
+        self.assertIn("Login | Bot Admin", fallback.text)
+        self.assertIn("Bot Admin Login", fallback.text)
+
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO bot_status "
+                "(id, started_at, guild_id, version, gateway_connected, "
+                "bot_user_id, bot_username, bot_global_name) "
+                "VALUES (1, '2026-12-06T00:00:00+00:00', '123', '2.0.0', 1, "
+                "'42', 'arky_bot', 'Arky')"
+            )
+        login = anon.get("/login")
+        self.assertIn("Login | Arky", login.text)
+        self.assertIn("Arky Login", login.text)
+
+        self._login()
+        dashboard = self.client.get("/")
+        self.assertEqual(dashboard.status_code, 200)
+        self.assertIn('<a class="brand" href="/">Arky</a>', dashboard.text)
+        self.assertIn("Dashboard | Arky", dashboard.text)
+
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE bot_status SET bot_global_name = NULL WHERE id = 1"
+            )
+        login2 = anon.get("/login")
+        self.assertIn("Login | arky_bot", login2.text)
+
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE bot_status SET bot_username = '   ', bot_global_name = '' WHERE id = 1"
+            )
+        login3 = anon.get("/login")
+        self.assertIn("Login | Bot Admin", login3.text)
+
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE bot_status SET bot_global_name = ? WHERE id = 1",
+                ("<b>Bad</b>",),
+            )
+        escaped = anon.get("/login")
+        self.assertIn("&lt;b&gt;Bad&lt;/b&gt;", escaped.text)
+        self.assertNotIn("<b>Bad</b>", escaped.text)
+
+        from aibot.panel.app import DEFAULT_PANEL_BOT_NAME, read_panel_bot_name
+
+        self.assertEqual(
+            read_panel_bot_name(Path(self._tmpdir.name) / "missing.db"),
+            DEFAULT_PANEL_BOT_NAME,
+        )
+        empty_db = Path(self._tmpdir.name) / "empty.db"
+        empty_conn = sqlite3.connect(empty_db)
+        empty_conn.close()
+        self.assertEqual(read_panel_bot_name(empty_db), DEFAULT_PANEL_BOT_NAME)
+        anon.close()
+
     def test_settings_requires_auth_and_setup_gate(self) -> None:
         # Unauthenticated GET /settings and POST routes redirect to /login.
         for method, path in (
@@ -3754,6 +3813,18 @@ class TestPanelSetupFlow(unittest.TestCase):
         self.assertIn(f"{self.setup_cookie_name}=", set_cookie)
         self.assertIn("HttpOnly", set_cookie)
         self.assertIn("SameSite=lax", set_cookie)
+
+    def test_setup_page_shows_bot_name(self) -> None:
+        with transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO bot_status "
+                "(id, started_at, guild_id, version, gateway_connected, bot_username) "
+                "VALUES (1, '2026-12-06T00:00:00+00:00', '1', '2.0.0', 0, 'SetupBot')"
+            )
+        page = self.client.get("/setup")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Initial Setup | SetupBot", page.text)
+        self.assertNotIn("Bot Admin", page.text)
 
     def test_setup_validation_csrf_success_and_subsequent_login(self) -> None:
         # Missing nonce cookie -> 403.

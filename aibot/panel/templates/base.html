@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}Bot Admin{% endblock %}</title>
+  <title>{% block title %}{{ bot_name }}{% endblock %}</title>
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/app.js" defer></script>
   {% block extra_scripts %}{% endblock %}
@@ -24,11 +24,11 @@
         <path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
       </svg>
     </button>
-    <span class="mobile-header-title">{% block page_title %}Bot Admin{% endblock %}</span>
+    <span class="mobile-header-title">{% block page_title %}{{ bot_name }}{% endblock %}</span>
   </header>
   <aside class="sidebar" id="sidebar">
     <div class="sidebar-header">
-      <a class="brand" href="/">Bot Admin</a>
+      <a class="brand" href="/">{{ bot_name }}</a>
       <button
         type="button"
         class="sidebar-close"

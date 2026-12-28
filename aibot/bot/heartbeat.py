@@ -27,6 +27,24 @@ def _is_bot_ready(bot: Any) -> bool:
     return ready and not closed
 
 
+def _bot_identity(bot: Any) -> tuple[str | None, str | None, str | None]:
+    """Return the bot's Discord identity (user id, username, global name) when available."""
+    user = getattr(bot, "user", None)
+    if user is None:
+        return (None, None, None)
+    raw_id = getattr(user, "id", None)
+    user_id = str(raw_id) if raw_id is not None else None
+    username = getattr(user, "name", None)
+    global_name = getattr(user, "global_name", None)
+    return (
+        user_id or None,
+        username.strip() if isinstance(username, str) and username.strip() else None,
+        global_name.strip()
+        if isinstance(global_name, str) and global_name.strip()
+        else None,
+    )
+
+
 def write_heartbeat(
     conn: sqlite3.Connection,
     bot: Any,
@@ -45,35 +63,65 @@ def write_heartbeat(
     connected = _is_bot_ready(bot) if gateway_connected is None else bool(gateway_connected)
     guild_id = _get_bot_guild_id(bot)
     guild_id_str = str(guild_id) if guild_id is not None else None
+    bot_user_id, bot_username, bot_global_name = _bot_identity(bot)
 
     if connected:
         beat_at = datetime.now(timezone.utc).isoformat() if now is None else now
         with transaction(conn):
             conn.execute(
                 "INSERT INTO bot_status "
-                "(id, started_at, last_beat_at, guild_id, version, gateway_connected) "
-                "VALUES (1, ?, ?, ?, ?, 1) "
+                "(id, started_at, last_beat_at, guild_id, version, gateway_connected, "
+                "bot_user_id, bot_username, bot_global_name) "
+                "VALUES (1, ?, ?, ?, ?, 1, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET "
                 "started_at = excluded.started_at, "
                 "last_beat_at = excluded.last_beat_at, "
                 "guild_id = excluded.guild_id, "
                 "version = excluded.version, "
-                "gateway_connected = 1",
-                (started_at, beat_at, guild_id_str, version),
+                "gateway_connected = 1, "
+                "bot_user_id = CASE WHEN excluded.bot_user_id IS NULL "
+                "THEN bot_status.bot_user_id ELSE excluded.bot_user_id END, "
+                "bot_username = CASE WHEN excluded.bot_user_id IS NULL "
+                "THEN bot_status.bot_username ELSE excluded.bot_username END, "
+                "bot_global_name = CASE WHEN excluded.bot_user_id IS NULL "
+                "THEN bot_status.bot_global_name ELSE excluded.bot_global_name END",
+                (
+                    started_at,
+                    beat_at,
+                    guild_id_str,
+                    version,
+                    bot_user_id,
+                    bot_username,
+                    bot_global_name,
+                ),
             )
         return True
 
     with transaction(conn):
         conn.execute(
             "INSERT INTO bot_status "
-            "(id, started_at, last_beat_at, guild_id, version, gateway_connected) "
-            "VALUES (1, ?, NULL, ?, ?, 0) "
+            "(id, started_at, last_beat_at, guild_id, version, gateway_connected, "
+            "bot_user_id, bot_username, bot_global_name) "
+            "VALUES (1, ?, NULL, ?, ?, 0, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET "
             "started_at = excluded.started_at, "
             "guild_id = excluded.guild_id, "
             "version = excluded.version, "
-            "gateway_connected = 0",
-            (started_at, guild_id_str, version),
+            "gateway_connected = 0, "
+            "bot_user_id = CASE WHEN excluded.bot_user_id IS NULL "
+            "THEN bot_status.bot_user_id ELSE excluded.bot_user_id END, "
+            "bot_username = CASE WHEN excluded.bot_user_id IS NULL "
+            "THEN bot_status.bot_username ELSE excluded.bot_username END, "
+            "bot_global_name = CASE WHEN excluded.bot_user_id IS NULL "
+            "THEN bot_status.bot_global_name ELSE excluded.bot_global_name END",
+            (
+                started_at,
+                guild_id_str,
+                version,
+                bot_user_id,
+                bot_username,
+                bot_global_name,
+            ),
         )
     return False
 

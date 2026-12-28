@@ -83,6 +83,9 @@ class TestMigration002AndHeartbeat(unittest.IsolatedAsyncioTestCase):
                 "reaction_roles_catalog_updated_at",
                 "reaction_roles_catalog_ready",
                 "members_intent_status",
+                "bot_user_id",
+                "bot_username",
+                "bot_global_name",
             },
         )
 
@@ -92,6 +95,72 @@ class TestMigration002AndHeartbeat(unittest.IsolatedAsyncioTestCase):
                     "INSERT INTO bot_status (id, started_at, version) "
                     "VALUES (2, '2026-01-01T00:00:00+00:00', '2.0.0')"
                 )
+
+    def test_heartbeat_stores_bot_identity_and_keeps_it_when_missing(self) -> None:
+        bot = _make_fake_bot(ready=True, closed=False)
+        bot.user = SimpleNamespace(id=987654321, name="arky_bot", global_name="Arky")
+        write_heartbeat(
+            self.conn,
+            bot,
+            started_at=bot.started_at,
+            now="2026-12-06T00:01:00+00:00",
+        )
+        row = self.conn.execute(
+            "SELECT bot_user_id, bot_username, bot_global_name FROM bot_status WHERE id = 1"
+        ).fetchone()
+        self.assertEqual(
+            (row["bot_user_id"], row["bot_username"], row["bot_global_name"]),
+            ("987654321", "arky_bot", "Arky"),
+        )
+
+        # A later write without a user object preserves the stored identity.
+        bare_bot = _make_fake_bot(ready=True, closed=False)
+        write_heartbeat(
+            self.conn,
+            bare_bot,
+            started_at=bare_bot.started_at,
+            now="2026-12-06T00:02:00+00:00",
+        )
+        row2 = self.conn.execute(
+            "SELECT bot_user_id, bot_username, bot_global_name FROM bot_status WHERE id = 1"
+        ).fetchone()
+        self.assertEqual(
+            (row2["bot_user_id"], row2["bot_username"], row2["bot_global_name"]),
+            ("987654321", "arky_bot", "Arky"),
+        )
+
+        # A new identity replaces the stored one as a unit, including a cleared global name.
+        other_bot = _make_fake_bot(ready=True, closed=False)
+        other_bot.user = SimpleNamespace(id=555, name="other_bot", global_name=None)
+        write_heartbeat(
+            self.conn,
+            other_bot,
+            started_at=other_bot.started_at,
+            now="2026-12-06T00:03:00+00:00",
+        )
+        row3 = self.conn.execute(
+            "SELECT bot_user_id, bot_username, bot_global_name FROM bot_status WHERE id = 1"
+        ).fetchone()
+        self.assertEqual(
+            (row3["bot_user_id"], row3["bot_username"], row3["bot_global_name"]),
+            ("555", "other_bot", None),
+        )
+
+        # Disconnected writes without a user object keep the stored identity.
+        offline_bot = _make_fake_bot(ready=False, closed=False)
+        write_heartbeat(
+            self.conn,
+            offline_bot,
+            started_at=offline_bot.started_at,
+            now="2026-12-06T00:04:00+00:00",
+        )
+        row4 = self.conn.execute(
+            "SELECT bot_user_id, bot_username, bot_global_name FROM bot_status WHERE id = 1"
+        ).fetchone()
+        self.assertEqual(
+            (row4["bot_user_id"], row4["bot_username"], row4["bot_global_name"]),
+            ("555", "other_bot", None),
+        )
 
     def test_heartbeat_upsert_preserves_reconcile_columns_and_never_inserts_second(self) -> None:
         with transaction(self.conn):

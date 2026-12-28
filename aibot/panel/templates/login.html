@@ -1,10 +1,10 @@
 {% extends "base.html" %}
-{% block title %}Login | Bot Admin{% endblock %}
+{% block title %}Login | {{ bot_name }}{% endblock %}
 {% block page_title %}Login{% endblock %}
 {% block content %}
 <div class="card auth-card">
   <div class="auth-header">
-    <h1>Bot Admin Login</h1>
+    <h1>{{ bot_name }} Login</h1>
   </div>
   {% if error %}
   <div class="alert alert-error" role="alert">{{ error }}</div>
