@@ -3,6 +3,7 @@
 {% block page_title %}Chat settings{% endblock %}
 {% block content %}
 {% set key_status = chat.key_status.value %}
+{% set effective_label = "Effective" if chat_feature.active else "When Chat is active" %}
 {% macro behavior_toggle(name, label, effective) %}
   {% set saved = chat|attr(name) %}
   {% set field_error = field_errors.get(name) %}
@@ -19,7 +20,7 @@
     {% if field_error %}<p id="{{ name }}-error" class="help" role="alert">{{ field_error }}</p>{% endif %}
     <div class="chat-status-line">
       <span class="badge {{ 'badge-ok' if saved else 'badge-disabled' }}" data-behavior-saved="{{ name }}">Saved: {{ "On" if saved else "Off" }}</span>
-      <span class="badge {{ 'badge-ok' if effective else 'badge-disabled' }}" data-behavior-effective="{{ name }}">Effective: {{ "On" if effective else "Off" }}</span>
+      <span class="badge {{ 'badge-ok' if effective else 'badge-disabled' }}" data-behavior-effective="{{ name }}">{{ effective_label }}: {{ "On" if effective else "Off" }}</span>
     </div>
   </fieldset>
 {% endmacro %}
@@ -29,6 +30,9 @@
       <h1>Chat settings</h1>
       <p class="page-subtitle muted">Replies to direct mentions and, when enabled, replies to the bot in allowed channels and threads.</p>
     </div>
+    <div class="page-header-actions">
+      <a href="/features" class="btn btn-secondary">Features</a>
+    </div>
   </div>
 
   {% if error %}<div class="alert alert-error chat-error" role="alert">{{ error }}</div>{% endif %}
@@ -36,6 +40,7 @@
   <section class="card chat-status" aria-labelledby="chat-status-heading" data-chat-section="status">
     <div class="chat-status-body">
       <h2 id="chat-status-heading" class="card-heading">Reply status</h2>
+      {% if chat_feature.mode == "on" %}
       <p class="chat-status-line">
         Generated replies are
         <span class="badge {{ 'badge-ok' if chat.enabled else 'badge-disabled' }}" data-chat-state>{{ "on" if chat.enabled else "off" }}</span>
@@ -47,12 +52,35 @@
         Eligible messages get the reply-when-off text below without contacting the provider.
         {% endif %}
       </p>
+      {% elif chat_feature.mode == "off" %}
+      <p class="chat-status-line" data-chat-feature-state="off">
+        <span class="badge badge-disabled">Feature off</span>
+        Chat feature is off. Settings can still be edited.
+      </p>
+      <p class="muted chat-status-detail">
+        Enable Chat on the <a href="/features">Features</a> page to handle Discord mentions and replies.
+        Saved generated-reply setting: <strong data-chat-saved-state>{{ "on" if chat.enabled else "off" }}</strong>.
+      </p>
+      {% else %}
+      <p class="chat-status-line" data-chat-feature-state="{{ chat_feature.mode }}">
+        <span class="badge badge-{{ chat_feature.mode }}">{{ "Feature change failed" if chat_feature.mode == "failed" else "Feature change pending" }}</span>
+        {% if chat_feature.mode == "failed" %}
+        Chat feature change failed. Settings can still be edited.
+        {% else %}
+        Chat feature change is pending. Settings can still be edited.
+        {% endif %}
+      </p>
+      <p class="muted chat-status-detail">
+        Check the <a href="/features">Features</a> page for the current applied state.
+        Saved generated-reply setting: <strong data-chat-saved-state>{{ "on" if chat.enabled else "off" }}</strong>.
+      </p>
+      {% endif %}
     </div>
     <form method="post" action="/chat" class="chat-off-form" data-chat-off-form>
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="revision" value="{{ chat.revision }}">
       <input type="hidden" name="action" value="disable">
-      <button type="submit" class="btn chat-off-btn" aria-describedby="chat-off-help">Turn chat off</button>
+      <button type="submit" class="btn chat-off-btn" aria-describedby="chat-off-help">Turn generated replies off</button>
       <p id="chat-off-help" class="help chat-off-help">Stops new generated replies. A reply that the bot is already sending to Discord may still post. Does not contact the provider or need the encryption file.</p>
     </form>
   </section>
@@ -62,7 +90,7 @@
     <input type="hidden" name="revision" value="{{ chat.revision }}">
     <section class="card chat-section" aria-labelledby="discord-behavior-heading" data-chat-section="discord-behavior">
       <h2 id="discord-behavior-heading" class="card-heading">Discord reply behavior</h2>
-      <p class="card-intro muted">Existing installations start with all three toggles on. Effective shows which behaviors apply to eligible messages, including local replies when generated replies are off. Reactions and typing depend on Discord access.</p>
+      <p class="card-intro muted">Existing installations start with all three toggles on. Effective shows which behaviors apply to eligible messages when Chat is active, including local replies when generated replies are off. Reactions and typing depend on Discord access.</p>
       {{ behavior_toggle("reply_trigger_enabled", "Reply to replies", chat.reply_trigger_enabled) }}
       {{ behavior_toggle("ack_reaction_enabled", "Acknowledgement reaction", behavior_effective["ack_reaction_enabled"]) }}
       <div class="field">
@@ -97,7 +125,7 @@
       <div class="field">
         <label for="fallback_reply">Reply when off</label>
         <textarea id="fallback_reply" name="fallback_reply" maxlength="2000" required aria-describedby="fallback-help">{{ chat.fallback_reply }}</textarea>
-        <p id="fallback-help" class="help">Sent to eligible messages while generated replies are off. Up to 2,000 characters.</p>
+        <p id="fallback-help" class="help">Sent to eligible messages while the Chat feature is active and generated replies are off. Up to 2,000 characters.</p>
       </div>
     </section>
 
@@ -133,7 +161,7 @@
         {% if key_status == "configured" %}
         A key is stored for this provider's origin. Stored keys are never shown.
         {% elif key_status == "unreadable" %}
-        The stored key cannot be read with this panel's encryption file. To turn model replies on or change the base URL or model, replace or clear the key in the same save. Replacing the key requires a readable encryption file. Clearing the key does not. Exception: a save that turns model replies off can change the base URL path or model on the same origin and keep this key. Edits to only the reply-when-off text and <strong>Turn chat off</strong> still work.
+        The stored key cannot be read with this panel's encryption file. To turn model replies on or change the base URL or model, replace or clear the key in the same save. Replacing the key requires a readable encryption file. Clearing the key does not. Exception: a save that turns model replies off can change the base URL path or model on the same origin and keep this key. Edits to only the reply-when-off text and <strong>Turn generated replies off</strong> still work.
         {% else %}
         No key is stored. Requests are sent without an API key.
         {% endif %}
@@ -156,7 +184,7 @@
       <div class="chat-verify-note" data-chat-verify-note>
         <h2 class="chat-verify-heading">When saving contacts the provider</h2>
         <p id="chat-verify-when">Save sends one fixed test prompt to the provider before storing anything when you turn model replies on. Save also sends the test prompt when you change the base URL, model, or key while both the base URL and model are set, unless the same save turns model replies off. If verification fails, nothing is saved.</p>
-        <p id="chat-verify-never">A save that turns model replies off, an edit to only the reply-when-off text, and <strong>Turn chat off</strong> never contact the provider. After a save or <strong>Turn chat off</strong>, the bot discards replies that it started before the change. A provider request that is already running still finishes, but the bot discards its reply. A reply that the bot is already sending to Discord may still post.</p>
+        <p id="chat-verify-never">A save that turns model replies off, an edit to only the reply-when-off text, and <strong>Turn generated replies off</strong> never contact the provider. After a save or <strong>Turn generated replies off</strong>, the bot discards replies that it started before the change. A provider request that is already running still finishes, but the bot discards its reply. A reply that the bot is already sending to Discord may still post.</p>
       </div>
       <div class="form-actions">
         <button type="submit" class="btn btn-primary" aria-describedby="chat-verify-when chat-verify-never">Save</button>
@@ -236,7 +264,7 @@
               <tr>
                 <th>Channel</th>
                 <th>Selection</th>
-                <th>Effective assistant</th>
+                <th>{{ "Effective assistant" if chat_feature.active else "Assistant when Chat is active" }}</th>
               </tr>
             </thead>
             <tbody>
@@ -258,7 +286,7 @@
                     {% endfor %}
                   </select>
                 </td>
-                <td data-label="Effective assistant">
+                <td data-label="{{ 'Effective assistant' if chat_feature.active else 'Assistant when Chat is active' }}">
                   <span data-effective-selection="{{ ch.channel_id }}">{{ ch.effective_label }}</span>
                   {% if ch.inherited %}
                   <span class="badge badge-disabled" data-effective-inherited="{{ ch.channel_id }}">Inherited</span>
@@ -297,7 +325,7 @@
       <p class="chat-status-line" data-tools-master-status>
         Master switch:
         <span class="badge {{ 'badge-ok' if chat.tools_enabled else 'badge-disabled' }}" data-tools-saved-state>Saved: {{ "on" if chat.tools_enabled else "off" }}</span>
-        <span class="badge {{ 'badge-ok' if tools.effective_master else 'badge-disabled' }}" data-tools-effective-state>Effective: {{ "on" if tools.effective_master else "off" }}</span>
+        <span class="badge {{ 'badge-ok' if tools.effective_master else 'badge-disabled' }}" data-tools-effective-state>{{ effective_label }}: {{ "on" if tools.effective_master else "off" }}</span>
       </p>
 
       <div class="field">
@@ -305,7 +333,7 @@
           <input type="checkbox" name="tools_enabled" value="on" aria-describedby="tools-enabled-help"{% if chat.tools_enabled %} checked{% endif %}>
           <span>Enable chat tools globally</span>
         </label>
-        <p id="tools-enabled-help" class="help">Off by default. Both model replies and this switch must be on for any channel tool toggle to take effect. Enabling tools requires enough model context size for the 256-token tool schema reserve, tool output cap, and at least 1,024 remaining prompt tokens.</p>
+        <p id="tools-enabled-help" class="help">Off by default. The Chat feature, model replies, and this switch must all be on for any channel tool toggle to take effect. Enabling tools requires enough model context size for the 256-token tool schema reserve, tool output cap, and at least 1,024 remaining prompt tokens.</p>
       </div>
 
       <div class="chat-field-grid">
@@ -439,7 +467,7 @@
                   <div data-tool-state="{{ ch.channel_id }}:{{ toggle.name }}">
                     <span>{{ toggle.label }}:</span>
                     <span class="badge {{ 'badge-ok' if toggle.saved else 'badge-disabled' }}" data-tool-saved="{{ ch.channel_id }}:{{ toggle.name }}">Saved: {{ "on" if toggle.saved else "off" }}</span>
-                    <span class="badge {{ 'badge-ok' if toggle.effective else 'badge-disabled' }}" data-tool-effective="{{ ch.channel_id }}:{{ toggle.name }}">Effective: {{ "on" if toggle.effective else "off" }}</span>
+                    <span class="badge {{ 'badge-ok' if toggle.effective else 'badge-disabled' }}" data-tool-effective="{{ ch.channel_id }}:{{ toggle.name }}">{{ effective_label }}: {{ "on" if toggle.effective else "off" }}</span>
                   </div>
                   {% endfor %}
                 </td>
@@ -463,7 +491,7 @@
     <input type="hidden" name="revision" value="{{ chat.revision }}">
     <section class="card chat-section" aria-labelledby="chat-privacy-heading" data-chat-privacy>
       <h2 id="chat-privacy-heading" class="card-heading">Privacy filters</h2>
-      <p class="card-intro muted">These settings apply across all channels. Search filtering requires generated replies, chat tools, and Web search enabled in the channel, plus a working search connection.</p>
+      <p class="card-intro muted">These settings apply across all channels when Chat is active. Search filtering requires the Chat feature, generated replies, chat tools, and Web search enabled in the channel, plus a working search connection.</p>
       {% set filters = [
         ("privacy_host_location", "Host IP and location", "Protects public IP addresses and prevents searches for your location or the bot host's location."),
         ("privacy_email", "Email addresses", "Removes email addresses and blocks searches that depend on one."),
@@ -506,7 +534,7 @@
         {% endif %}
         <div class="chat-status-line">
           <span class="badge {{ 'badge-ok' if saved else 'badge-disabled' }}" data-privacy-saved="{{ name }}">Saved: {{ "on" if saved else "off" }}</span>
-          <span class="badge {{ 'badge-ok' if effective else 'badge-disabled' }}" data-privacy-effective="{{ name }}">Effective: {{ effective_state }}</span>
+          <span class="badge {{ 'badge-ok' if effective else 'badge-disabled' }}" data-privacy-effective="{{ name }}">{{ effective_label }}: {{ effective_state }}</span>
         </div>
       </fieldset>
       {% endfor %}

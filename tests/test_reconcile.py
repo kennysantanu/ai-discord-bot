@@ -403,6 +403,7 @@ class TestReconcile(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("modules.deadlock.cog", caps.available_extensions)
         self.assertIn("modules.reaction_roles.cog", caps.available_extensions)
+        self.assertIn("modules.chat.cog", caps.available_extensions)
 
         degraded = default_capabilities(
             self.bot.config,
@@ -411,6 +412,7 @@ class TestReconcile(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("message_content", degraded.intents)
         self.assertIn("guild_reactions", degraded.intents)
+        self.assertIn("modules.chat.cog", degraded.available_extensions)
 
     async def test_listener_only_extension_skips_command_sync_while_command_module_syncs(self) -> None:
         listener_manifest = FeatureManifest(

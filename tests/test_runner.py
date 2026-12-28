@@ -102,12 +102,6 @@ class _FakeRunnerBot:
         self._on_start = on_start
         self.user = SimpleNamespace(id=99)
         self.provider = provider or SimpleNamespace(complete=mock.AsyncMock(return_value="degraded ok"))
-        self.mention_chat = MentionChat(
-            config,
-            conn,
-            self.provider,
-            message_content_enabled=self.message_content_enabled,
-        )
 
     def is_closed(self) -> bool:
         return self.closed
@@ -120,10 +114,6 @@ class _FakeRunnerBot:
     async def close(self) -> None:
         self.close_count += 1
         self.closed = True
-
-    async def on_message(self, message) -> None:
-        if self.user is not None:
-            await self.mention_chat.handle(message, self.user.id)
 
     async def start(self, token: str) -> None:
         self.start_tokens.append(token)
@@ -248,8 +238,14 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
                 webhook_id=None,
                 reply=mock.AsyncMock(),
             )
+            mention_chat = MentionChat(
+                bot.config,
+                bot.conn,
+                bot.provider,
+                message_content_enabled=bot.message_content_enabled,
+            )
             with self.assertLogs("aibot.bot.chat", level="WARNING") as chat_logs:
-                await bot.on_message(mention_msg)
+                await mention_chat.handle(mention_msg, bot.user.id)
             self.assertEqual(
                 [(r.category, r.reason) for r in chat_logs.records],
                 [("channel_context_unavailable", "message_content_denied")],
@@ -629,7 +625,7 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(normal._connection.max_messages)
             self.assertIsNone(normal._connection._messages)
             self.assertEqual(normal.capabilities.intents, REQUIRED_INTENTS)
-            self.assertTrue(normal.mention_chat.message_content_enabled)
+            self.assertTrue(normal.message_content_enabled)
 
             self.assertFalse(degraded.intents.message_content)
             self.assertTrue(degraded.intents.guild_messages)
@@ -640,7 +636,7 @@ class TestRunnerDegradedFallback(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(degraded._connection.max_messages)
             self.assertIsNone(degraded._connection._messages)
             self.assertEqual(degraded.capabilities.intents, BASE_INTENTS)
-            self.assertFalse(degraded.mention_chat.message_content_enabled)
+            self.assertFalse(degraded.message_content_enabled)
         finally:
             await normal.close()
             await degraded.close()

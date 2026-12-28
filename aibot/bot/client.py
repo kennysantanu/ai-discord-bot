@@ -261,19 +261,11 @@ class AIBot(_BotBase):
         else:
             self.members_intent_status = "enabled" if self.members_intent_enabled else "off"
 
-        from aibot.bot.chat import MentionChat
         from aibot.core.chat_provider import ChatProvider
         from aibot.core.searxng import SearxngClient
 
         self.chat_provider = ChatProvider(config)
         self.searxng_client = SearxngClient(config.searxng_origin)
-        self.mention_chat = MentionChat(
-            config,
-            conn,
-            self.chat_provider,
-            message_content_enabled=self.message_content_enabled,
-            search_client=self.searxng_client,
-        )
 
         from aibot.bot.reconcile import default_capabilities
 
@@ -345,18 +337,24 @@ class AIBot(_BotBase):
         except Exception:
             logger.exception("channel catalog publish failed in on_ready")
 
-    async def on_message(self, message: Any) -> None:
-        if self.user is not None:
-            await self.mention_chat.handle(message, self.user.id)
-
     async def close(self) -> None:
+        chat_manifest = self.manifest_by_key.get("chat")
+        chat_extension = (
+            chat_manifest.extension
+            if chat_manifest is not None
+            else next((m.extension for m in MANIFESTS if m.key == "chat"), None)
+        )
         try:
-            await self.searxng_client.close()
+            if chat_extension is not None and chat_extension in self.extensions:
+                await self.unload_extension(chat_extension)
         finally:
             try:
-                await self.chat_provider.close()
+                await self.searxng_client.close()
             finally:
-                await super().close()
+                try:
+                    await self.chat_provider.close()
+                finally:
+                    await super().close()
 
     async def setup_hook(self) -> None:
         """Run migrations, seed features, purge global commands, and reconcile once."""

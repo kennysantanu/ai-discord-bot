@@ -1,4 +1,4 @@
-"""Permanent chat reply path, independent of feature reconciliation."""
+"""Chat reply handler used by the Chat feature cog."""
 
 from __future__ import annotations
 

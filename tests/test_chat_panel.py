@@ -33,7 +33,9 @@ from aibot.core.chat_settings import (
     update_chat_settings,
 )
 from aibot.core.config import Config, Secret, load_config
+from aibot.core.db import transaction
 from aibot.core.migrate import default_migrations_dir, migrate
+from aibot.core.registry import MANIFESTS, seed_features, set_desired
 from aibot.panel.auth import create_credential, create_session, csrf_token, session_cookie_name
 
 
@@ -79,6 +81,27 @@ class _ChatPanelFixture(unittest.IsolatedAsyncioTestCase):
     async def save_provider(self, **changes):
         return await self.client.post("/chat", data=self.form(
             base_url="HTTPS://PROVIDER.EXAMPLE:443/v1/", model="fixture-model", enabled="on", **changes))
+
+    def _set_chat_feature(
+        self,
+        *,
+        desired: bool,
+        status: str,
+        revision: int = 0,
+        applied_revision: int = 0,
+        reason: str | None = None,
+    ) -> None:
+        seed_features(self.conn, MANIFESTS)
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE features "
+                "SET desired = ?, revision = ?, applied_revision = ?, status = ?, reason = ? "
+                "WHERE key = 'chat'",
+                (1 if desired else 0, revision, applied_revision, status, reason),
+            )
+
+    def _enable_chat_feature(self) -> None:
+        self._set_chat_feature(desired=True, status="applied", revision=1, applied_revision=1)
 
 
 @unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
@@ -343,6 +366,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertIsNone(load_chat_settings_row(self.conn).api_key_ciphertext)
 
     async def test_off_and_fallback_edits_work_without_secret_or_healthy_provider(self):
+        seed_features(self.conn, MANIFESTS)
         await self.save_provider(api_key="fixture-key")
         self.key_file.unlink()
         self.provider.probe.reset_mock()
@@ -500,6 +524,7 @@ class TestChatPanel(_ChatPanelFixture):
 
     async def test_isolated_panel_and_bot_share_transport_with_fake_upstream_counter(self):
         from aibot.bot.client import AIBot
+        from aibot.bot.reconcile import reconcile_once
         from tests.test_chat_listener import message
 
         calls = []
@@ -523,12 +548,18 @@ class TestChatPanel(_ChatPanelFixture):
         self.app.state.chat_provider = ChatProvider(self.config)
         self.conn.execute("UPDATE chat_settings SET context_messages = 0 WHERE id = 1")
         self.conn.execute("INSERT INTO channel_allowlist VALUES ('7','10','now','test')")
-        bot = AIBot(self.config, self.conn, manifests=())
+        seed_features(self.conn, MANIFESTS)
+        set_desired(self.conn, "chat", True, actor="test")
+        bot = AIBot(self.config, self.conn)
         bot._connection.user = SimpleNamespace(id=99)
         try:
+            await reconcile_once(bot, self.conn, bot.manifests, bot.capabilities)
+            listeners = bot.extra_events.get("on_message", [])
+            self.assertEqual(len(listeners), 1)
+            listener = listeners[0]
             with patch("aibot.core.chat_provider.aiohttp.ClientSession.post", fake_upstream):
                 off = message("<@99>")
-                await bot.on_message(off)
+                await listener(off)
                 off.reply.assert_awaited_once()
                 self.assertEqual(calls, [])
                 saved = await self.save_provider(api_key="fixture-only-key")
@@ -536,7 +567,7 @@ class TestChatPanel(_ChatPanelFixture):
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(calls[0][1]["json"]["messages"][1]["content"], PROBE_PROMPT)
                 msg = message("<@99> current question <@123> <#456> <@&789>", user=2, channel=11, parent=10)
-                await bot.on_message(msg)
+                await listener(msg)
                 self.assertEqual(len(calls), 2)
                 msg.reply.assert_awaited_once()
                 self.assertEqual(msg.reply.call_args.args, ("[redacted] [redacted] fixture reply",))
@@ -548,7 +579,7 @@ class TestChatPanel(_ChatPanelFixture):
                 self.assertRegex(system["content"], rf"^{re.escape(SYSTEM_INSTRUCTION)}\n\n.*[0-9a-f]{{32}}$")
                 self.assertEqual(user, {"role": "user", "content": "current question <@123> <#456> <@&789>"})
                 self.assertEqual(calls[1][1]["headers"]["Authorization"], "Bearer fixture-only-key")
-                await bot.on_message(message(user=2, channel=12, parent=10))
+                await listener(message(user=2, channel=12, parent=10))
                 self.assertEqual(len(calls), 2)
         finally:
             await bot.close()
@@ -966,6 +997,7 @@ class TestChatPanel(_ChatPanelFixture):
 
     async def test_panel_driven_import_assignment_and_mention_activates_lore_with_fake_upstream(self):
         from aibot.bot.client import AIBot
+        from aibot.bot.reconcile import reconcile_once
         from aibot.core.character_cards import list_character_cards
         from aibot.core.chat_prompt import (
             AFTER_LORE_SECTION_HEADER,
@@ -1070,9 +1102,15 @@ class TestChatPanel(_ChatPanelFixture):
             return _FakeResponse()
 
         self.app.state.chat_provider = ChatProvider(self.config)
-        bot = AIBot(self.config, self.conn, manifests=())
+        seed_features(self.conn, MANIFESTS)
+        set_desired(self.conn, "chat", True, actor="test")
+        bot = AIBot(self.config, self.conn)
         bot._connection.user = SimpleNamespace(id=99)
         try:
+            await reconcile_once(bot, self.conn, bot.manifests, bot.capabilities)
+            listeners = bot.extra_events.get("on_message", [])
+            self.assertEqual(len(listeners), 1)
+            listener = listeners[0]
             with patch("aibot.core.chat_provider.aiohttp.ClientSession.post", fake_upstream):
                 # 3. Enable provider via /chat (1 probe call).
                 saved = await self.save_provider(api_key="fixture-only-key")
@@ -1117,7 +1155,7 @@ class TestChatPanel(_ChatPanelFixture):
                 mention_msg.channel.permissions_for = lambda _me: SimpleNamespace(read_message_history=True)
                 mention_msg.channel.history = _history
 
-                await bot.on_message(mention_msg)
+                await listener(mention_msg)
                 self.assertEqual(len(calls), 2)
                 mention_msg.reply.assert_awaited_once()
                 self.assertEqual(mention_msg.reply.call_args.args, ("archivist reply",))
@@ -1871,9 +1909,16 @@ class TestChatPagePresentation(_ChatPanelFixture):
         self.assertEqual(dom.title, "Chat settings | Bot Admin")
         self.assertEqual(dom.h1, ["Chat settings"])
         self.assertIn('<span class="mobile-header-title">Chat settings</span>', response.text)
-        chat_links = [(text, attrs) for text, attrs in dom.nav_links if attrs.get("href") == "/chat"]
-        self.assertEqual([text for text, _ in chat_links], ["Chat"])
-        self.assertEqual(chat_links[0][1].get("aria-current"), "page")
+        self.assertEqual(
+            [attrs.get("href") for _, attrs in dom.nav_links],
+            ["/", "/features", "/channels", "/audit", "/settings"],
+        )
+        self.assertFalse(any(attrs.get("href") == "/chat" for _, attrs in dom.nav_links))
+        self.assertFalse(any(attrs.get("aria-current") == "page" for _, attrs in dom.nav_links))
+        self.assertRegex(
+            response.text,
+            r'<div class="page-header-actions">\s*<a href="/features" class="btn btn-secondary">Features</a>\s*</div>',
+        )
         self.assertNotIn("arky", response.text.lower())
 
     async def test_section_order_groups_status_provider_and_key(self):
@@ -1930,12 +1975,13 @@ class TestChatPagePresentation(_ChatPanelFixture):
         self.assertIn("btn-primary", save_attrs["class"].split())
         self.assertEqual(len(off["buttons"]), 1)
         off_text, off_attrs = off["buttons"][0]
-        self.assertEqual(off_text, "Turn chat off")
+        self.assertEqual(off_text, "Turn generated replies off")
         off_classes = off_attrs["class"].split()
         self.assertIn("chat-off-btn", off_classes)
         self.assertNotIn("btn-primary", off_classes)
 
     async def test_verification_explanation_and_status_copy(self):
+        self._enable_chat_feature()
         response, _ = await self.page()
         text = " ".join(response.text.split())
         self.assertIn("When saving contacts the provider", text)
@@ -1957,6 +2003,94 @@ class TestChatPagePresentation(_ChatPanelFixture):
         self.assertIn("data-chat-state>on<", text)
         self.assertIn(">configured<", text)
         self.assertNotIn("fixture-key", text)
+
+    async def test_chat_feature_states_status_copy_links_and_editable_forms(self):
+        # 1. Missing feature row is treated as inactive (off).
+        missing_resp, missing_dom = await self.page()
+        missing_text = " ".join(missing_resp.text.split())
+        self.assertIn("Chat feature is off. Settings can still be edited.", missing_text)
+        self.assertNotIn("Generated replies are", missing_text)
+        self.assertNotIn("data-chat-state", missing_resp.text)
+        self.assertNotIn("Eligible messages get the reply-when-off text", missing_text)
+        self.assertNotIn("Eligible messages with text get a generated reply", missing_text)
+        self.assertIn("while the Chat feature is active and generated replies are off", missing_text)
+        self.assertIn("When Chat is active:", missing_text)
+        self.assertIn('href="/features"', missing_resp.text)
+        self.forms(missing_dom)
+
+        # 2. Seeded confirmed off with chat.enabled=False and chat.enabled=True.
+        self._set_chat_feature(desired=False, status="disabled", revision=0, applied_revision=0)
+        for enable_generated in (False, True):
+            with self.subTest(state="confirmed_off", chat_enabled=enable_generated):
+                if enable_generated:
+                    r_save = await self.save_provider()
+                    self.assertEqual(r_save.status_code, 303)
+                resp, dom = await self.page()
+                text = " ".join(resp.text.split())
+                self.assertIn("Chat feature is off. Settings can still be edited.", text)
+                self.assertNotIn("Generated replies are", text)
+                self.assertNotIn("data-chat-state", resp.text)
+                self.assertNotIn("Eligible messages get the reply-when-off text", text)
+                self.assertNotIn("Eligible messages with text get a generated reply", text)
+                self.assertIn('href="/features"', resp.text)
+                self.assertIn(
+                    f'data-chat-saved-state>{"on" if enable_generated else "off"}<',
+                    resp.text,
+                )
+                self.forms(dom)
+
+        # Fallback save still succeeds while Chat feature is confirmed off.
+        edited_off = await self.client.post("/chat", data=self.form(fallback_reply="saved while off"))
+        self.assertEqual(edited_off.status_code, 303)
+        self.assertEqual(load_chat_settings_row(self.conn).fallback_reply, "saved while off")
+
+        # 3. Applied on: shows live generated-reply status and fallback status.
+        self._enable_chat_feature()
+        on_resp, on_dom = await self.page()
+        on_text = " ".join(on_resp.text.split())
+        self.assertNotIn("Chat feature is off.", on_text)
+        self.assertIn("Generated replies are", on_text)
+        self.assertIn("data-chat-state>on<", on_resp.text)
+        self.assertIn("Eligible messages with text get a generated reply.", on_text)
+        self.assertIn('href="/features"', on_resp.text)
+        self.forms(on_dom)
+
+        disabled_gen = await self.client.post("/chat", data=self.form(action="disable"))
+        self.assertEqual(disabled_gen.status_code, 303)
+        fallback_resp, _ = await self.page()
+        fallback_text = " ".join(fallback_resp.text.split())
+        self.assertIn("Generated replies are", fallback_text)
+        self.assertIn("data-chat-state>off<", fallback_resp.text)
+        self.assertIn("Eligible messages get the reply-when-off text below", fallback_text)
+
+        # 4. Pending disable, pending enable, and failed change make no premature silence or live claim.
+        for label, desired, status, rev, applied_rev, reason, expected in (
+            ("pending_disable", False, "pending", 2, 1, None, "pending"),
+            ("pending_enable", True, "pending", 3, 2, None, "pending"),
+            ("failed_change", True, "failed", 3, 2, "Feature failed to load", "failed"),
+        ):
+            with self.subTest(state=label):
+                self._set_chat_feature(
+                    desired=desired,
+                    status=status,
+                    revision=rev,
+                    applied_revision=applied_rev,
+                    reason=reason,
+                )
+                resp, dom = await self.page()
+                text = " ".join(resp.text.split())
+                self.assertIn(f'data-chat-feature-state="{expected}"', resp.text)
+                for other in ("on", "off", "pending", "failed"):
+                    if other != expected:
+                        self.assertNotIn(f'data-chat-feature-state="{other}"', resp.text)
+                self.assertNotIn("Chat feature is off.", text)
+                self.assertNotIn("Generated replies are", text)
+                self.assertNotIn("data-chat-state", resp.text)
+                self.assertNotIn("Eligible messages get the reply-when-off text", text)
+                self.assertNotIn("Eligible messages with text get a generated reply", text)
+                self.assertIn("Features", text)
+                self.assertIn("applied state", text)
+                self.forms(dom)
 
     async def test_every_visible_control_has_a_label_and_help_targets_exist(self):
         response, dom = await self.page()
@@ -1983,6 +2117,10 @@ class TestChatPagePresentation(_ChatPanelFixture):
 
 @unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
 class TestChatBehaviorPanel(_ChatPanelFixture):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self._enable_chat_feature()
+
     TOGGLES = {
         "reply_trigger_enabled": "Reply to replies",
         "ack_reaction_enabled": "Acknowledgement reaction",
@@ -2298,6 +2436,7 @@ class TestChatToolsPanel(_ChatPanelFixture):
         )
 
     async def test_privacy_effective_badges_describe_enabled_paths(self) -> None:
+        self._enable_chat_feature()
         self._seed_guild_and_channels()
         self.assertEqual((await self.save_provider()).status_code, 303)
         app = create_app(replace(self.config, searxng_origin="http://search.example"), self.conn)
@@ -2359,6 +2498,7 @@ class TestChatToolsPanel(_ChatPanelFixture):
         )
 
     async def test_uncatalogued_channel_tool_row_visible_can_be_cleared_and_forged_enable_rejected(self) -> None:
+        self._enable_chat_feature()
         self._seed_guild_and_channels((("10", "general"),))
         r_on = await self.client.post(
             "/chat/tools",
@@ -2547,6 +2687,10 @@ class TestChatToolsPanel(_ChatPanelFixture):
 
 @unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
 class TestChatPrivacyPanel(_ChatPanelFixture):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self._enable_chat_feature()
+
     async def rendered_form(self):
         response = await self.client.get("/chat")
         self.assertEqual(response.status_code, 200)

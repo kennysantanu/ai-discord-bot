@@ -1534,6 +1534,11 @@ button[aria-disabled="true"],
   font-weight: 600;
 }
 
+.chat-settings .chat-status-line .badge {
+  max-width: 100%;
+  white-space: normal;
+}
+
 .chat-settings .chat-status-detail {
   font-size: var(--text-meta);
 }
@@ -2033,8 +2038,11 @@ button[aria-disabled="true"],
   }
 }
 
-/* Reaction roles pages */
+/* Feature card action links and reaction roles pages */
 .feature-extra-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
   margin-top: var(--space-12);
 }
 

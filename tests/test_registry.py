@@ -94,13 +94,31 @@ class TestValidateRegistry(unittest.TestCase):
 
     def test_default_manifests_include_reaction_roles_default_off(self) -> None:
         by_key = {m.key: m for m in MANIFESTS}
-        self.assertIn("deadlock", by_key)
-        self.assertIn("reaction_roles", by_key)
+        self.assertEqual(set(by_key), {"deadlock", "reaction_roles", "chat"})
+
+        dl = by_key["deadlock"]
+        self.assertFalse(dl.default_enabled)
+        self.assertEqual(dl.commands, ("dl",))
+        self.assertEqual(dl.extension, "modules.deadlock.cog")
+
         rr = by_key["reaction_roles"]
         self.assertFalse(rr.default_enabled)
         self.assertEqual(rr.commands, ())
         self.assertEqual(rr.extension, "modules.reaction_roles.cog")
         self.assertEqual(rr.requires_intents, ("guild_reactions", "guild_messages"))
+
+        chat = by_key["chat"]
+        self.assertEqual(chat.name, "Chat")
+        self.assertEqual(
+            chat.description,
+            "Respond to Discord mentions and replies, with optional tools and web search.",
+        )
+        self.assertEqual(chat.extension, "modules.chat.cog")
+        self.assertEqual(chat.commands, ())
+        self.assertEqual(chat.requires_intents, ())
+        self.assertFalse(chat.requires_llm)
+        self.assertEqual(chat.depends_on, ())
+        self.assertFalse(chat.default_enabled)
 
     def test_unknown_dependency_rejected(self) -> None:
         manifest = FeatureManifest(
@@ -146,59 +164,93 @@ class TestRegistryDatabase(unittest.TestCase):
         self._tmpdir.cleanup()
 
     def test_seed_is_idempotent_and_preserves_edited_rows(self) -> None:
-        manifests = (
-            MANIFESTS[0],
-            FeatureManifest(
-                key="chat",
-                name="Chat",
-                description="LLM chat",
-                extension="modules.chat.cog",
-                commands=("chat",),
-                requires_llm=True,
-                default_enabled=False,
-            ),
-        )
-        inserted = seed_features(self.conn, manifests)
-        self.assertEqual(inserted, 2)
+        # Fresh database: all three production features seed disabled at rev 0.
+        inserted = seed_features(self.conn, MANIFESTS)
+        self.assertEqual(inserted, 3)
 
         states = {s.key: s for s in list_features(self.conn)}
-        self.assertEqual(
-            states["deadlock"],
-            FeatureState(
-                key="deadlock",
-                desired=True,
-                revision=0,
-                applied_revision=0,
-                status="pending",
-                reason=None,
-            ),
-        )
-        self.assertEqual(
-            states["chat"],
-            FeatureState(
-                key="chat",
-                desired=False,
-                revision=0,
-                applied_revision=0,
-                status="disabled",
-                reason=None,
-            ),
-        )
+        self.assertEqual(set(states), {"deadlock", "reaction_roles", "chat"})
+        for key in ("deadlock", "reaction_roles", "chat"):
+            self.assertEqual(
+                states[key],
+                FeatureState(
+                    key=key,
+                    desired=False,
+                    revision=0,
+                    applied_revision=0,
+                    status="disabled",
+                    reason=None,
+                ),
+            )
 
         # Edit deadlock row, then re-seed: existing row must be untouched.
         with transaction(self.conn):
             self.conn.execute(
-                "UPDATE features SET desired = 0, revision = 3, applied_revision = 3, "
-                "status = 'disabled', reason = 'manual' WHERE key = 'deadlock'"
+                "UPDATE features SET desired = 1, revision = 3, applied_revision = 3, "
+                "status = 'applied', reason = 'manual' WHERE key = 'deadlock'"
             )
 
-        self.assertEqual(seed_features(self.conn, manifests), 0)
+        self.assertEqual(seed_features(self.conn, MANIFESTS), 0)
         after = {s.key: s for s in list_features(self.conn)}
-        self.assertEqual(after["deadlock"].desired, False)
+        self.assertEqual(after["deadlock"].desired, True)
         self.assertEqual(after["deadlock"].revision, 3)
         self.assertEqual(after["deadlock"].applied_revision, 3)
-        self.assertEqual(after["deadlock"].status, "disabled")
+        self.assertEqual(after["deadlock"].status, "applied")
         self.assertEqual(after["deadlock"].reason, "manual")
+
+        # Upgrade case: legacy database with only deadlock and reaction_roles rows.
+        upgrade_conn = connect(Path(self._tmpdir.name) / "upgrade.db")
+        try:
+            with default_migrations_dir() as migrations_dir:
+                migrate(upgrade_conn, migrations_dir)
+            with transaction(upgrade_conn):
+                upgrade_conn.execute(
+                    "INSERT INTO features (key, desired, revision, applied_revision, status, reason) "
+                    "VALUES ('deadlock', 1, 4, 4, 'applied', 'kept')"
+                )
+                upgrade_conn.execute(
+                    "INSERT INTO features (key, desired, revision, applied_revision, status, reason) "
+                    "VALUES ('reaction_roles', 0, 2, 2, 'disabled', 'paused')"
+                )
+
+            self.assertEqual(seed_features(upgrade_conn, MANIFESTS), 1)
+            upgraded = {s.key: s for s in list_features(upgrade_conn)}
+            self.assertEqual(
+                upgraded["deadlock"],
+                FeatureState(
+                    key="deadlock",
+                    desired=True,
+                    revision=4,
+                    applied_revision=4,
+                    status="applied",
+                    reason="kept",
+                ),
+            )
+            self.assertEqual(
+                upgraded["reaction_roles"],
+                FeatureState(
+                    key="reaction_roles",
+                    desired=False,
+                    revision=2,
+                    applied_revision=2,
+                    status="disabled",
+                    reason="paused",
+                ),
+            )
+            self.assertEqual(
+                upgraded["chat"],
+                FeatureState(
+                    key="chat",
+                    desired=False,
+                    revision=0,
+                    applied_revision=0,
+                    status="disabled",
+                    reason=None,
+                ),
+            )
+            self.assertEqual(seed_features(upgrade_conn, MANIFESTS), 0)
+        finally:
+            upgrade_conn.close()
 
     def test_toggle_validation_matrix(self) -> None:
         manifests = (
@@ -316,12 +368,12 @@ class TestRegistryDatabase(unittest.TestCase):
         with self.assertRaisesRegex(ToggleError, r"unknown feature: 'unknown'"):
             set_desired(self.conn, "unknown", True, actor="admin")
 
-        rev = set_desired(self.conn, "deadlock", False, actor="admin")
+        rev = set_desired(self.conn, "deadlock", True, actor="admin")
         self.assertEqual(rev, 1)
 
-        state = list_features(self.conn)[0]
+        state = {s.key: s for s in list_features(self.conn)}["deadlock"]
         self.assertEqual(state.key, "deadlock")
-        self.assertFalse(state.desired)
+        self.assertTrue(state.desired)
         self.assertEqual(state.revision, 1)
         self.assertEqual(state.status, "pending")
         self.assertIsNone(state.reason)
@@ -334,7 +386,7 @@ class TestRegistryDatabase(unittest.TestCase):
         self.assertEqual(entry["target"], "deadlock")
         self.assertEqual(
             json.loads(entry["change_json"]),
-            {"from": True, "to": False, "revision": 1},
+            {"from": False, "to": True, "revision": 1},
         )
 
     def test_toggle_happy_path(self) -> None:
@@ -345,12 +397,12 @@ class TestRegistryDatabase(unittest.TestCase):
             available_extensions=frozenset({"modules.deadlock.cog"}),
         )
 
-        rev = toggle(self.conn, "deadlock", False, caps, actor="admin")
+        rev = toggle(self.conn, "deadlock", True, caps, actor="admin")
         self.assertEqual(rev, 1)
 
-        state = list_features(self.conn)[0]
+        state = {s.key: s for s in list_features(self.conn)}["deadlock"]
         self.assertEqual(state.key, "deadlock")
-        self.assertFalse(state.desired)
+        self.assertTrue(state.desired)
         self.assertEqual(state.revision, 1)
         self.assertEqual(state.status, "pending")
         self.assertIsNone(state.reason)
@@ -362,7 +414,7 @@ class TestRegistryDatabase(unittest.TestCase):
         self.assertEqual(audit_rows[0]["target"], "deadlock")
         self.assertEqual(
             json.loads(audit_rows[0]["change_json"]),
-            {"from": True, "to": False, "revision": 1},
+            {"from": False, "to": True, "revision": 1},
         )
 
     def test_toggle_noop_returns_current_revision_even_when_capability_missing(self) -> None:
@@ -423,38 +475,38 @@ class TestRegistryDatabase(unittest.TestCase):
             intents=frozenset(),
             available_extensions=frozenset({"modules.deadlock.cog"}),
         )
-        rev = toggle(self.conn, "deadlock", False, caps, actor="admin")
+        rev = toggle(self.conn, "deadlock", True, caps, actor="admin")
         self.assertEqual(rev, 1)
 
         # Stale revision returns False and leaves row untouched.
-        self.assertFalse(mark_applied(self.conn, "deadlock", 0, "disabled", reason="stale"))
-        unchanged = list_features(self.conn)[0]
+        self.assertFalse(mark_applied(self.conn, "deadlock", 0, "applied", reason="stale"))
+        unchanged = {s.key: s for s in list_features(self.conn)}["deadlock"]
         self.assertEqual(unchanged.applied_revision, 0)
         self.assertEqual(unchanged.status, "pending")
         self.assertIsNone(unchanged.reason)
 
         # Current revision returns True and updates status/applied_revision/reason.
-        self.assertTrue(mark_applied(self.conn, "deadlock", 1, "disabled", reason="applied"))
-        updated = list_features(self.conn)[0]
+        self.assertTrue(mark_applied(self.conn, "deadlock", 1, "applied", reason="applied"))
+        updated = {s.key: s for s in list_features(self.conn)}["deadlock"]
         self.assertEqual(updated.applied_revision, 1)
-        self.assertEqual(updated.status, "disabled")
+        self.assertEqual(updated.status, "applied")
         self.assertEqual(updated.reason, "applied")
 
     def test_mark_applied_failed_leaves_applied_revision_untouched(self) -> None:
         seed_features(self.conn, MANIFESTS)
-        rev1 = set_desired(self.conn, "deadlock", False, actor="admin")
+        rev1 = set_desired(self.conn, "deadlock", True, actor="admin")
         self.assertEqual(rev1, 1)
-        self.assertTrue(mark_applied(self.conn, "deadlock", 1, "disabled"))
+        self.assertTrue(mark_applied(self.conn, "deadlock", 1, "applied"))
 
-        rev2 = set_desired(self.conn, "deadlock", True, actor="admin")
+        rev2 = set_desired(self.conn, "deadlock", False, actor="admin")
         self.assertEqual(rev2, 2)
-        self.assertTrue(mark_applied(self.conn, "deadlock", 2, "failed", reason="load boom"))
+        self.assertTrue(mark_applied(self.conn, "deadlock", 2, "failed", reason="unload boom"))
 
-        state = list_features(self.conn)[0]
+        state = {s.key: s for s in list_features(self.conn)}["deadlock"]
         self.assertEqual(state.revision, 2)
         self.assertEqual(state.applied_revision, 1)
         self.assertEqual(state.status, "failed")
-        self.assertEqual(state.reason, "load boom")
+        self.assertEqual(state.reason, "unload boom")
 
     def test_toggle_rolls_back_when_audit_insert_fails(self) -> None:
         seed_features(self.conn, MANIFESTS)
@@ -468,10 +520,10 @@ class TestRegistryDatabase(unittest.TestCase):
             self.conn.execute("DROP TABLE audit_log")
 
         with self.assertRaises(sqlite3.OperationalError):
-            toggle(self.conn, "deadlock", False, caps, actor="admin")
+            toggle(self.conn, "deadlock", True, caps, actor="admin")
 
-        state = list_features(self.conn)[0]
-        self.assertTrue(state.desired)
+        state = {s.key: s for s in list_features(self.conn)}["deadlock"]
+        self.assertFalse(state.desired)
         self.assertEqual(state.revision, 0)
 
     def test_toggle_and_set_desired_reject_key_and_actor_limits(self) -> None:

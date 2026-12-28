@@ -10,6 +10,7 @@ import sqlite3
 
 from aibot.core.db import transaction
 from aibot.core.manifest import FeatureManifest
+from modules.chat.manifest import MANIFEST as _CHAT_MANIFEST
 from modules.deadlock.manifest import MANIFEST as _DEADLOCK_MANIFEST
 from modules.reaction_roles.manifest import MANIFEST as _REACTION_ROLES_MANIFEST
 
@@ -52,7 +53,11 @@ class FeatureState:
     reason: str | None
 
 
-MANIFESTS: tuple[FeatureManifest, ...] = (_DEADLOCK_MANIFEST, _REACTION_ROLES_MANIFEST)
+MANIFESTS: tuple[FeatureManifest, ...] = (
+    _DEADLOCK_MANIFEST,
+    _REACTION_ROLES_MANIFEST,
+    _CHAT_MANIFEST,
+)
 
 
 def validate_registry(manifests: Iterable[FeatureManifest]) -> None:

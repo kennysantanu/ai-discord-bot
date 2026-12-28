@@ -1,14 +1,18 @@
 # Configure chat
 
-Apply the packaged migrations before using the **Chat** page in the
-authenticated panel. Migration 006 adds a singleton row with revision `0`, chat
-off, fallback `zzz`, and no provider or API key. It leaves Discord credentials
-alone. Never point a test checkout at a live database.
+Apply the packaged migrations before using **Features → Chat → Manage chat
+settings** in the authenticated panel. Migration 006 adds a singleton row with
+revision `0`, generated replies off, fallback `zzz`, and no provider or API key.
+It leaves Discord credentials alone. Never point a test checkout at a live
+database.
 
-The bot applies migrations during startup. The panel does not. Until the
-migrations finish, `/healthz` and authenticated `/chat` reads and saves return `503`.
-You can apply migrations explicitly with `python -m aibot migrate` before starting
-the services. Follow the backup and rollback steps below before upgrading.
+Both the bot startup and the standard panel CLI (`python -m aibot run panel`)
+apply pending migrations and seed features before serving. If you run the panel
+app directly against an unmigrated database, `/healthz` and authenticated `/chat`
+reads and saves return `503` until migrations finish. You can also apply
+migrations and seed features explicitly with `python -m aibot migrate` before
+starting the services. Follow the backup and rollback steps below before
+upgrading.
 
 ## Store an API key
 
@@ -20,7 +24,8 @@ If an encrypted API key is already stored and the default key file is missing,
 the panel does not generate a replacement and shows the key as `unreadable` so
 the existing ciphertext is not silently orphaned.
 
-1. Open **Chat** in the panel navigation. The page is titled **Chat settings**.
+1. Open **Features → Chat → Manage chat settings** in the panel. The page is
+   titled **Chat settings**.
    Under **Provider**, enter the base URL and model. Under **API key**, enter a
    replacement API key. Use a base path such as `https://provider.example/v1`.
    The bot appends `/chat/completions`. Hostnames must use ASCII. For an
@@ -81,31 +86,33 @@ never auto-created and fails closed.
    Docker before the application starts. The default Compose file needs no extra
    chat secret mount.
 
-A save that changes enabled chat to off skips verification and retained-key
-decryption, including same-origin path or model changes. Changing the origin with
-a stored key still requires replacement or explicit clearing. A replacement key
-still needs a readable Fernet file for encryption. **Turn chat off** changes only
-the enabled flag and needs neither the provider nor the Fernet file.
+A save that changes enabled generated replies to off skips verification and
+retained-key decryption, including same-origin path or model changes. Changing
+the origin with a stored key still requires replacement or explicit clearing. A
+replacement key still needs a readable Fernet file for encryption. **Turn
+generated replies off** changes only the enabled flag and needs neither the
+provider nor the Fernet file.
 
-Editing provider settings while chat is already off is a different operation.
-A changed complete provider tuple is verified. While chat stays off, an unreadable
-retained key blocks any base URL or model change, even when the resulting tuple
-is incomplete. Replace or clear the key in the same save.
-Clearing a stored key changes the provider tuple. If the URL and model remain
-set while chat is off, saving the clear sends a keyless verification request.
-If that request fails, the stored key and all other settings remain unchanged.
+Editing provider settings while generated replies are already off is a different
+operation. A changed complete provider tuple is verified. While generated
+replies stay off, an unreadable retained key blocks any base URL or model
+change, even when the resulting tuple is incomplete. Replace or clear the key in
+the same save. Clearing a stored key changes the provider tuple. If the URL and
+model remain set while generated replies are off, saving the clear sends a
+keyless verification request. If that request fails, the stored key and all
+other settings remain unchanged.
 
 To remove a stored key without contacting the provider or requiring a readable
 Fernet file:
 
-1. Select **Turn chat off** and confirm that chat is off.
+1. Select **Turn generated replies off** and confirm that generated replies are off.
 2. Keep **Enable model replies** unchecked. Blank both the base URL and model,
    select **Clear stored key**, and save.
-3. Confirm that the key status is `none` and chat is still off.
+3. Confirm that the key status is `none` and generated replies are still off.
 
 This procedure removes the active stored ciphertext. It does not revoke the key
 at the provider or remove copies from backups. Restoring a complete provider
-tuple triggers verification again, even while chat remains off.
+tuple triggers verification again, even while generated replies remain off.
 
 The API key field is write-only. GET shows `none`, `configured`, or `unreadable`.
 Blank retains a stored key only for the same canonical origin, defined by scheme,
@@ -114,12 +121,12 @@ hostname, and effective port. Changing that origin requires a replacement key or
 Clearing explicitly allows keyless requests. An unreadable retained key blocks a
 save that turns replies on or changes the base URL or model. Replace or clear the
 key in that same save. The exception is the same-origin disable transition
-described above: a save that turns enabled chat off can change the path or model
-and keep the unreadable key. Saves that change only the reply-when-off text, and
-**Turn chat off**, never read the key. The status reflects the panel's
-mount only. If the bot has a missing or different Fernet file, the panel can show
-`configured` while the bot returns the generic failure without contacting the
-provider. Keep both mounts and paths in sync.
+described above: a save that turns enabled generated replies off can change the
+path or model and keep the unreadable key. Saves that change only the
+reply-when-off text, and **Turn generated replies off**, never read the key. The
+status reflects the panel's mount only. If the bot has a missing or different
+Fernet file, the panel can show `configured` while the bot returns the generic
+failure without contacting the provider. Keep both mounts and paths in sync.
 
 ## Configure OpenCode Go
 
@@ -157,12 +164,12 @@ and other forbidden addresses are rejected at connection time. Redirects,
 environment proxies, automatic retries, and cookies are disabled. TLS hostname
 verification stays enabled.
 
-## Turn chat off or recover a key
+## Turn generated replies off or recover a key
 
-Use **Turn chat off** to disable model replies without contacting the provider or
-reading the Fernet file. You can also edit the fallback without decrypting a
-retained key. A missing or invalid encryption file does not block application
-startup or off replies. Operations that need the key fail closed.
+Use **Turn generated replies off** to disable model replies without contacting
+the provider or reading the Fernet file. You can also edit the fallback without
+decrypting a retained key. A missing or invalid encryption file does not block
+application startup or off replies. Operations that need the key fail closed.
 
 By default, `<db directory>/chat.key` and the SQLite database share the data
 volume; back them up together. When using a separate read-only mount via
@@ -219,10 +226,12 @@ version is ahead of the migrations in that image.
 
 ## Manage and edit characters
 
-The **Characters** page (`/characters`) manages every character card in one catalog:
+Open **Features → Chat → Manage characters** (`/characters`) to manage every
+character card in one catalog:
 the seeded **Assistant** card, imported V1/V2/V3 PNG or JSON cards, and custom cards
 created with **New character** (`/characters/new`). Each row shows the card name,
 provenance (`source_spec`), creation time, and direct assignment count.
+Character cards remain editable even while the Chat feature is off.
 
 All cards use the same server-rendered editor at `/characters/new` and
 `/characters/{card_id}`:
@@ -308,9 +317,10 @@ After migrations 007 through 010, **Chat settings** includes an **Assistant prof
 and context** form (`POST /chat/profiles`) with four controls:
 
 - **Default assistant**: choose **No card selected** (uses the stock prompt) or
-  a character card from the **Characters** page, including the seeded
-  **Assistant** card. Cards assigned as the default or as a channel override
-  cannot be deleted until unassigned in **Chat settings**.
+  a character card from **Features → Chat → Manage characters**, including the
+  seeded **Assistant** card. Cards assigned as the default or as a channel
+  override cannot be deleted until unassigned in **Features → Chat → Manage chat
+  settings**.
 - **Model context size**: an integer from `2048` to `32768` tokens, defaulting
   to `4096`. The help text shows an approximate usable request size estimate
   after subtracting the mandatory fixed system text. Actual capacity varies with
@@ -401,9 +411,23 @@ channel context is unavailable and omits the transcript section.
 
 ## Reply behavior
 
-The permanent listener runs independently of the slash-command feature registry.
-It accepts human messages in the configured guild and existing channel allowlist,
-including threads whose parent is allowed. A literal `<@BOT_ID>` or
+Chat is a default-off feature managed on **Features**. The Chat cog registers
+its Discord message listener only while the Chat feature is enabled. Toggling
+the switch on **Features** requests a new desired state; the bot's reconcile
+loop normally checks about every two seconds, though an earlier stalled guild
+command sync can extend the wait. While a disable request is still pending, the
+bot may still answer messages. Once reconcile unloads the Chat cog and marks the
+current revision `disabled`, Chat starts no new message handling and cancels
+active in-flight turns. Reactions or messages already handed to Discord cannot
+be recalled because cancelling the local coroutine cannot undo an HTTP request
+already on the wire. **Turn generated replies off** on **Features → Chat →
+Manage chat settings** disables generated model replies while leaving the local
+fallback available whenever the Chat feature is enabled. Both **Features → Chat
+→ Manage chat settings** and **Features → Chat → Manage characters** remain
+editable while the Chat feature is disabled.
+
+When enabled, the listener accepts human messages in the configured guild and
+existing channel allowlist, including threads whose parent is allowed. A literal `<@BOT_ID>` or
 `<@!BOT_ID>` triggers the listener regardless of whom the message replies to.
 When **Reply to replies** is on, a native reply to the bot's message in the same
 channel or thread also qualifies. The gateway message cache is disabled, so
@@ -423,7 +447,8 @@ when generated replies are on and uses **Reply when off** otherwise. [Discord Me
 
 Migration 016 turns on **Reply to replies**, **Acknowledgement reaction**, and
 **Typing indicator** for fresh and existing installations. Change these
-independently under **Discord reply behavior** on the **Chat** page. The bot
+independently under **Discord reply behavior** on **Features → Chat → Manage
+chat settings**. The bot
 tries one acknowledgement reaction on each accepted message, including messages
 that get a local reply. The default is 👀. Use one Unicode emoji or a custom
 emoji such as `wave:123`. The panel also accepts pasted `<:wave:123>` and
@@ -463,7 +488,7 @@ with a positive **Recent channel context** setting, the bot also tracks an
 in-flight `(channel_id, author_id)` guard checked before cooldown admission so
 an overlapping turn from the same author in the same channel drops without
 consuming cooldown or starting a second history fetch or provider call.
-Restarting the bot clears this in-memory state.
+Restarting the bot or turning the Chat feature off and on clears this in-memory state.
 
 Each transport instance accepts at most four in-flight calls and rejects excess
 calls without a queue. Calls have a 20-second deadline, a 64 KiB response-body
@@ -593,10 +618,11 @@ search** off in every channel (including existing allowed channels).
 2. Start the upgraded bot so it applies migration `011_chat_tools.sql` (additive on
    a v10 database; creates zero opt-ins and leaves tools off globally), then start
    the upgraded panel and `searxng` service.
-3. For a quick operational rollback, turn **Chat → Tools → Enable chat tools
-   globally** off in the panel; the revision bump blocks subsequent tool-loop
-   dispatches and suppresses stale replies while leaving ordinary chat available.
-   Stop `searxng` separately if needed.
+3. For a quick operational rollback, turn **Features → Chat → Manage chat
+   settings → Tools → Enable chat tools globally** off in the panel; the
+   revision bump blocks subsequent tool-loop dispatches and suppresses stale
+   replies while leaving ordinary chat available. Stop `searxng` separately if
+   needed.
 4. For an application/Compose code rollback after migration `011_chat_tools.sql`
    has run, retain the byte-identical `aibot/migrations/011_chat_tools.sql` file in
    both rebuilt bot and panel images so the bot migration runner and panel
@@ -608,13 +634,14 @@ search** off in every channel (including existing allowed channels).
 Migration 013 turns on six global filters for existing and new installations.
 They cover host IP and location, email addresses, government IDs, secrets and
 tokens, crypto wallet addresses, and Discord IDs and mentions. To disable a
-filter, open **Chat → Privacy filters**, select **Off**, and save. The next
-eligible turn uses the saved settings.
+filter, open **Features → Chat → Manage chat settings → Privacy filters**,
+select **Off**, and save. The next eligible turn uses the saved settings.
 
 Migration 014 turns on **Prompt leakage** for existing and new installations.
 It blocks matching Web search queries, drops matching search results, and
 replaces matching generated replies with a fixed message. To disable it, select
-**Off** for **Prompt leakage** in **Chat → Privacy filters** and save.
+**Off** for **Prompt leakage** under **Privacy filters** on **Features → Chat →
+Manage chat settings** and save.
 
 Migration 015 turns on **Phone numbers** and **Street addresses** for existing
 and new installations. These filters remove recognized numbers and addresses

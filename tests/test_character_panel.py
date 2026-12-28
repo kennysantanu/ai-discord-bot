@@ -41,6 +41,7 @@ from aibot.core.chat_settings import load_chat_settings_row
 from aibot.core.config import Config, Secret
 from aibot.core.db import transaction
 from aibot.core.migrate import migrate
+from aibot.core.registry import MANIFESTS, seed_features
 from aibot.panel.auth import (
     PANEL_ACTOR,
     create_credential,
@@ -469,6 +470,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.provider.probe.assert_not_awaited()
 
     async def test_valid_v1_json_v2_png_and_v3_json_imports_and_navigation(self) -> None:
+        seed_features(self.conn, MANIFESTS)
         # 1. Valid V1 JSON import.
         v1_resp = await self._import_upload(
             _json_bytes(_v1_card()),
@@ -600,19 +602,41 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(file_inputs), 1)
         self.assertEqual(len(csrf_inputs), 1)
 
-        char_nav = [
-            (text, attrs) for text, attrs in dom.nav_links if attrs.get("href") == "/characters"
-        ]
-        self.assertEqual([text for text, _ in char_nav], ["Characters"])
-        self.assertEqual(char_nav[0][1].get("aria-current"), "page")
+        self.assertEqual(
+            [attrs.get("href") for _, attrs in dom.nav_links],
+            ["/", "/features", "/channels", "/audit", "/settings"],
+        )
+        self.assertFalse(any(attrs.get("href") == "/characters" for _, attrs in dom.nav_links))
+        self.assertFalse(any(attrs.get("aria-current") == "page" for _, attrs in dom.nav_links))
+        self.assertRegex(
+            list_resp.text,
+            r'<div class="page-header-actions">\s*'
+            r'<a href="/features" class="btn btn-secondary">Features</a>\s*'
+            r'<a href="/characters/new" class="btn btn-primary">New character</a>\s*'
+            r'</div>',
+        )
 
-        # Detail page highlights Characters nav item and wraps delete form in a confirmation disclosure.
+        # Page-header Features link remains available when Chat is enabled.
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE features SET desired = 1, revision = 1, applied_revision = 1, status = 'applied' "
+                "WHERE key = 'chat'"
+            )
+        list_on_resp = await self.client.get("/characters")
+        self.assertEqual(list_on_resp.status_code, 200)
+        self.assertRegex(
+            list_on_resp.text,
+            r'<div class="page-header-actions">\s*'
+            r'<a href="/features" class="btn btn-secondary">Features</a>\s*'
+            r'<a href="/characters/new" class="btn btn-primary">New character</a>\s*'
+            r'</div>',
+        )
+
+        # Detail page keeps Back to characters link, omits retired sidebar entry, and wraps delete form.
         detail_dom = _inspect(v3_detail.text)
         self.assertEqual(detail_dom.inline_script_count, 0)
-        detail_char_nav = [
-            attrs for _, attrs in detail_dom.nav_links if attrs.get("href") == "/characters"
-        ]
-        self.assertEqual(detail_char_nav[0].get("aria-current"), "page")
+        self.assertFalse(any(attrs.get("href") == "/characters" for _, attrs in detail_dom.nav_links))
+        self.assertIn('<a href="/characters" class="btn btn-secondary">Back to characters</a>', v3_detail.text)
 
         v3_id = next(c.id for c in list_character_cards(self.conn) if c.name == "Orbital Cartographer")
         delete_action = f"/characters/{v3_id}/delete"

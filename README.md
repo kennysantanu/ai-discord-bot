@@ -6,10 +6,10 @@ A single-guild Discord bot with a SQLite-backed feature registry and a small adm
 
 - One Discord guild, configured by `AIBOT_GUILD_ID`. Interactions from any other guild are rejected.
 - Slash commands are synced only to that guild, and any command left in the global scope is cleared on startup.
-- Features are rows in SQLite. Toggling one loads or unloads its module and re-syncs the guild command tree, without a restart.
-- The panel covers a live dashboard, feature switches, reaction-role board management, persona editing with history and restore, an audit log of every change, and settings for password rotation and session revocation.
+- Features are rows in SQLite. All three features (Deadlock stats, Reaction roles, and Chat) start off on a fresh database, and saved feature choices survive upgrades. Toggling a feature loads or unloads its module without a restart, and re-syncs the guild command tree for command-bearing features.
+- The panel covers a live dashboard, feature switches (with links to Chat settings, Characters, and Reaction role boards), channel allowlisting, an audit log of every change, and settings for password rotation and session revocation.
 - The persona, tone and behaviour text lives in the database and is edited in the panel, with history and restore. It is never committed.
-- In allowed channels and threads, the bot responds to direct mentions and replies to its messages. Generated replies start off and eligible messages receive the local reply `zzz`. The **Chat** page configures the reply trigger, acknowledgement reaction, typing indicator, provider, and recent channel context. See [chat setup and behavior](docs/chat.md).
+- Enable **Chat** on the **Features** page to respond to direct mentions and replies in allowed channels and threads. While the Chat feature is enabled, generated replies start off and eligible messages receive the local reply `zzz`. Manage reply triggers, acknowledgement reactions, typing indicators, provider settings, character cards, and recent channel context through **Features → Chat → Manage chat settings** and **Features → Chat → Manage characters**. See [chat setup and behavior](docs/chat.md).
 
 ## Layout
 
@@ -27,7 +27,7 @@ tests/          unittest suite
 
 ## Quick start
 
-Python 3.11 and a Discord application with a bot token. To use recent channel context, which defaults to 10 messages, enable the **Message Content** privileged intent in the Discord Developer Portal and grant **Read Message History** in allowed channels. If Discord rejects Message Content at startup (`4014`), the bot logs `channel_context_unavailable` (`message_content_denied`) and reconnects once in degraded mode without Message Content so direct mentions keep working without channel history.
+Python 3.11 and a Discord application with a bot token. To use recent channel context, which defaults to 10 messages, enable the **Message Content** privileged intent in the Discord Developer Portal and grant **Read Message History** in allowed channels. If Discord rejects Message Content at startup (`4014`), the bot logs `channel_context_unavailable` (`message_content_denied`) and reconnects once in degraded mode without Message Content so direct mentions keep working without channel history when the Chat feature is enabled.
 
 ```sh
 python3 -m venv .venv && . .venv/bin/activate

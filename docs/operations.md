@@ -66,7 +66,31 @@ behind or ahead of the packaged migrations.
 
 ## Chat
 
-Chat starts off with a local `zzz` reply to direct mentions in allowed channels.
+All three registered features (**Deadlock stats**, **Reaction roles**, and
+**Chat**) seed as `disabled` (`desired=0`, `revision=0`, `applied_revision=0`)
+on a fresh database. Upgrades insert the missing `chat` row as `disabled` via
+`INSERT OR IGNORE` and preserve existing feature rows and saved Chat settings.
+
+**Release order and enablement.** Run `python -m aibot migrate` from the new
+build against the shared database before opening the new panel, or wait for the
+new bot or standard panel CLI (`python -m aibot run panel`) startup to seed the
+`chat` row. The **Features** page renders cards from database rows, and
+**Features → Chat → Manage chat settings** and **Features → Chat → Manage
+characters** stay editable regardless of toggle state. On deployments that used
+Chat, enable **Chat** on **Features** after the new bot starts, wait for the
+enabled revision to show `applied`, and verify a response in an allowed channel.
+
+Once the Chat feature is enabled, generated replies start off with a local `zzz`
+reply to direct mentions in allowed channels.
+
+**Rollback.** Builds from before Chat became a feature ignore the `chat` feature
+row for message handling and keep running the legacy listener, so they can still
+reply with `zzz` even when generated replies are off and the `chat` row is
+`disabled`. If a rollback must keep Chat silent on a build from before Chat
+became a feature, clear the configured guild's channel allowlist on
+**Channels**; note that clearing the allowlist also blocks slash commands in
+those channels.
+
 When `AIBOT_CHAT_KEY_FILE` is unset, the panel creates `<db directory>/chat.key`
 (mode `0600`) on first run when no encrypted API key is stored yet, so no
 environment variable or extra mount is required. By default the key and database
@@ -142,8 +166,9 @@ on a separate non-internal `search` bridge network:
   `SEARXNG_SETTINGS_PATH` (outside `/etc/searxng`) and a fresh `SEARXNG_SECRET` is
   generated in memory on every container start without printing or persisting it.
 
-To disable search immediately without restarting containers, turn **Chat → Tools →
-Enable chat tools globally** off in the panel. For a full application rollback
+To disable search immediately without restarting containers, turn **Tools →
+Enable chat tools globally** off under **Features → Chat → Manage chat
+settings**. For a full application rollback
 after migration `011_chat_tools.sql`, retain byte-identical
 `aibot/migrations/011_chat_tools.sql` in both rebuilt images; see
 [chat rollback](chat.md#upgrade-and-roll-back-migration-011).
@@ -151,7 +176,8 @@ after migration `011_chat_tools.sql`, retain byte-identical
 ## Reaction roles
 
 Reaction roles is seeded as `disabled` by default. Enable it from **Features**
-in the admin panel and manage boards at `/reaction-roles`.
+in the admin panel and manage boards via **Features → Reaction roles → Manage
+reaction role boards** (`/reaction-roles`).
 
 ### Migration 017
 

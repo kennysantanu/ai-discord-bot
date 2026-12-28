@@ -830,11 +830,14 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
 
     async def test_unresolved_reply_without_mention_is_ignored_with_gateway_cache_disabled(self):
         self.enable()
-        bot = AIBot(self.config, self.conn, manifests=())
+        bot = AIBot(self.config, self.conn)
         try:
             state = bot._connection
             state.user = SimpleNamespace(id=99)
-            bot.mention_chat.provider = self.provider
+            bot.chat_provider.complete = self.provider.complete
+            await bot.load_extension("modules.chat.cog")
+            listeners = bot.extra_events.get("on_message", [])
+            self.assertEqual(len(listeners), 1)
             bot_author = {"id": "99", "username": "bot", "discriminator": "0", "avatar": None, "bot": True}
             earlier = self._real_message(self._payload(id="2", author=bot_author), state=state)
             if state._messages is not None:
@@ -847,7 +850,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
                 patch.object(discord.Message, "reply", new_callable=AsyncMock) as reply,
                 patch.object(discord.Message, "add_reaction", new_callable=AsyncMock) as reaction,
             ):
-                await bot.on_message(msg)
+                await listeners[0](msg)
             reply.assert_not_called()
             reaction.assert_not_called()
             msg.channel.send.assert_not_called()
@@ -1435,7 +1438,7 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
         await self.chat.handle(off, 99)
         self.assert_reply(off, "zzz")
 
-    async def test_aibot_permanent_listener_intents_and_cleanup(self):
+    async def test_aibot_intents_cache_and_cleanup(self):
         from aibot.core.registry import REQUIRED_INTENTS
 
         bot = AIBot(self.config, self.conn, manifests=())
@@ -1448,12 +1451,9 @@ class TestMentionChat(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(bot._connection.max_messages)
             self.assertIsNone(bot._connection._messages)
             self.assertEqual(bot.capabilities.intents, REQUIRED_INTENTS)
-            self.assertTrue(bot.mention_chat.message_content_enabled)
+            self.assertTrue(bot.message_content_enabled)
             self.assertEqual(bot.allowed_mentions.to_dict(), {"parse": []})
-            bot._connection.user = SimpleNamespace(id=99)
-            msg = message("<@99>")
-            await bot.on_message(msg)
-            self.assert_reply(msg, "zzz")
+            self.assertEqual(bot.extra_events.get("on_message", []), [])
         finally:
             await bot.close()
 

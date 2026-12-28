@@ -58,13 +58,13 @@ class TestCli(unittest.TestCase):
             self.assertEqual(first.returncode, 0, msg=first.stderr)
             self.assertEqual(
                 first.stdout.strip(),
-                f"migrated={expected_migrated} features=2 version={latest}",
+                f"migrated={expected_migrated} features=3 version={latest}",
             )
             self.assertEqual(first.stderr, "")
 
             second = self._run_cli("migrate", env_overrides={"AIBOT_DB_PATH": str(db_path)})
             self.assertEqual(second.returncode, 0, msg=second.stderr)
-            self.assertEqual(second.stdout.strip(), f"migrated=[] features=2 version={latest}")
+            self.assertEqual(second.stdout.strip(), f"migrated=[] features=3 version={latest}")
             self.assertEqual(second.stderr, "")
 
     def test_migrate_error_exits_one_without_traceback(self) -> None:
@@ -84,8 +84,13 @@ class TestCli(unittest.TestCase):
             db_path = Path(tmpdir) / "panel.db"
             called: dict[str, object] = {}
 
-            def _fake_run_panel(cfg: Config, _conn: object) -> int:
+            def _fake_run_panel(cfg: Config, conn: object) -> int:
                 called["cfg"] = cfg
+                chat_row = conn.execute(
+                    "SELECT key, desired, revision, applied_revision, status, reason "
+                    "FROM features WHERE key = 'chat'"
+                ).fetchone()
+                called["chat_row"] = dict(chat_row) if chat_row is not None else None
                 return 0
 
             with (
@@ -99,6 +104,17 @@ class TestCli(unittest.TestCase):
             self.assertIsNone(cfg.session_secret)
             self.assertEqual(cfg.chat_key_file, Path(tmpdir) / "chat.key")
             self.assertTrue(cfg.chat_key_file_is_default)
+            self.assertEqual(
+                called["chat_row"],
+                {
+                    "key": "chat",
+                    "desired": 0,
+                    "revision": 0,
+                    "applied_revision": 0,
+                    "status": "disabled",
+                    "reason": None,
+                },
+            )
 
     def test_cli_run_panel_auto_creates_default_chat_key_and_run_bot_and_migrate_do_not(self) -> None:
         try:
