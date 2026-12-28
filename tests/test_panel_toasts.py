@@ -76,7 +76,7 @@ class TestToastRendering(unittest.TestCase):
                     route, dict(form, csrf_token=csrf, revision=revision), "/chat", key,
                 )
                 if route == "/chat":
-                    message = "Chat disabled." if key == "chat-disabled" else "Chat settings saved"
+                    message = "Generated replies off." if key == "chat-disabled" else "Chat settings saved"
                     self.assertIn(f'class="toast-text">{message}</span>', page.text)
 
     def test_channel_forms_render_success_and_pending_feature_form_renders_info(self) -> None:
@@ -86,7 +86,7 @@ class TestToastRendering(unittest.TestCase):
         self.assert_redirect_toast("/channels/allow", channel_form, "/channels", "channel-allowed")
         self.assert_redirect_toast("/channels/remove", channel_form, "/channels", "channel-removed")
         page = self.assert_redirect_toast(
-            "/features/deadlock", {"csrf_token": csrf, "desired": "0"}, "/features", "feature-pending", "info",
+            "/features/deadlock", {"csrf_token": csrf, "desired": "1"}, "/features", "feature-pending", "info",
         )
         self.assertIn('class="toast-text">Feature change pending.</span>', page.text)
 

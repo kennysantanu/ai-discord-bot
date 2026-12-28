@@ -10,5 +10,5 @@ MANIFEST = FeatureManifest(
     description="Deadlock player, matchup and patch commands",
     extension="modules.deadlock.cog",
     commands=("dl",),
-    default_enabled=True,
+    default_enabled=False,
 )

@@ -782,17 +782,17 @@ class TestPanelApp(unittest.TestCase):
         with TestClient(app) as client:
             csrf = self._login(client)
 
-            # Happy path: deadlock starts default_enabled=True, so toggle off -> revision 1 + 1 audit row.
+            # Happy path: chat starts default_enabled=False, so toggle on -> revision 1 + 1 audit row.
             resp = client.post(
-                "/features/deadlock",
-                data={"csrf_token": csrf, "desired": "0"},
+                "/features/chat",
+                data={"csrf_token": csrf, "desired": "1"},
                 follow_redirects=False,
             )
             self.assertEqual(resp.status_code, 303)
             row = self.conn.execute(
-                "SELECT desired, revision, status FROM features WHERE key = 'deadlock'"
+                "SELECT desired, revision, status FROM features WHERE key = 'chat'"
             ).fetchone()
-            self.assertEqual(row["desired"], 0)
+            self.assertEqual(row["desired"], 1)
             self.assertEqual(row["revision"], 1)
             self.assertEqual(row["status"], "pending")
 
@@ -800,7 +800,7 @@ class TestPanelApp(unittest.TestCase):
             self.assertEqual(len(audits), 1)
             self.assertEqual(audits[0]["actor"], "admin")
             self.assertEqual(audits[0]["action"], "feature.set")
-            self.assertEqual(audits[0]["target"], "deadlock")
+            self.assertEqual(audits[0]["target"], "chat")
 
             # Rejected toggle: enabling ai_chat fails because has_llm=False; writes nothing.
             rej = client.post(
@@ -1006,7 +1006,7 @@ class TestPanelApp(unittest.TestCase):
             with mock.patch.object(registry, "toggle", side_effect=_recorder):
                 resp = self.client.post(
                     "/features/deadlock",
-                    data={"csrf_token": csrf, "desired": "0"},
+                    data={"csrf_token": csrf, "desired": "1"},
                     follow_redirects=False,
                 )
         finally:
@@ -1015,7 +1015,7 @@ class TestPanelApp(unittest.TestCase):
         self.assertEqual(resp.status_code, 303)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0][1], "deadlock")
-        self.assertEqual(calls[0][0][2], False)
+        self.assertEqual(calls[0][0][2], True)
         self.assertEqual(calls[0][1]["actor"], PANEL_ACTOR)
         direct_updates = [s for s in sql_statements if "UPDATE FEATURES" in s.upper()]
         self.assertEqual(direct_updates, [])
@@ -1030,7 +1030,7 @@ class TestPanelApp(unittest.TestCase):
         with mock.patch.object(registry, "toggle", wraps=registry.toggle) as wrapped:
             resp2 = self.client.post(
                 "/features/deadlock",
-                data={"csrf_token": csrf, "desired": "0"},
+                data={"csrf_token": csrf, "desired": "1"},
                 follow_redirects=False,
             )
         self.assertEqual(resp2.status_code, 303)
@@ -1160,7 +1160,7 @@ class TestPanelApp(unittest.TestCase):
                 self.assertEqual(
                     client.post(
                         "/features/deadlock",
-                        data={"csrf_token": csrf, "desired": "0"},
+                        data={"csrf_token": csrf, "desired": "1"},
                         follow_redirects=False,
                     ).status_code,
                     303,
@@ -1892,9 +1892,15 @@ class TestPanelApp(unittest.TestCase):
             ("/", "/"),
             ("/features", "/features"),
             ("/channels", "/channels"),
-            ("/persona", "/persona"),
             ("/audit", "/audit"),
             ("/settings", "/settings"),
+        ]
+        expected_nav = [
+            "/",
+            "/features",
+            "/channels",
+            "/audit",
+            "/settings",
         ]
         for path, expected_active in expected_pages:
             with self.subTest(path=path):
@@ -1909,20 +1915,7 @@ class TestPanelApp(unittest.TestCase):
                 self.assertTrue(dom.has_main)
                 self.assertTrue(dom.app_js_deferred)
                 self.assertEqual(dom.inline_script_count, 0)
-                self.assertEqual(
-                    dom.nav_hrefs,
-                    [
-                        "/",
-                        "/features",
-                        "/reaction-roles",
-                        "/channels",
-                        "/persona",
-                        "/characters",
-                        "/chat",
-                        "/audit",
-                        "/settings",
-                    ],
-                )
+                self.assertEqual(dom.nav_hrefs, expected_nav)
                 self.assertEqual(dom.active_nav_hrefs, [expected_active])
                 self.assertEqual(dom.tables_outside_wrap, 0)
                 if path == "/features":
@@ -1940,6 +1933,112 @@ class TestPanelApp(unittest.TestCase):
                         msg=f"{path} had table cells missing data-label: {dom.td_data_labels}",
                     )
 
+        # Legacy /persona page still serves with the five-link sidebar and no active sidebar item.
+        persona_resp = self.client.get("/persona")
+        self.assertEqual(persona_resp.status_code, 200)
+        persona_dom = _inspect_html(persona_resp.text)
+        self.assertEqual(persona_dom.nav_hrefs, expected_nav)
+        self.assertEqual(persona_dom.active_nav_hrefs, [])
+        self.assertEqual(persona_dom.tables_outside_wrap, 0)
+        self.assertGreater(len(persona_dom.table_wrap_attrs), 0)
+
+    def test_chat_feature_management_links_and_off_state(self) -> None:
+        csrf = self._login()
+
+        def _extract_card(html_text: str, key: str) -> str:
+            match = re.search(
+                rf'<article\b[^>]*data-feature-key="{re.escape(key)}"[^>]*>(.*?)</article>',
+                html_text,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(match, msg=f"feature card {key!r} not found")
+            assert match is not None
+            return match.group(1)
+
+        off_page = self.client.get("/features")
+        self.assertEqual(off_page.status_code, 200)
+        chat_card_off = _extract_card(off_page.text, "chat")
+        rr_card = _extract_card(off_page.text, "reaction_roles")
+        dl_card = _extract_card(off_page.text, "deadlock")
+
+        # Default Chat card is unchecked at rev 0 and shows both management links.
+        switch_match = re.search(r'<input[^>]+id="feature-switch-chat"[^>]*>', chat_card_off)
+        self.assertIsNotNone(switch_match)
+        assert switch_match is not None
+        self.assertNotIn("checked", switch_match.group(0))
+        self.assertIn("disabled (rev 0)", chat_card_off)
+        self.assertIn('href="/chat"', chat_card_off)
+        self.assertIn("Manage chat settings", chat_card_off)
+        self.assertIn('href="/characters"', chat_card_off)
+        self.assertIn("Manage characters", chat_card_off)
+        self.assertNotIn('href="/reaction-roles"', chat_card_off)
+
+        # Reaction roles link stays scoped to its own card; Deadlock has none of these links.
+        self.assertIn('href="/reaction-roles"', rr_card)
+        self.assertIn("Manage reaction role boards", rr_card)
+        self.assertNotIn('href="/chat"', rr_card)
+        self.assertNotIn('href="/characters"', rr_card)
+        self.assertNotIn('href="/chat"', dl_card)
+        self.assertNotIn('href="/characters"', dl_card)
+        self.assertNotIn('href="/reaction-roles"', dl_card)
+
+        # Toggle Chat on and confirm both links remain on the Chat card.
+        on_resp = self.client.post(
+            "/features/chat",
+            data={"csrf_token": csrf, "desired": "1"},
+            follow_redirects=False,
+        )
+        self.assertEqual(on_resp.status_code, 303)
+        on_page = self.client.get("/features")
+        self.assertEqual(on_page.status_code, 200)
+        chat_card_on = _extract_card(on_page.text, "chat")
+        on_switch_match = re.search(r'<input[^>]+id="feature-switch-chat"[^>]*>', chat_card_on)
+        self.assertIsNotNone(on_switch_match)
+        assert on_switch_match is not None
+        self.assertIn("checked", on_switch_match.group(0))
+        self.assertIn('href="/chat"', chat_card_on)
+        self.assertIn("Manage chat settings", chat_card_on)
+        self.assertIn('href="/characters"', chat_card_on)
+        self.assertIn("Manage characters", chat_card_on)
+
+        # Legacy DB with only deadlock and reaction_roles gets the Chat card after production seeding.
+        legacy_db = Path(self._tmpdir.name) / "legacy.db"
+        legacy_conn = self._connect_panel(legacy_db)
+        try:
+            migrate(legacy_conn)
+            with transaction(legacy_conn):
+                legacy_conn.execute(
+                    "INSERT INTO features (key, desired, revision, applied_revision, status, reason) "
+                    "VALUES ('deadlock', 1, 2, 2, 'applied', NULL)"
+                )
+                legacy_conn.execute(
+                    "INSERT INTO features (key, desired, revision, applied_revision, status, reason) "
+                    "VALUES ('reaction_roles', 0, 0, 0, 'disabled', NULL)"
+                )
+            create_credential(legacy_conn, self.password, actor=PANEL_ACTOR, n=1024, r=8, p=1)
+            legacy_cfg = Config(
+                env="test",
+                db_path=legacy_db,
+                guild_id=None,
+                discord_token=None,
+                log_level="INFO",
+                session_secret=Secret(self.session_secret),
+            )
+            self.assertEqual(seed_features(legacy_conn, MANIFESTS), 1)
+            legacy_app = self._create_app(legacy_cfg, legacy_conn, now_fn=self.clock)
+            with TestClient(legacy_app) as legacy_client:
+                self._login(legacy_client)
+                upgraded_page = legacy_client.get("/features")
+                self.assertEqual(upgraded_page.status_code, 200)
+                upgraded_chat = _extract_card(upgraded_page.text, "chat")
+                self.assertIn("disabled (rev 0)", upgraded_chat)
+                self.assertIn("Manage chat settings", upgraded_chat)
+                self.assertIn("Manage characters", upgraded_chat)
+                upgraded_dl = _extract_card(upgraded_page.text, "deadlock")
+                self.assertIn("enabled (rev 2)", upgraded_dl)
+        finally:
+            legacy_conn.close()
+
     def test_features_cards_switch_fallback_empty_state_and_json_toggle(self) -> None:
         llm_manifest = FeatureManifest(
             key="ai_chat",
@@ -1950,13 +2049,11 @@ class TestPanelApp(unittest.TestCase):
         )
         custom_manifests = (*MANIFESTS, llm_manifest)
         seed_features(self.conn, custom_manifests)
-        registry.mark_applied(
-            self.conn,
-            "deadlock",
-            0,
-            "applied",
-            reason="synced on startup",
-        )
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE features SET desired = 1, revision = 0, applied_revision = 0, "
+                "status = 'applied', reason = 'synced on startup' WHERE key = 'deadlock'"
+            )
         app = self._create_app(
             self.config,
             self.conn,

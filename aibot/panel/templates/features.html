@@ -111,6 +111,12 @@
         </div>
       </form>
       {% endif %}
+      {% if f.key == "chat" %}
+      <div class="feature-extra-links">
+        <a href="/chat" class="btn btn-secondary">Manage chat settings</a>
+        <a href="/characters" class="btn btn-secondary">Manage characters</a>
+      </div>
+      {% endif %}
       {% if f.key == "reaction_roles" %}
       <div class="feature-extra-links">
         <a href="/reaction-roles" class="btn btn-secondary">Manage reaction role boards</a>

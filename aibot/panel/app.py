@@ -119,6 +119,7 @@ from aibot.core.registry import (
     REQUIRED_INTENTS,
     Capabilities,
     FeatureManifest,
+    FeatureState,
     ToggleError,
     UnknownFeatureError,
     list_features,
@@ -228,7 +229,7 @@ NOTICES: dict[str, tuple[str, str, str]] = {
     "chat-profiles-saved": ("success", "Chat profiles saved", "/chat"),
     "chat-tools-saved": ("success", "Tool settings saved", "/chat"),
     "chat-saved": ("success", "Chat settings saved", "/chat"),
-    "chat-disabled": ("success", "Chat disabled.", "/chat"),
+    "chat-disabled": ("success", "Generated replies off.", "/chat"),
     "channel-allowed": ("success", "Channel allowed", "/channels"),
     "channel-removed": ("success", "Channel removed", "/channels"),
     "feature-updated": ("success", "Feature setting saved", "/features"),
@@ -3446,6 +3447,29 @@ def create_app(
             return False
         return True
 
+    def _chat_feature_view(state: FeatureState | None) -> dict[str, Any]:
+        if state is None:
+            return {
+                "mode": "off",
+                "active": False,
+            }
+        if state.desired and state.status == "applied" and state.applied_revision == state.revision:
+            mode = "on"
+        elif (
+            not state.desired
+            and state.status == "disabled"
+            and state.applied_revision == state.revision
+        ):
+            mode = "off"
+        elif state.status == "failed":
+            mode = "failed"
+        else:
+            mode = "pending"
+        return {
+            "mode": mode,
+            "active": mode == "on",
+        }
+
     def _chat_page(
         request: Request,
         *,
@@ -3458,6 +3482,10 @@ def create_app(
                 settings = load_chat_settings_view(active_conn, key_file=config.chat_key_file)
                 profiles = _load_chat_profiles_view(active_conn, settings)
                 tools_view = _load_chat_tools_view(active_conn, settings)
+                chat_feature_state = next(
+                    (f for f in list_features(active_conn) if f.key == "chat"),
+                    None,
+                )
         except (ChatSettingsError, sqlite3.Error):
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
         return templates.TemplateResponse(
@@ -3466,6 +3494,7 @@ def create_app(
             _template_ctx(
                 request,
                 chat=settings,
+                chat_feature=_chat_feature_view(chat_feature_state),
                 status_code=status_code,
                 field_errors=behavior_errors or {},
                 behavior_effective={
