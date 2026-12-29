@@ -15,7 +15,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, Request
@@ -97,7 +97,6 @@ from aibot.core.chat_settings import (
     PrivacySettings,
     commit_chat_settings_update,
     derive_tool_first_round_timeout_s,
-    disable_chat_settings,
     ensure_default_chat_key,
     load_chat_settings_row,
     load_chat_settings_view,
@@ -194,6 +193,23 @@ _UNAUTH_PATHS = frozenset(
 )
 _DB_BUSY_MESSAGE = "Service temporarily unavailable: database busy"
 _SETUP_NONCE_RE = re.compile(rf"[0-9a-fA-F]{{{SETUP_NONCE_BYTES * 2}}}")
+
+
+class _ChatPage(NamedTuple):
+    path: str
+    label: str
+    template: str
+
+
+CHAT_PAGES: tuple[_ChatPage, ...] = (
+    _ChatPage("/chat/behavior", "Discord behavior", "chat_behavior.html"),
+    _ChatPage("/chat/model", "Model replies", "chat_model.html"),
+    _ChatPage("/chat/profiles", "Assistants & context", "chat_profiles.html"),
+    _ChatPage("/chat/tools", "Tools", "chat_tools.html"),
+    _ChatPage("/chat/privacy", "Privacy", "chat_privacy.html"),
+)
+_CHAT_PAGE_BY_PATH: dict[str, _ChatPage] = {page.path: page for page in CHAT_PAGES}
+
 NOTICE_SEVERITIES = frozenset({"success", "info", "warning", "error"})
 # Notice keys map to (severity, fixed text, destination path prefix).
 NOTICES: dict[str, tuple[str, str, str]] = {
@@ -225,12 +241,11 @@ NOTICES: dict[str, tuple[str, str, str]] = {
     "character-created": ("success", "Character card created.", "/characters/"),
     "character-saved": ("success", "Character card saved.", "/characters/"),
     "character-unchanged": ("info", "No changes to save.", "/characters/"),
-    "chat-behavior-saved": ("success", "Reply behavior saved", "/chat"),
-    "chat-privacy-saved": ("success", "Privacy filters saved", "/chat"),
-    "chat-profiles-saved": ("success", "Chat profiles saved", "/chat"),
-    "chat-tools-saved": ("success", "Tool settings saved", "/chat"),
-    "chat-saved": ("success", "Chat settings saved", "/chat"),
-    "chat-disabled": ("success", "Generated replies off.", "/chat"),
+    "chat-behavior-saved": ("success", "Reply behavior saved", "/chat/behavior"),
+    "chat-privacy-saved": ("success", "Privacy filters saved", "/chat/privacy"),
+    "chat-profiles-saved": ("success", "Chat profiles saved", "/chat/profiles"),
+    "chat-tools-saved": ("success", "Tool settings saved", "/chat/tools"),
+    "chat-saved": ("success", "Chat settings saved", "/chat/model"),
     "channel-allowed": ("success", "Channel allowed", "/channels"),
     "channel-removed": ("success", "Channel removed", "/channels"),
     "feature-updated": ("success", "Feature setting saved", "/features"),
@@ -1761,6 +1776,7 @@ def create_app(
         loader=jinja2.FileSystemLoader(str(TEMPLATES_DIR)),
         autoescape=jinja2.select_autoescape(["html", "xml"]),
     )
+    jinja_env.globals["chat_pages"] = CHAT_PAGES
     templates = Jinja2Templates(env=jinja_env)
 
     @asynccontextmanager
@@ -3354,7 +3370,7 @@ def create_app(
         except CharacterCardConflictError:
             conflict_msg = (
                 "Cannot delete this character card because it is currently referenced by "
-                "channel assignments. Clear its assignments in Chat first."
+                "channel assignments. Clear its assignments in Assistants & context first."
             )
             return await run_in_threadpool(
                 _character_detail_page,
@@ -3464,11 +3480,13 @@ def create_app(
 
     def _chat_page(
         request: Request,
+        page_path: str,
         *,
         error: str | None = None,
         behavior_errors: dict[str, str] | None = None,
         status_code: int = 200,
     ) -> Response:
+        page = _CHAT_PAGE_BY_PATH[page_path]
         try:
             with db_lock:
                 settings = load_chat_settings_view(active_conn, key_file=config.chat_key_file)
@@ -3480,13 +3498,17 @@ def create_app(
                 )
         except (ChatSettingsError, sqlite3.Error):
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
+        chat_feature = _chat_feature_view(chat_feature_state)
         return templates.TemplateResponse(
             request,
-            "chat.html",
+            page.template,
             _template_ctx(
                 request,
                 chat=settings,
-                chat_feature=_chat_feature_view(chat_feature_state),
+                chat_path=page.path,
+                chat_title=page.label,
+                chat_feature=chat_feature,
+                effective_label="Effective" if chat_feature["active"] else "When Chat is active",
                 status_code=status_code,
                 field_errors=behavior_errors or {},
                 behavior_effective={
@@ -3513,8 +3535,28 @@ def create_app(
         )
 
     @app.get("/chat")
-    async def chat_get(request: Request) -> Response:
-        return await run_in_threadpool(_chat_page, request)
+    async def chat_get() -> Response:
+        return RedirectResponse("/features", status_code=303)
+
+    @app.get("/chat/behavior")
+    async def chat_behavior_get(request: Request) -> Response:
+        return await run_in_threadpool(_chat_page, request, "/chat/behavior")
+
+    @app.get("/chat/model")
+    async def chat_model_get(request: Request) -> Response:
+        return await run_in_threadpool(_chat_page, request, "/chat/model")
+
+    @app.get("/chat/profiles")
+    async def chat_profiles_get(request: Request) -> Response:
+        return await run_in_threadpool(_chat_page, request, "/chat/profiles")
+
+    @app.get("/chat/tools")
+    async def chat_tools_get(request: Request) -> Response:
+        return await run_in_threadpool(_chat_page, request, "/chat/tools")
+
+    @app.get("/chat/privacy")
+    async def chat_privacy_get(request: Request) -> Response:
+        return await run_in_threadpool(_chat_page, request, "/chat/privacy")
 
     def _save_chat_behavior(revision: int, ack_emoji: str, toggles: dict[str, bool]) -> None:
         with db_lock:
@@ -3545,7 +3587,9 @@ def create_app(
         if len(form.getlist("ack_emoji")) != 1 or not isinstance(emoji, str):
             errors["ack_emoji"] = "Enter one acknowledgement emoji."
         if errors:
-            return await run_in_threadpool(_chat_page, request, behavior_errors=errors, status_code=400)
+            return await run_in_threadpool(
+                _chat_page, request, "/chat/behavior", behavior_errors=errors, status_code=400
+            )
 
         revision = form.get("revision")
         if (
@@ -3556,33 +3600,53 @@ def create_app(
             or not revision.isdecimal()
         ):
             return await run_in_threadpool(
-                _chat_page, request, error="Invalid settings revision. Reload and try again.", status_code=400,
+                _chat_page,
+                request,
+                "/chat/behavior",
+                error="Invalid settings revision. Reload and try again.",
+                status_code=400,
             )
         if (
             set(form) != {"csrf_token", "revision", "ack_emoji", *CHAT_BEHAVIOR_TOGGLES}
             or len(form.getlist("csrf_token")) != 1
         ):
             return await run_in_threadpool(
-                _chat_page, request, error="Invalid Discord reply behavior form.", status_code=400,
+                _chat_page,
+                request,
+                "/chat/behavior",
+                error="Invalid Discord reply behavior form.",
+                status_code=400,
             )
 
         try:
             await run_in_threadpool(_save_chat_behavior, int(revision), emoji, toggles)
         except ChatSettingsConflictError:
             return await run_in_threadpool(
-                _chat_page, request, error="Settings changed. Reload and try again.", status_code=409,
+                _chat_page,
+                request,
+                "/chat/behavior",
+                error="Settings changed. Reload and try again.",
+                status_code=409,
             )
         except ChatSettingsValidationError as exc:
             if exc.category == "invalid_revision":
                 return await run_in_threadpool(
-                    _chat_page, request, error="Invalid settings revision. Reload and try again.", status_code=400,
+                    _chat_page,
+                    request,
+                    "/chat/behavior",
+                    error="Invalid settings revision. Reload and try again.",
+                    status_code=400,
                 )
             return await run_in_threadpool(
-                _chat_page, request, behavior_errors={exc.category: str(exc)}, status_code=400,
+                _chat_page,
+                request,
+                "/chat/behavior",
+                behavior_errors={exc.category: str(exc)},
+                status_code=400,
             )
         except (ChatSettingsError, sqlite3.Error):
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
-        return RedirectResponse("/chat?notice=chat-behavior-saved", status_code=303)
+        return RedirectResponse("/chat/behavior?notice=chat-behavior-saved", status_code=303)
 
     def _save_chat_privacy(revision: int, privacy: PrivacySettings) -> None:
         with db_lock:
@@ -3611,19 +3675,23 @@ def create_app(
             await run_in_threadpool(_save_chat_privacy, int(raw_revision), privacy)
         except ChatSettingsConflictError:
             return await run_in_threadpool(
-                _chat_page, request, error="Settings changed. Reload and try again.", status_code=409,
+                _chat_page,
+                request,
+                "/chat/privacy",
+                error="Settings changed. Reload and try again.",
+                status_code=409,
             )
         except (ChatSettingsValidationError, ValueError):
             return await run_in_threadpool(
-                _chat_page, request, error="Choose On or Off for each privacy filter.", status_code=400,
+                _chat_page,
+                request,
+                "/chat/privacy",
+                error="Choose On or Off for each privacy filter.",
+                status_code=400,
             )
         except (ChatSettingsError, sqlite3.Error):
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
-        return RedirectResponse("/chat?notice=chat-privacy-saved", status_code=303)
-
-    def _disable_chat(revision: int) -> None:
-        with db_lock:
-            disable_chat_settings(active_conn, expected_revision=revision, actor=PANEL_ACTOR)
+        return RedirectResponse("/chat/privacy?notice=chat-privacy-saved", status_code=303)
 
     def _prepare_chat_update(update: ChatSettingsUpdate) -> PreparedChatSettingsUpdate:
         with db_lock:
@@ -3750,6 +3818,7 @@ def create_app(
             return await run_in_threadpool(
                 _chat_page,
                 request,
+                "/chat/profiles",
                 error="Settings changed. Reload and try again.",
                 status_code=409,
             )
@@ -3762,6 +3831,7 @@ def create_app(
             return await run_in_threadpool(
                 _chat_page,
                 request,
+                "/chat/profiles",
                 error=msg,
                 status_code=400,
             )
@@ -3769,12 +3839,13 @@ def create_app(
             return await run_in_threadpool(
                 _chat_page,
                 request,
+                "/chat/profiles",
                 error="Invalid assistant or context settings. Check the selections and try again.",
                 status_code=400,
             )
         except sqlite3.Error:
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
-        return RedirectResponse("/chat?notice=chat-profiles-saved", status_code=303)
+        return RedirectResponse("/chat/profiles?notice=chat-profiles-saved", status_code=303)
 
     def _save_chat_tools(
         *,
@@ -3916,6 +3987,7 @@ def create_app(
             return await run_in_threadpool(
                 _chat_page,
                 request,
+                "/chat/tools",
                 error="Settings changed. Reload and try again.",
                 status_code=409,
             )
@@ -3937,6 +4009,7 @@ def create_app(
             return await run_in_threadpool(
                 _chat_page,
                 request,
+                "/chat/tools",
                 error=msg,
                 status_code=400,
             )
@@ -3944,67 +4017,71 @@ def create_app(
             return await run_in_threadpool(
                 _chat_page,
                 request,
+                "/chat/tools",
                 error="Invalid tool settings. Check the budgets and channel toggles and try again.",
                 status_code=400,
             )
         except sqlite3.Error:
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
-        return RedirectResponse("/chat?notice=chat-tools-saved", status_code=303)
+        return RedirectResponse("/chat/tools?notice=chat-tools-saved", status_code=303)
 
-    @app.post("/chat")
-    async def chat_post(request: Request) -> Response:
+    @app.post("/chat/model")
+    async def chat_model_post(request: Request) -> Response:
         form = await request.form()
         csrf_error = _check_csrf(request, form.get("csrf_token"))
         if csrf_error is not None:
             return csrf_error
-        disable = form.get("action") == "disable"
         try:
             revision = int(str(form.get("revision", "")))
-            if disable:
-                await run_in_threadpool(_disable_chat, revision)
-            else:
-                raw_key = form.get("api_key", "")
-                if not isinstance(raw_key, str):
-                    raise ValueError()
-                clear = form.get("clear_key") == "on"
-                if clear and raw_key.strip():
-                    raise ValueError()
-                key_action = KeyAction.CLEAR if clear else (
-                    KeyAction.REPLACE if raw_key.strip() else KeyAction.RETAIN
+            raw_key = form.get("api_key", "")
+            if not isinstance(raw_key, str):
+                raise ValueError()
+            clear = form.get("clear_key") == "on"
+            if clear and raw_key.strip():
+                raise ValueError()
+            key_action = KeyAction.CLEAR if clear else (
+                KeyAction.REPLACE if raw_key.strip() else KeyAction.RETAIN
+            )
+            update = ChatSettingsUpdate(
+                expected_revision=revision, enabled=form.get("enabled") == "on",
+                fallback_reply=form.get("fallback_reply", ""),
+                base_url=form.get("base_url"), model=form.get("model"),
+                key_action=key_action, api_key=raw_key if key_action == KeyAction.REPLACE else None,
+            )
+            prepared = await run_in_threadpool(_prepare_chat_update, update)
+            if prepared.requires_probe:
+                await app.state.chat_provider.probe(
+                    prepared.base_url, prepared.model, prepared.probe_api_key,
                 )
-                update = ChatSettingsUpdate(
-                    expected_revision=revision, enabled=form.get("enabled") == "on",
-                    fallback_reply=form.get("fallback_reply", ""),
-                    base_url=form.get("base_url"), model=form.get("model"),
-                    key_action=key_action, api_key=raw_key if key_action == KeyAction.REPLACE else None,
-                )
-                prepared = await run_in_threadpool(_prepare_chat_update, update)
-                if prepared.requires_probe:
-                    await app.state.chat_provider.probe(
-                        prepared.base_url, prepared.model, prepared.probe_api_key,
-                    )
-                await run_in_threadpool(_commit_chat_update, prepared)
+            await run_in_threadpool(_commit_chat_update, prepared)
         except ChatSettingsConflictError:
             return await run_in_threadpool(
-                _chat_page, request, error="Settings changed. Reload and try again.", status_code=409,
+                _chat_page,
+                request,
+                "/chat/model",
+                error="Settings changed. Reload and try again.",
+                status_code=409,
             )
         except ChatProviderError as exc:
             logger.warning("chat verification failed", extra={"category": exc.category})
             return await run_in_threadpool(
-                _chat_page, request,
+                _chat_page,
+                request,
+                "/chat/model",
                 error="Provider verification failed. Settings were not saved.",
                 status_code=400,
             )
         except (ChatSettingsError, ValueError, TypeError):
             return await run_in_threadpool(
-                _chat_page, request,
+                _chat_page,
+                request,
+                "/chat/model",
                 error="Invalid settings. Check the fields. Replace or clear an unreadable key before enabling or changing provider.",
                 status_code=400,
             )
         except sqlite3.Error:
             return PlainTextResponse("Chat settings unavailable.", status_code=503)
-        notice = "chat-disabled" if disable else "chat-saved"
-        return RedirectResponse(f"/chat?notice={notice}", status_code=303)
+        return RedirectResponse("/chat/model?notice=chat-saved", status_code=303)
 
     @app.get("/settings")
     async def settings_get(request: Request) -> Response:

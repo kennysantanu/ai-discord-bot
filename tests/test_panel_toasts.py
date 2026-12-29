@@ -34,7 +34,7 @@ class TestNoticeTable(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertIn(severity, NOTICE_SEVERITIES)
                 self.assertTrue(text.strip())
-                self.assertRegex(path_prefix, r"^/(?:[^/?#]+/?)?$")
+                self.assertRegex(path_prefix, r"\A/(?:[^/?#\s]+(?:/[^/?#\s]+)*/?)?\Z")
 
 
 class TestToastRendering(unittest.TestCase):
@@ -54,18 +54,17 @@ class TestToastRendering(unittest.TestCase):
 
     def test_chat_saves_render_one_success_toast_each(self) -> None:
         csrf = self._login()
-        for route, key, form in (
-            ("/chat", "chat-saved", {"fallback_reply": "Offline reply."}),
-            ("/chat", "chat-disabled", {"action": "disable"}),
-            ("/chat/behavior", "chat-behavior-saved", {
+        for route, key, message, form in (
+            ("/chat/model", "chat-saved", "Chat settings saved", {"fallback_reply": "Offline reply."}),
+            ("/chat/behavior", "chat-behavior-saved", "Reply behavior saved", {
                 "ack_emoji": "👍",
                 **dict.fromkeys(CHAT_BEHAVIOR_TOGGLES, "off"),
             }),
-            ("/chat/privacy", "chat-privacy-saved", dict.fromkeys(PRIVACY_FIELDS, "on")),
-            ("/chat/profiles", "chat-profiles-saved", {
+            ("/chat/privacy", "chat-privacy-saved", "Privacy filters saved", dict.fromkeys(PRIVACY_FIELDS, "on")),
+            ("/chat/profiles", "chat-profiles-saved", "Chat profiles saved", {
                 "default_character_id": "builtin", "context_tokens": "8192", "context_messages": "0",
             }),
-            ("/chat/tools", "chat-tools-saved", {
+            ("/chat/tools", "chat-tools-saved", "Tool settings saved", {
                 "tool_turn_timeout_s": "30", "web_search_timeout_s": "4", "tool_output_bytes": "2048",
                 "web_search_max_results": "4", "web_search_requests_per_minute": "12",
             }),
@@ -73,11 +72,9 @@ class TestToastRendering(unittest.TestCase):
             with self.subTest(route=route, notice=key):
                 revision = str(load_chat_settings_row(self.conn).revision)
                 page = self.assert_redirect_toast(
-                    route, dict(form, csrf_token=csrf, revision=revision), "/chat", key,
+                    route, dict(form, csrf_token=csrf, revision=revision), route, key,
                 )
-                if route == "/chat":
-                    message = "Generated replies off." if key == "chat-disabled" else "Chat settings saved"
-                    self.assertIn(f'class="toast-text">{message}</span>', page.text)
+                self.assertIn(f'class="toast-text">{message}</span>', page.text)
 
     def test_channel_forms_render_success_and_pending_feature_form_renders_info(self) -> None:
         self._seed_guild_and_channels()
@@ -129,7 +126,14 @@ class TestToastRendering(unittest.TestCase):
         self._login()
         for path in (
             "/characters/new?notice=character-saved",
-            "/chat?notice=chat-verify-failed",
+            "/chat/model?notice=chat-verify-failed",
+            "/chat/model?notice=chat-disabled",
+            "/chat/behavior?notice=chat-disabled",
+            "/chat/behavior?notice=chat-saved",
+            "/chat/model?notice=chat-behavior-saved",
+            "/chat/profiles?notice=chat-tools-saved",
+            "/chat/tools?notice=chat-profiles-saved",
+            "/chat/privacy?notice=chat-saved",
             "/features?notice=setup-complete",
         ):
             with self.subTest(path=path):
@@ -181,6 +185,8 @@ class TestToastRendering(unittest.TestCase):
         csrf = self._login()
         page = self.client.post("/chat/behavior", data={"csrf_token": csrf})
         self.assertEqual(page.status_code, 400)
+        self.assertIn("<title>Discord behavior | Bot Admin</title>", page.text)
+        self.assertIn('action="/chat/behavior"', page.text)
         self.assertIn('id="ack_emoji-error" class="help" role="alert">Enter one acknowledgement emoji.', page.text)
         self.assertIn('id="reply_trigger_enabled-error" class="help" role="alert">Choose On or Off.', page.text)
         self.assert_error_toast(page)
@@ -192,6 +198,8 @@ class TestToastRendering(unittest.TestCase):
             **dict.fromkeys(CHAT_BEHAVIOR_TOGGLES, "off"),
         })
         self.assertEqual(page.status_code, 400)
+        self.assertIn("<title>Discord behavior | Bot Admin</title>", page.text)
+        self.assertIn('action="/chat/behavior"', page.text)
         self.assertIn('id="ack_emoji-error" class="help" role="alert">', page.text)
         self.assert_error_toast(page)
 

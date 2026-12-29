@@ -1,0 +1,46 @@
+{% extends "chat_layout.html" %}
+{% block chat_form %}
+{% macro behavior_toggle(name, label, effective) %}
+  {% set saved = chat|attr(name) %}
+  {% set field_error = field_errors.get(name) %}
+  <fieldset class="field">
+    <legend>{{ label }}</legend>
+    {% for value, text in [("on", "On"), ("off", "Off")] %}
+    <label>
+      <input type="radio" name="{{ name }}" value="{{ value }}" required
+        {% if (value == "on") == saved %} checked{% endif %}
+        {% if field_error %} aria-invalid="true" aria-describedby="{{ name }}-error"{% endif %}>
+      {{ text }}
+    </label>
+    {% endfor %}
+    {% if field_error %}<p id="{{ name }}-error" class="help" role="alert">{{ field_error }}</p>{% endif %}
+    <div class="chat-status-line">
+      <span class="badge {{ 'badge-ok' if saved else 'badge-disabled' }}" data-behavior-saved="{{ name }}">Saved: {{ "On" if saved else "Off" }}</span>
+      <span class="badge {{ 'badge-ok' if effective else 'badge-disabled' }}" data-behavior-effective="{{ name }}">{{ effective_label }}: {{ "On" if effective else "Off" }}</span>
+    </div>
+  </fieldset>
+{% endmacro %}
+  <form method="post" action="/chat/behavior" class="chat-behavior-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="revision" value="{{ chat.revision }}">
+    <section class="card chat-section" aria-labelledby="discord-behavior-heading" data-chat-section="discord-behavior">
+      <h2 id="discord-behavior-heading" class="card-heading">Discord reply behavior</h2>
+      <p class="card-intro muted">Replies to direct mentions and, when enabled, replies to the bot in allowed channels and threads. Existing installations start with all three toggles on. Effective shows which behaviors apply to eligible messages when Chat is active, including local replies when generated replies are off. Reactions and typing depend on Discord access.</p>
+      {{ behavior_toggle("reply_trigger_enabled", "Reply to replies", chat.reply_trigger_enabled) }}
+      {{ behavior_toggle("ack_reaction_enabled", "Acknowledgement reaction", behavior_effective["ack_reaction_enabled"]) }}
+      <div class="field">
+        {% set emoji_error = field_errors.get("ack_emoji") %}
+        <label for="ack_emoji">Acknowledgement emoji</label>
+        <input id="ack_emoji" name="ack_emoji" type="text" value="{{ chat.ack_emoji }}" required
+          aria-describedby="ack-emoji-help{% if emoji_error %} ack_emoji-error{% endif %}"
+          {% if emoji_error %} aria-invalid="true"{% endif %}>
+        <p id="ack-emoji-help" class="help">Use one Unicode emoji or a custom Discord emoji such as <code>wave:123</code>. You can also paste a Discord emoji token.</p>
+        {% if emoji_error %}<p id="ack_emoji-error" class="help" role="alert">{{ emoji_error }}</p>{% endif %}
+      </div>
+      {{ behavior_toggle("typing_indicator_enabled", "Typing indicator", chat.typing_indicator_enabled) }}
+      <div class="form-actions">
+        <button type="submit" class="btn btn-secondary">Save Discord reply behavior</button>
+      </div>
+    </section>
+  </form>
+{% endblock %}

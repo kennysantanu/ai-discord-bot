@@ -1944,6 +1944,14 @@ class TestPanelApp(unittest.TestCase):
 
     def test_chat_feature_management_links_and_off_state(self) -> None:
         csrf = self._login()
+        expected_chat_links = [
+            ("/chat/behavior", "Discord behavior"),
+            ("/chat/model", "Model replies"),
+            ("/chat/profiles", "Assistants & context"),
+            ("/chat/tools", "Tools"),
+            ("/chat/privacy", "Privacy"),
+            ("/characters", "Manage characters"),
+        ]
 
         def _extract_card(html_text: str, key: str) -> str:
             match = re.search(
@@ -1955,51 +1963,81 @@ class TestPanelApp(unittest.TestCase):
             assert match is not None
             return match.group(1)
 
+        def _extract_links(card_html: str) -> list[tuple[str, str]]:
+            return [
+                (href, html.unescape(label).strip())
+                for href, label in re.findall(r'<a\s+href="([^"]+)"[^>]*>([^<]+)</a>', card_html)
+            ]
+
+        def _assert_chat_card_links(card_html: str) -> None:
+            self.assertEqual(_extract_links(card_html), expected_chat_links)
+            self.assertNotIn('href="/chat"', card_html)
+            self.assertNotIn("Manage chat settings", card_html)
+            self.assertNotIn('href="/reaction-roles"', card_html)
+
         off_page = self.client.get("/features")
         self.assertEqual(off_page.status_code, 200)
         chat_card_off = _extract_card(off_page.text, "chat")
         rr_card = _extract_card(off_page.text, "reaction_roles")
         dl_card = _extract_card(off_page.text, "deadlock")
 
-        # Default Chat card is unchecked at rev 0 and shows both management links.
+        # Default Chat card is unchecked at rev 0 and shows the six ordered links.
         switch_match = re.search(r'<input[^>]+id="feature-switch-chat"[^>]*>', chat_card_off)
         self.assertIsNotNone(switch_match)
         assert switch_match is not None
         self.assertNotIn("checked", switch_match.group(0))
         self.assertIn("disabled (rev 0)", chat_card_off)
-        self.assertIn('href="/chat"', chat_card_off)
-        self.assertIn("Manage chat settings", chat_card_off)
-        self.assertIn('href="/characters"', chat_card_off)
-        self.assertIn("Manage characters", chat_card_off)
-        self.assertNotIn('href="/reaction-roles"', chat_card_off)
+        _assert_chat_card_links(chat_card_off)
 
         # Reaction roles link stays scoped to its own card; Deadlock has none of these links.
-        self.assertIn('href="/reaction-roles"', rr_card)
-        self.assertIn("Manage reaction role boards", rr_card)
+        self.assertEqual(_extract_links(rr_card), [("/reaction-roles", "Manage reaction role boards")])
+        self.assertEqual(_extract_links(dl_card), [])
+        for path, _ in expected_chat_links:
+            self.assertNotIn(f'href="{path}"', rr_card)
+            self.assertNotIn(f'href="{path}"', dl_card)
         self.assertNotIn('href="/chat"', rr_card)
-        self.assertNotIn('href="/characters"', rr_card)
         self.assertNotIn('href="/chat"', dl_card)
-        self.assertNotIn('href="/characters"', dl_card)
-        self.assertNotIn('href="/reaction-roles"', dl_card)
 
-        # Toggle Chat on and confirm both links remain on the Chat card.
+        # Pending state after toggling Chat on keeps all six links.
         on_resp = self.client.post(
             "/features/chat",
             data={"csrf_token": csrf, "desired": "1"},
             follow_redirects=False,
         )
         self.assertEqual(on_resp.status_code, 303)
-        on_page = self.client.get("/features")
-        self.assertEqual(on_page.status_code, 200)
-        chat_card_on = _extract_card(on_page.text, "chat")
-        on_switch_match = re.search(r'<input[^>]+id="feature-switch-chat"[^>]*>', chat_card_on)
-        self.assertIsNotNone(on_switch_match)
-        assert on_switch_match is not None
-        self.assertIn("checked", on_switch_match.group(0))
-        self.assertIn('href="/chat"', chat_card_on)
-        self.assertIn("Manage chat settings", chat_card_on)
-        self.assertIn('href="/characters"', chat_card_on)
-        self.assertIn("Manage characters", chat_card_on)
+        pending_page = self.client.get("/features")
+        self.assertEqual(pending_page.status_code, 200)
+        chat_card_pending = _extract_card(pending_page.text, "chat")
+        pending_switch_match = re.search(r'<input[^>]+id="feature-switch-chat"[^>]*>', chat_card_pending)
+        self.assertIsNotNone(pending_switch_match)
+        assert pending_switch_match is not None
+        self.assertIn("checked", pending_switch_match.group(0))
+        self.assertIn(">pending<", chat_card_pending)
+        _assert_chat_card_links(chat_card_pending)
+
+        # Applied-on state keeps all six links.
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE features SET desired = 1, revision = 1, applied_revision = 1, "
+                "status = 'applied', reason = NULL WHERE key = 'chat'"
+            )
+        applied_page = self.client.get("/features")
+        self.assertEqual(applied_page.status_code, 200)
+        chat_card_applied = _extract_card(applied_page.text, "chat")
+        self.assertIn(">applied<", chat_card_applied)
+        _assert_chat_card_links(chat_card_applied)
+
+        # Failed state keeps all six links.
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE features SET desired = 1, revision = 2, applied_revision = 1, "
+                "status = 'failed', reason = 'load failed' WHERE key = 'chat'"
+            )
+        failed_page = self.client.get("/features")
+        self.assertEqual(failed_page.status_code, 200)
+        chat_card_failed = _extract_card(failed_page.text, "chat")
+        self.assertIn(">failed<", chat_card_failed)
+        _assert_chat_card_links(chat_card_failed)
 
         # Legacy DB with only deadlock and reaction_roles gets the Chat card after production seeding.
         legacy_db = Path(self._tmpdir.name) / "legacy.db"
@@ -2032,8 +2070,7 @@ class TestPanelApp(unittest.TestCase):
                 self.assertEqual(upgraded_page.status_code, 200)
                 upgraded_chat = _extract_card(upgraded_page.text, "chat")
                 self.assertIn("disabled (rev 0)", upgraded_chat)
-                self.assertIn("Manage chat settings", upgraded_chat)
-                self.assertIn("Manage characters", upgraded_chat)
+                _assert_chat_card_links(upgraded_chat)
                 upgraded_dl = _extract_card(upgraded_page.text, "deadlock")
                 self.assertIn("enabled (rev 2)", upgraded_dl)
         finally:

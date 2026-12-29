@@ -69,17 +69,17 @@ class _ChatPanelFixture(unittest.IsolatedAsyncioTestCase):
         self.conn.close()
         self.tmp.cleanup()
 
-    def form(self, **changes):
+    def form(self, *, include_enabled: bool = True, **changes):
         row = load_chat_settings_row(self.conn)
         data = dict(csrf_token=self.csrf, revision=str(row.revision), fallback_reply=row.fallback_reply,
                     base_url=row.base_url or "", model=row.model or "", api_key="")
-        if row.enabled:
+        if include_enabled and row.enabled:
             data["enabled"] = "on"
         data.update(changes)
         return data
 
     async def save_provider(self, **changes):
-        return await self.client.post("/chat", data=self.form(
+        return await self.client.post("/chat/model", data=self.form(
             base_url="HTTPS://PROVIDER.EXAMPLE:443/v1/", model="fixture-model", enabled="on", **changes))
 
     def _set_chat_feature(
@@ -106,18 +106,63 @@ class _ChatPanelFixture(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
 class TestChatPanel(_ChatPanelFixture):
+    async def test_chat_route_auth_and_cache_control(self):
+        pages = ("/chat/behavior", "/chat/model", "/chat/profiles", "/chat/tools", "/chat/privacy")
+
+        legacy = await self.client.get("/chat?notice=chat-saved&extra=1", follow_redirects=False)
+        self.assertEqual(legacy.status_code, 303)
+        self.assertEqual(legacy.headers["location"], "/features")
+        self.assertEqual(legacy.headers["cache-control"], "no-store")
+
+        for path in pages:
+            with self.subTest(authenticated_get=path):
+                resp = await self.client.get(path, follow_redirects=False)
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.headers["cache-control"], "no-store")
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://test") as anon:
+            for path in ("/chat", *pages):
+                for method in (anon.get, anon.post):
+                    with self.subTest(anon=method.__name__, path=path):
+                        resp = await method(path, follow_redirects=False)
+                        self.assertEqual(resp.status_code, 303)
+                        self.assertEqual(resp.headers["location"], "/login")
+                        self.assertEqual(resp.headers["cache-control"], "no-store")
+
+        saved = await self.save_provider(api_key="fixture-key")
+        self.assertEqual(saved.status_code, 303)
+        self.provider.probe.reset_mock()
+        before = load_chat_settings_row(self.conn)
+        legacy_post = await self.client.post(
+            "/chat",
+            data={"csrf_token": self.csrf, "revision": str(before.revision), "action": "disable"},
+            follow_redirects=False,
+        )
+        self.assertEqual(legacy_post.status_code, 405)
+        self.assertEqual(legacy_post.headers.get("allow"), "GET")
+        self.assertEqual(legacy_post.headers["cache-control"], "no-store")
+        self.assertEqual(load_chat_settings_row(self.conn), before)
+        self.provider.probe.assert_not_awaited()
+
     async def test_auth_csrf_no_store_and_get_no_probe(self):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://test") as anon:
             for method in (anon.get, anon.post):
-                r = await method("/chat")
+                r = await method("/chat/model", follow_redirects=False)
                 self.assertEqual(r.status_code, 303)
+                self.assertEqual(r.headers["location"], "/login")
                 self.assertEqual(r.headers["cache-control"], "no-store")
         before = load_chat_settings_row(self.conn)
-        r = await self.client.post("/chat", data={"revision": "0", "api_key": "DO_NOT_ECHO"})
+        r = await self.client.post("/chat/model", data={"revision": "0", "api_key": "DO_NOT_ECHO"})
         self.assertEqual(r.status_code, 403)
         self.assertNotIn("DO_NOT_ECHO", r.text)
         self.assertEqual(load_chat_settings_row(self.conn), before)
-        page = await self.client.get("/chat?api_key=DO_NOT_ECHO")
+        csrf_audit = self.conn.execute(
+            "SELECT target, change_json FROM audit_log WHERE action = 'csrf.rejected' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertIsNotNone(csrf_audit)
+        self.assertEqual(csrf_audit["target"], "/chat/model")
+        self.assertEqual(json.loads(csrf_audit["change_json"]), {"method": "POST", "path": "/chat/model"})
+        page = await self.client.get("/chat/model?api_key=DO_NOT_ECHO")
         self.assertEqual(page.status_code, 200)
         self.assertEqual(page.headers["cache-control"], "no-store")
         self.assertIn('name="api_key" type="password"', page.text)
@@ -128,6 +173,7 @@ class TestChatPanel(_ChatPanelFixture):
         secret = "fixture-only-provider-secret"
         r = await self.save_provider(api_key=secret)
         self.assertEqual(r.status_code, 303, r.text)
+        self.assertEqual(r.headers["location"], "/chat/model?notice=chat-saved")
         self.provider.probe.assert_awaited_once_with("https://provider.example/v1", "fixture-model", Secret(secret))
         row = load_chat_settings_row(self.conn)
         self.assertEqual(row.revision, 1)
@@ -138,7 +184,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertNotIn(self.key_file.read_text(), dump)
         audit = self.conn.execute("SELECT change_json FROM audit_log WHERE action='chat.settings.update'").fetchone()[0]
         self.assertNotIn(row.api_key_ciphertext, audit)
-        page = await self.client.get("/chat")
+        page = await self.client.get("/chat/model")
         self.assertIn("configured", page.text)
         self.assertNotIn(secret, page.text)
         self.assertNotIn(row.api_key_ciphertext, page.text)
@@ -150,7 +196,7 @@ class TestChatPanel(_ChatPanelFixture):
             raise ChatProviderError("upstream_status")
         self.provider.probe.side_effect = failed
         r = await self.client.post(
-            "/chat?notice=chat-saved", data=self.form(model="new-model", api_key="PRIVATE_CANDIDATE"),
+            "/chat/model?notice=chat-saved", data=self.form(model="new-model", api_key="PRIVATE_CANDIDATE"),
         )
         self.assertEqual(r.status_code, 400)
         self.assertEqual(re.findall(r'data-toast data-severity="([^"]+)"', r.text), ["error"])
@@ -182,12 +228,16 @@ class TestChatPanel(_ChatPanelFixture):
                 client.cookies.set(session_cookie_name("test", "fixture-session-secret"), token)
                 form = dict(csrf_token=csrf_token("fixture-session-secret", token),
                             revision="0", fallback_reply="zzz", api_key="PRIVATE_CANDIDATE")
-                for method, kwargs in ((client.get, {}), (client.post, {"data": form})):
-                    with self.subTest(method=method.__name__):
-                        response = await method("/chat", **kwargs)
+                for path in ("/chat/behavior", "/chat/model", "/chat/profiles", "/chat/tools", "/chat/privacy"):
+                    with self.subTest(method="get", path=path):
+                        response = await client.get(path)
                         self.assertEqual(response.status_code, 503)
                         self.assertEqual(response.text, "Chat settings unavailable.")
                         self.assertEqual(response.headers["cache-control"], "no-store")
+                response = await client.post("/chat/model", data=form)
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.text, "Chat settings unavailable.")
+                self.assertEqual(response.headers["cache-control"], "no-store")
             self.provider.probe.assert_not_awaited()
         finally:
             old_conn.close()
@@ -205,7 +255,7 @@ class TestChatPanel(_ChatPanelFixture):
                 self.provider.probe.side_effect = probe_error
                 with patch("aibot.panel.app.load_chat_settings_view",
                            side_effect=sqlite3.OperationalError("PRIVATE_DB_DETAIL")):
-                    response = await self.client.post("/chat", data=self.form(**changes))
+                    response = await self.client.post("/chat/model", data=self.form(**changes))
                 self.assertEqual(response.status_code, 503)
                 self.assertEqual(response.text, "Chat settings unavailable.")
                 self.assertEqual(response.headers["cache-control"], "no-store")
@@ -214,7 +264,7 @@ class TestChatPanel(_ChatPanelFixture):
     async def test_missing_chat_row_error_redraw_returns_generic_503(self):
         form = self.form()
         self.conn.execute("DELETE FROM chat_settings")
-        response = await self.client.post("/chat", data=form)
+        response = await self.client.post("/chat/model", data=form)
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.text, "Chat settings unavailable.")
 
@@ -272,9 +322,11 @@ class TestChatPanel(_ChatPanelFixture):
         loop = asyncio.get_running_loop()
         other = connect_panel(self.config.db_path)
         try:
-            for changes in ({"fallback_reply": "busy edit"}, {"action": "disable"}):
-                with self.subTest(changes=changes):
-                    form = self.form(**changes)
+            for label, form in (
+                ("fallback_edit", self.form(fallback_reply="busy edit")),
+                ("disable_checkbox", self.form(include_enabled=False)),
+            ):
+                with self.subTest(case=label):
                     entered = asyncio.Event()
 
                     def trace(statement):
@@ -283,7 +335,7 @@ class TestChatPanel(_ChatPanelFixture):
 
                     other.execute("BEGIN IMMEDIATE")
                     self.conn.set_trace_callback(trace)
-                    pending = asyncio.create_task(self.client.post("/chat", data=form))
+                    pending = asyncio.create_task(self.client.post("/chat/model", data=form))
                     try:
                         await asyncio.wait_for(entered.wait(), 2)
                         self.assertFalse(pending.done(), "chat exhausted the busy timeout before the event loop resumed")
@@ -324,7 +376,11 @@ class TestChatPanel(_ChatPanelFixture):
                     return original(*args, **kwargs)
 
                 with patch.object(panel_app, target, side_effect=delayed):
-                    request = self.client.get("/chat") if form is None else self.client.post("/chat", data=form)
+                    request = (
+                        self.client.get("/chat/model")
+                        if form is None
+                        else self.client.post("/chat/model", data=form)
+                    )
                     pending = asyncio.create_task(request)
                     try:
                         await asyncio.wait_for(entered.wait(), 2)
@@ -345,7 +401,7 @@ class TestChatPanel(_ChatPanelFixture):
                                 ({"base_url": "https://user:pass@provider.example/v1"}, 400),
                                 ({"api_key": "candidate", "clear_key": "on"}, 400)]:
             before = load_chat_settings_row(self.conn)
-            r = await self.client.post("/chat", data=self.form(**changes))
+            r = await self.client.post("/chat/model", data=self.form(**changes))
             self.assertEqual(r.status_code, status, r.text)
             self.assertEqual(load_chat_settings_row(self.conn), before)
         self.provider.probe.assert_not_awaited()
@@ -353,14 +409,14 @@ class TestChatPanel(_ChatPanelFixture):
     async def test_origin_change_requires_replace_or_clear_never_sends_retained_key(self):
         await self.save_provider(api_key="old-fixture-key")
         self.provider.probe.reset_mock()
-        r = await self.client.post("/chat", data=self.form(base_url="https://other.example/v1"))
+        r = await self.client.post("/chat/model", data=self.form(base_url="https://other.example/v1"))
         self.assertEqual(r.status_code, 400)
         self.provider.probe.assert_not_awaited()
-        same_origin = await self.client.post("/chat", data=self.form(base_url="https://provider.example/v2"))
+        same_origin = await self.client.post("/chat/model", data=self.form(base_url="https://provider.example/v2"))
         self.assertEqual(same_origin.status_code, 303)
         self.provider.probe.assert_awaited_once_with("https://provider.example/v2", "fixture-model", Secret("old-fixture-key"))
         self.provider.probe.reset_mock()
-        switched = await self.client.post("/chat", data=self.form(base_url="https://other.example/v1", clear_key="on"))
+        switched = await self.client.post("/chat/model", data=self.form(base_url="https://other.example/v1", clear_key="on"))
         self.assertEqual(switched.status_code, 303)
         self.provider.probe.assert_awaited_once_with("https://other.example/v1", "fixture-model", None)
         self.assertIsNone(load_chat_settings_row(self.conn).api_key_ciphertext)
@@ -368,32 +424,38 @@ class TestChatPanel(_ChatPanelFixture):
     async def test_off_and_fallback_edits_work_without_secret_or_healthy_provider(self):
         seed_features(self.conn, MANIFESTS)
         await self.save_provider(api_key="fixture-key")
+        stored_ciphertext = load_chat_settings_row(self.conn).api_key_ciphertext
         self.key_file.unlink()
         self.provider.probe.reset_mock()
         self.provider.probe.side_effect = ChatProviderError("upstream_status")
-        page = await self.client.get("/chat")
+        page = await self.client.get("/chat/model")
         self.assertIn("unreadable", page.text)
         self.assertIn("Replacing the key requires a readable encryption file. Clearing the key does not.", page.text)
-        edited = await self.client.post("/chat", data=self.form(fallback_reply="offline reply"))
+        edited = await self.client.post("/chat/model", data=self.form(fallback_reply="offline reply"))
         self.assertEqual(edited.status_code, 303)
-        disabled = await self.client.post("/chat", data=self.form(action="disable", model="ignored"))
+        self.assertEqual(edited.headers["location"], "/chat/model?notice=chat-saved")
+        disabled = await self.client.post("/chat/model", data=self.form(include_enabled=False))
         self.assertEqual(disabled.status_code, 303)
-        self.assertFalse(load_chat_settings_row(self.conn).enabled)
+        self.assertEqual(disabled.headers["location"], "/chat/model?notice=chat-saved")
+        after_disable = load_chat_settings_row(self.conn)
+        self.assertFalse(after_disable.enabled)
+        self.assertEqual(after_disable.api_key_ciphertext, stored_ciphertext)
+        self.assertEqual(after_disable.fallback_reply, "offline reply")
         self.provider.probe.assert_not_awaited()
-        enabled = await self.client.post("/chat", data=self.form(enabled="on"))
+        enabled = await self.client.post("/chat/model", data=self.form(enabled="on"))
         self.assertEqual(enabled.status_code, 400)
-        changed = await self.client.post("/chat", data=self.form(model="new-model"))
+        changed = await self.client.post("/chat/model", data=self.form(model="new-model"))
         self.assertEqual(changed.status_code, 400)
         self.provider.probe.assert_not_awaited()
         self.provider.probe.side_effect = None
-        cleared = await self.client.post("/chat", data=self.form(clear_key="on", enabled="on"))
+        cleared = await self.client.post("/chat/model", data=self.form(clear_key="on", enabled="on"))
         self.assertEqual(cleared.status_code, 303)
         self.provider.probe.assert_awaited_once_with("https://provider.example/v1", "fixture-model", None)
 
     async def test_unreadable_ciphertext_can_be_replaced(self):
         await self.save_provider(api_key="old-key")
         self.key_file.write_bytes(Fernet.generate_key())
-        r = await self.client.post("/chat", data=self.form(api_key="replacement-fixture"))
+        r = await self.client.post("/chat/model", data=self.form(api_key="replacement-fixture"))
         self.assertEqual(r.status_code, 303)
         self.assertEqual(load_runtime_chat_settings(self.conn, key_file=self.key_file).api_key,
                          Secret("replacement-fixture"))
@@ -407,7 +469,7 @@ class TestChatPanel(_ChatPanelFixture):
         different_key.write_bytes(Fernet.generate_key())
         for bot_key in (different_key, self.path / "missing.key"):
             with self.subTest(bot_key=bot_key.name):
-                page = await self.client.get("/chat")
+                page = await self.client.get("/chat/model")
                 self.assertIn("configured", page.text)
                 provider = SimpleNamespace(complete=AsyncMock())
                 chat = MentionChat(replace(self.config, chat_key_file=bot_key), self.conn, provider)
@@ -424,7 +486,7 @@ class TestChatPanel(_ChatPanelFixture):
         await self.save_provider()
         self.provider.probe.reset_mock()
         self.provider.probe.side_effect = ChatProviderError("upstream_status")
-        r = await self.client.post("/chat", data=self.form(enabled="", model="changed-model"))
+        r = await self.client.post("/chat/model", data=self.form(include_enabled=False, model="changed-model"))
         self.assertEqual(r.status_code, 303)
         self.assertFalse(load_chat_settings_row(self.conn).enabled)
         self.provider.probe.assert_not_awaited()
@@ -435,8 +497,8 @@ class TestChatPanel(_ChatPanelFixture):
         self.key_file.unlink()
         self.provider.probe.reset_mock()
         self.provider.probe.side_effect = ChatProviderError("deadline")
-        response = await self.client.post("/chat", data=self.form(
-            enabled="", base_url="https://provider.example/v2", model="changed-model"))
+        response = await self.client.post("/chat/model", data=self.form(
+            include_enabled=False, base_url="https://provider.example/v2", model="changed-model"))
         self.assertEqual(response.status_code, 303)
         row = load_chat_settings_row(self.conn)
         self.assertFalse(row.enabled)
@@ -444,7 +506,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertEqual(row.model, "changed-model")
         self.assertEqual(row.api_key_ciphertext, stored)
         self.provider.probe.assert_not_awaited()
-        response = await self.client.post("/chat", data=self.form(model="another-model"))
+        response = await self.client.post("/chat/model", data=self.form(model="another-model"))
         self.assertEqual(response.status_code, 400)
         self.assertEqual(load_chat_settings_row(self.conn), row)
         self.provider.probe.assert_not_awaited()
@@ -453,36 +515,121 @@ class TestChatPanel(_ChatPanelFixture):
         await self.save_provider(api_key="old-key")
         self.conn.execute("UPDATE chat_settings SET base_url='https://other.example/v1'")
         self.provider.probe.reset_mock()
-        page = await self.client.get("/chat")
+        page = await self.client.get("/chat/model")
         self.assertIn("unreadable", page.text)
-        r = await self.client.post("/chat", data=self.form(model="new-model"))
+        r = await self.client.post("/chat/model", data=self.form(model="new-model"))
         self.assertEqual(r.status_code, 400)
         self.provider.probe.assert_not_awaited()
 
     async def test_malformed_tampered_origin_shows_unreadable_and_can_disable_or_clear(self):
+        # 1. Enabled row with stored key and malformed URL: blanking only Base URL disables while retaining key.
         await self.save_provider(api_key="fixture-key")
-        self.conn.execute("UPDATE chat_settings SET base_url='https://[broken'")
+        stored_ciphertext = load_chat_settings_row(self.conn).api_key_ciphertext
+        self.conn.execute("UPDATE chat_settings SET base_url='http://[bad'")
         self.provider.probe.reset_mock()
-        page = await self.client.get("/chat")
+
+        page = await self.client.get("/chat/model")
         self.assertEqual(page.status_code, 200)
-        self.assertIn("unreadable", page.text)
-        disabled = await self.client.post("/chat", data=self.form(action="disable"))
-        self.assertEqual(disabled.status_code, 303)
-        cleared = await self.client.post("/chat", data=self.form(base_url="", model="", clear_key="on"))
-        self.assertEqual(cleared.status_code, 303)
-        self.assertIsNone(load_chat_settings_row(self.conn).api_key_ciphertext)
+        text = " ".join(page.text.split())
+        self.assertIn("unreadable", text)
+        self.assertIn("If the saved base URL is invalid, blank it in the same save.", text)
+        self.assertIn(
+            "If you enter a valid URL in its place, clear or replace the stored key in the same save.",
+            text,
+        )
+
+        before_bad = load_chat_settings_row(self.conn)
+        rejected = await self.client.post("/chat/model", data=self.form(include_enabled=False))
+        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(load_chat_settings_row(self.conn), before_bad)
+        self.provider.probe.assert_not_awaited()
+
+        disabled_blank_url = await self.client.post(
+            "/chat/model", data=self.form(include_enabled=False, base_url=""),
+        )
+        self.assertEqual(disabled_blank_url.status_code, 303)
+        self.assertEqual(disabled_blank_url.headers["location"], "/chat/model?notice=chat-saved")
+        after_blank_url = load_chat_settings_row(self.conn)
+        self.assertFalse(after_blank_url.enabled)
+        self.assertIsNone(after_blank_url.base_url)
+        self.assertEqual(after_blank_url.api_key_ciphertext, stored_ciphertext)
+        self.provider.probe.assert_not_awaited()
+
+        # 2. Fresh enabled fixture: blanking both provider fields and clearing key in one disable save.
+        r_re = await self.save_provider(api_key="fixture-key-2")
+        self.assertEqual(r_re.status_code, 303)
+        self.conn.execute("UPDATE chat_settings SET base_url='http://[bad'")
+        self.provider.probe.reset_mock()
+        cleared_one_save = await self.client.post(
+            "/chat/model",
+            data=self.form(include_enabled=False, base_url="", model="", clear_key="on"),
+        )
+        self.assertEqual(cleared_one_save.status_code, 303)
+        self.assertEqual(cleared_one_save.headers["location"], "/chat/model?notice=chat-saved")
+        after_one_save = load_chat_settings_row(self.conn)
+        self.assertFalse(after_one_save.enabled)
+        self.assertIsNone(after_one_save.base_url)
+        self.assertIsNone(after_one_save.model)
+        self.assertIsNone(after_one_save.api_key_ciphertext)
+        self.provider.probe.assert_not_awaited()
+
+        # 3. Fresh malformed row: substituting a valid URL while retaining key fails (400);
+        # substituting a valid URL and clearing the key succeeds on the on-to-off save without a probe.
+        r_re2 = await self.save_provider(api_key="fixture-key-3")
+        self.assertEqual(r_re2.status_code, 303)
+        self.conn.execute("UPDATE chat_settings SET base_url='http://[bad'")
+        self.provider.probe.reset_mock()
+        before_sub = load_chat_settings_row(self.conn)
+        sub_retain = await self.client.post(
+            "/chat/model",
+            data=self.form(include_enabled=False, base_url="https://provider.example/v1"),
+        )
+        self.assertEqual(sub_retain.status_code, 400)
+        self.assertEqual(load_chat_settings_row(self.conn), before_sub)
+        self.provider.probe.assert_not_awaited()
+
+        sub_clear = await self.client.post(
+            "/chat/model",
+            data=self.form(include_enabled=False, base_url="https://provider.example/v1", clear_key="on"),
+        )
+        self.assertEqual(sub_clear.status_code, 303)
+        self.assertEqual(sub_clear.headers["location"], "/chat/model?notice=chat-saved")
+        after_sub_clear = load_chat_settings_row(self.conn)
+        self.assertFalse(after_sub_clear.enabled)
+        self.assertEqual(after_sub_clear.base_url, "https://provider.example/v1")
+        self.assertIsNone(after_sub_clear.api_key_ciphertext)
+        self.provider.probe.assert_not_awaited()
+
+        # 4. Distinct already-off fixture with malformed URL and stored key: blank both fields and clear key.
+        r_re3 = await self.save_provider(api_key="fixture-key-4")
+        self.assertEqual(r_re3.status_code, 303)
+        r_off = await self.client.post("/chat/model", data=self.form(include_enabled=False))
+        self.assertEqual(r_off.status_code, 303)
+        self.conn.execute("UPDATE chat_settings SET base_url='http://[bad'")
+        self.provider.probe.reset_mock()
+        off_cleared = await self.client.post(
+            "/chat/model",
+            data=self.form(include_enabled=False, base_url="", model="", clear_key="on"),
+        )
+        self.assertEqual(off_cleared.status_code, 303)
+        self.assertEqual(off_cleared.headers["location"], "/chat/model?notice=chat-saved")
+        after_off_cleared = load_chat_settings_row(self.conn)
+        self.assertFalse(after_off_cleared.enabled)
+        self.assertIsNone(after_off_cleared.base_url)
+        self.assertIsNone(after_off_cleared.model)
+        self.assertIsNone(after_off_cleared.api_key_ciphertext)
         self.provider.probe.assert_not_awaited()
 
     async def test_off_clear_with_complete_provider_probes_keyless_and_failure_preserves_key(self):
         await self.save_provider(api_key="fixture-key")
-        disabled = await self.client.post("/chat", data=self.form(action="disable"))
+        disabled = await self.client.post("/chat/model", data=self.form(include_enabled=False))
         self.assertEqual(disabled.status_code, 303)
         before = load_chat_settings_row(self.conn)
         self.key_file.unlink()
         self.provider.probe.reset_mock()
         self.provider.probe.side_effect = ChatProviderError("upstream_status")
 
-        response = await self.client.post("/chat", data=self.form(clear_key="on"))
+        response = await self.client.post("/chat/model", data=self.form(clear_key="on"))
 
         self.assertEqual(response.status_code, 400)
         self.provider.probe.assert_awaited_once_with("https://provider.example/v1", "fixture-model", None)
@@ -490,7 +637,7 @@ class TestChatPanel(_ChatPanelFixture):
 
         self.provider.probe.reset_mock()
         self.provider.probe.side_effect = None
-        response = await self.client.post("/chat", data=self.form(clear_key="on"))
+        response = await self.client.post("/chat/model", data=self.form(clear_key="on"))
         self.assertEqual(response.status_code, 303)
         self.provider.probe.assert_awaited_once_with("https://provider.example/v1", "fixture-model", None)
         after = load_chat_settings_row(self.conn)
@@ -504,12 +651,12 @@ class TestChatPanel(_ChatPanelFixture):
         self.key_file.unlink()
         self.provider.probe.reset_mock()
         self.provider.probe.side_effect = ChatProviderError("upstream_status")
-        disabled = await self.client.post("/chat", data=self.form(action="disable"))
+        disabled = await self.client.post("/chat/model", data=self.form(include_enabled=False))
         self.assertEqual(disabled.status_code, 303)
         before = load_chat_settings_row(self.conn)
 
-        response = await self.client.post("/chat", data=self.form(
-            enabled="", base_url="", model="", clear_key="on"))
+        response = await self.client.post("/chat/model", data=self.form(
+            include_enabled=False, base_url="", model="", clear_key="on"))
 
         self.assertEqual(response.status_code, 303)
         self.provider.probe.assert_not_awaited()
@@ -520,7 +667,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertIsNone(after.model)
         self.assertEqual(after.revision, before.revision + 1)
         self.assertEqual(after.fallback_reply, before.fallback_reply)
-        self.assertIn("none", (await self.client.get("/chat")).text)
+        self.assertIn("none", (await self.client.get("/chat/model")).text)
 
     async def test_isolated_panel_and_bot_share_transport_with_fake_upstream_counter(self):
         from aibot.bot.client import AIBot
@@ -642,7 +789,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.key_file.unlink()
         self.provider.probe.side_effect = ChatProviderError("upstream_status")
 
-        page = await self.client.get("/chat")
+        page = await self.client.get("/chat/profiles")
         self.assertEqual(page.status_code, 200)
         self.assertIn("Default assistant", page.text)
         self.assertIn("Model context size", page.text)
@@ -712,6 +859,7 @@ class TestChatPanel(_ChatPanelFixture):
             },
         )
         self.assertEqual(saved.status_code, 303, saved.text)
+        self.assertEqual(saved.headers["location"], "/chat/profiles?notice=chat-profiles-saved")
         self.provider.probe.assert_not_awaited()
 
         row = load_chat_settings_row(self.conn)
@@ -744,7 +892,7 @@ class TestChatPanel(_ChatPanelFixture):
         )
 
         # Effective selections and subtracted usable-size estimate render accurately on reload.
-        reloaded = await self.client.get("/chat")
+        reloaded = await self.client.get("/chat/profiles")
         self.assertEqual(reloaded.status_code, 200)
         self.assertIn('data-effective-selection="10">Navigator<', reloaded.text)
         self.assertIn('data-effective-selection="20">Stock assistant<', reloaded.text)
@@ -776,7 +924,7 @@ class TestChatPanel(_ChatPanelFixture):
 
         # Duplicate name disambiguation applies uniformly to the seed too (no special seed label).
         dup_assistant_id = self._import_card("Assistant")
-        dup_page = await self.client.get("/chat")
+        dup_page = await self.client.get("/chat/profiles")
         self.assertEqual(dup_page.status_code, 200)
         self.assertIn(f"Assistant (#{seed.id})", dup_page.text)
         self.assertIn(f"Assistant (#{dup_assistant_id})", dup_page.text)
@@ -819,7 +967,7 @@ class TestChatPanel(_ChatPanelFixture):
         finally:
             self.conn.execute("PRAGMA foreign_keys = ON")
 
-        unavail_page = await self.client.get("/chat")
+        unavail_page = await self.client.get("/chat/profiles")
         self.assertEqual(unavail_page.status_code, 200)
         self.assertIn("Stock assistant (selected character unavailable)", unavail_page.text)
         self.assertIn("#7777", unavail_page.text)
@@ -866,7 +1014,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.assertEqual(readded.status_code, 303)
         self.assertIsNone(load_channel_chat_override(self.conn, guild_id="7", channel_id="10"))
         self.assertEqual(load_chat_settings_row(self.conn).revision, rev_before_remove + 2)
-        page = await self.client.get("/chat")
+        page = await self.client.get("/chat/profiles")
         self.assertIn('data-effective-selection="10">Stock assistant<', page.text)
         self.assertIn('data-effective-inherited="10">Inherited<', page.text)
         self.provider.probe.assert_not_awaited()
@@ -936,7 +1084,7 @@ class TestChatPanel(_ChatPanelFixture):
             bot_conn.close()
 
     async def test_recent_channel_context_control_default_save_and_zero_probes(self):
-        page = await self.client.get("/chat")
+        page = await self.client.get("/chat/profiles")
         self.assertEqual(page.status_code, 200)
         text = " ".join(page.text.split())
         self.assertIn("Recent channel context", text)
@@ -962,6 +1110,7 @@ class TestChatPanel(_ChatPanelFixture):
             },
         )
         self.assertEqual(saved.status_code, 303, saved.text)
+        self.assertEqual(saved.headers["location"], "/chat/profiles?notice=chat-profiles-saved")
         self.provider.probe.assert_not_awaited()
 
         row = load_chat_settings_row(self.conn)
@@ -973,7 +1122,7 @@ class TestChatPanel(_ChatPanelFixture):
         assert audit is not None
         self.assertEqual(json.loads(audit["change_json"])["context_messages"], 0)
 
-        reloaded = await self.client.get("/chat")
+        reloaded = await self.client.get("/chat/profiles")
         self.assertEqual(reloaded.status_code, 200)
         context = next(c for c in _parse_chat_page(reloaded.text).controls if c.get("name") == "context_messages")
         self.assertEqual(context["value"], "0")
@@ -1112,7 +1261,7 @@ class TestChatPanel(_ChatPanelFixture):
             self.assertEqual(len(listeners), 1)
             listener = listeners[0]
             with patch("aibot.core.chat_provider.aiohttp.ClientSession.post", fake_upstream):
-                # 3. Enable provider via /chat (1 probe call).
+                # 3. Enable provider via /chat/model (1 probe call).
                 saved = await self.save_provider(api_key="fixture-only-key")
                 self.assertEqual(saved.status_code, 303)
                 self.assertEqual(len(calls), 1)
@@ -1233,13 +1382,13 @@ class TestChatPanel(_ChatPanelFixture):
                 transport=httpx.ASGITransport(app=app2), base_url="http://test"
             ) as client:
                 client.cookies.set(session_cookie_name("test", "fixture-session-secret"), token)
-                before_page = await client.get("/chat")
+                before_page = await client.get("/chat/model")
                 self.assertEqual(before_page.status_code, 200)
                 self.assertIn(">ready<", before_page.text)
                 self.assertIn(">none<", before_page.text)
 
                 saved = await client.post(
-                    "/chat",
+                    "/chat/model",
                     data={
                         "csrf_token": csrf,
                         "revision": "0",
@@ -1256,7 +1405,7 @@ class TestChatPanel(_ChatPanelFixture):
                     "fixture-model",
                     Secret("auto-created-provider-key"),
                 )
-                after_page = await client.get("/chat")
+                after_page = await client.get("/chat/model")
                 self.assertIn(">configured<", after_page.text)
                 self.assertEqual(
                     load_runtime_chat_settings(conn, key_file=key_path).api_key,
@@ -1276,7 +1425,7 @@ class TestChatPanel(_ChatPanelFixture):
                 transport=httpx.ASGITransport(app=app3), base_url="http://test"
             ) as client:
                 client.cookies.set(session_cookie_name("test", "fixture-session-secret"), token)
-                unreadable_page = await client.get("/chat")
+                unreadable_page = await client.get("/chat/model")
                 self.assertEqual(unreadable_page.status_code, 200)
                 self.assertIn(">unreadable<", unreadable_page.text)
                 self.assertIn(">unavailable<", unreadable_page.text)
@@ -1315,12 +1464,12 @@ class TestChatPanel(_ChatPanelFixture):
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
                 client.cookies.set(session_cookie_name("test", "fixture-session-secret"), token)
-                page = await client.get("/chat")
+                page = await client.get("/chat/model")
                 self.assertEqual(page.status_code, 200)
                 self.assertIn(">unavailable<", page.text)
 
                 failed = await client.post(
-                    "/chat",
+                    "/chat/model",
                     data={
                         "csrf_token": csrf,
                         "revision": "0",
@@ -1364,7 +1513,7 @@ class TestChatPanel(_ChatPanelFixture):
         self.app.state.chat_provider = ChatProvider(self.config)
         with patch("aibot.core.chat_provider.aiohttp.ClientSession.post", fake_post):
             opencode_save = await self.client.post(
-                "/chat",
+                "/chat/model",
                 data=self.form(
                     base_url="https://opencode.ai/inference/go/openai/v1",
                     model="deepseek-v4.1-flash",
@@ -1388,7 +1537,7 @@ class TestChatPanel(_ChatPanelFixture):
             self.assertEqual(set(calls[0][1]["json"].keys()), {"model", "messages", "stream", "max_tokens"})
 
             other_save = await self.client.post(
-                "/chat",
+                "/chat/model",
                 data=self.form(
                     base_url="https://provider.example/v1",
                     model="fixture-model",
@@ -1424,7 +1573,7 @@ class TestChatPanel(_ChatPanelFixture):
         finally:
             self.conn.execute("PRAGMA foreign_keys = ON")
 
-        page = await self.client.get("/chat")
+        page = await self.client.get("/chat/profiles")
         self.assertEqual(page.status_code, 200)
         self.assertIn("Stock assistant (selected character unavailable) (#4444)", page.text)
         self.assertIn("Stock assistant (selected character unavailable) (#5555)", page.text)
@@ -1500,7 +1649,7 @@ class TestChatPanel(_ChatPanelFixture):
 
         try:
             with patch("aibot.core.chat_provider.aiohttp.ClientSession.post", fake_upstream):
-                # Enable provider via /chat (1 probe call).
+                # Enable provider via /chat/model (1 probe call).
                 saved = await self.save_provider(api_key="fixture-only-key")
                 self.assertEqual(saved.status_code, 303, saved.text)
                 self.assertEqual(len(calls), 1)
@@ -1809,16 +1958,27 @@ class _ChatPageParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.title = ""
+        self.mobile_title = ""
         self.h1 = []
+        self.has_wrapper = False
         self.forms = []
+        self.settings_forms = []
         self.sections = []
+        self.section_attrs = []
+        self.cards = []
         self.labels_for = set()
         self.controls = []
         self.nav_links = []
+        self.chat_nav_links = []
+        self.banners = []
         self.alerts = []
         self._stack = []
         self._form = None
         self._label_depth = 0
+        self._wrapper_depth = 0
+        self._in_chat_nav = False
+        self._banner = None
+        self._banner_link = None
         self._capture = None
 
     def handle_starttag(self, tag, attrs):
@@ -1826,23 +1986,51 @@ class _ChatPageParser(HTMLParser):
         classes = (attrs.get("class") or "").split()
         if tag not in ("input", "meta", "link", "br"):
             self._stack.append(tag)
+        if tag == "div":
+            if self._wrapper_depth > 0:
+                self._wrapper_depth += 1
+            elif "chat-settings" in classes:
+                self.has_wrapper = True
+                self._wrapper_depth = 1
+        in_wrapper = self._wrapper_depth > 0
+        if in_wrapper and "card" in classes:
+            self.cards.append((tag, attrs))
+        if tag == "nav" and attrs.get("aria-label") == "Chat settings":
+            self._in_chat_nav = True
+        if tag == "p" and "data-chat-feature-state" in attrs:
+            self._banner = {"text": "", "attrs": attrs, "links": []}
+        elif tag == "a" and self._banner is not None:
+            self._banner_link = ["", attrs]
         if tag == "title":
             self._capture = ["title", ""]
+        elif tag == "span" and "mobile-header-title" in classes:
+            self._capture = ["mobile_title", ""]
         elif tag == "h1":
             self._capture = ["h1", ""]
         elif tag == "a" and "nav-link" in classes:
             self._capture = ["nav", "", attrs]
-        elif tag == "div" and "alert" in classes:
+        elif tag == "a" and self._in_chat_nav:
+            self._capture = ["chat_nav", "", attrs]
+        elif tag == "div" and "alert" in classes and "toast" not in classes:
             self._capture = ["alert", "", attrs]
         elif tag == "form":
-            self._form = {"attrs": attrs, "fields": [], "buttons": [], "nested": self._form is not None}
+            self._form = {
+                "attrs": attrs,
+                "fields": [],
+                "buttons": [],
+                "nested": self._form is not None,
+                "in_wrapper": in_wrapper,
+            }
             self.forms.append(self._form)
+            if in_wrapper:
+                self.settings_forms.append(self._form)
         elif tag == "label":
             self._label_depth += 1
             if attrs.get("for"):
                 self.labels_for.add(attrs["for"])
         if attrs.get("data-chat-section"):
             self.sections.append(attrs["data-chat-section"])
+            self.section_attrs.append((attrs["data-chat-section"], attrs))
         if tag in ("input", "textarea", "select"):
             entry = dict(attrs, tag=tag, wrapped=self._label_depth > 0, form=self._form)
             self.controls.append(entry)
@@ -1854,19 +2042,37 @@ class _ChatPageParser(HTMLParser):
     def handle_endtag(self, tag):
         if self._stack and self._stack[-1] == tag:
             self._stack.pop()
+        if tag == "div" and self._wrapper_depth > 0:
+            self._wrapper_depth -= 1
+        if tag == "nav" and self._in_chat_nav:
+            self._in_chat_nav = False
+        if tag == "a" and self._banner_link is not None:
+            self._banner["links"].append((" ".join(self._banner_link[0].split()), self._banner_link[1]))
+            self._banner_link = None
+        if tag == "p" and self._banner is not None:
+            self.banners.append((
+                " ".join(self._banner["text"].split()),
+                self._banner["attrs"],
+                self._banner["links"],
+            ))
+            self._banner = None
         if tag == "form":
             self._form = None
         elif tag == "label":
             self._label_depth -= 1
-        if self._capture and tag in ("title", "h1", "a", "div", "button"):
+        if self._capture and tag in ("title", "span", "h1", "a", "div", "button"):
             kind, text, *rest = self._capture
             text = " ".join(text.split())
             if kind == "title" and tag == "title":
                 self.title = text
+            elif kind == "mobile_title" and tag == "span":
+                self.mobile_title = text
             elif kind == "h1" and tag == "h1":
                 self.h1.append(text)
             elif kind == "nav" and tag == "a":
                 self.nav_links.append((text, rest[0]))
+            elif kind == "chat_nav" and tag == "a":
+                self.chat_nav_links.append((text, rest[0]))
             elif kind == "alert" and tag == "div":
                 self.alerts.append((text, rest[0]))
             elif kind == "button" and tag == "button":
@@ -1876,6 +2082,10 @@ class _ChatPageParser(HTMLParser):
             self._capture = None
 
     def handle_data(self, data):
+        if self._banner is not None:
+            self._banner["text"] += data
+        if self._banner_link is not None:
+            self._banner_link[0] += data
         if self._capture:
             self._capture[1] += data
 
@@ -1888,42 +2098,105 @@ def _parse_chat_page(html):
 
 @unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
 class TestChatPagePresentation(_ChatPanelFixture):
-    """Presentation-only checks for the chat settings page; no schema or transport changes."""
+    """Presentation-only checks for the split chat settings pages."""
 
+    CHAT_PAGES = (
+        ("/chat/behavior", "Discord behavior"),
+        ("/chat/model", "Model replies"),
+        ("/chat/profiles", "Assistants & context"),
+        ("/chat/tools", "Tools"),
+        ("/chat/privacy", "Privacy"),
+    )
+    EXPECTED_CHAT_NAV = (
+        ("/chat/behavior", "Discord behavior"),
+        ("/chat/model", "Model replies"),
+        ("/chat/profiles", "Assistants & context"),
+        ("/chat/tools", "Tools"),
+        ("/chat/privacy", "Privacy"),
+        ("/characters", "Manage characters"),
+    )
     MAIN_FIELDS = ["csrf_token", "revision", "enabled", "fallback_reply", "base_url", "model", "api_key", "clear_key"]
+    BANNER_TEXT = {
+        "off": (
+            "Chat feature is off. Enable Chat on the Features page to handle "
+            "Discord mentions and replies. Settings can still be edited."
+        ),
+        "pending": (
+            "Chat feature change is pending. Check the Features page for the "
+            "applied state. Settings can still be edited."
+        ),
+        "failed": (
+            "Chat feature change failed. Check the Features page for details. "
+            "Settings can still be edited."
+        ),
+    }
 
-    async def page(self):
-        response = await self.client.get("/chat")
+    async def page(self, path="/chat/model"):
+        response = await self.client.get(path)
         self.assertEqual(response.status_code, 200)
         return response, _parse_chat_page(response.text)
 
-    def forms(self, dom):
-        posts = [form for form in dom.forms if form["attrs"].get("action") == "/chat"]
-        self.assertEqual(len(posts), 2)
-        main = next(form for form in posts if "data-chat-form" in form["attrs"])
-        off = next(form for form in posts if "data-chat-off-form" in form["attrs"])
-        return main, off
+    def settings_form(self, dom, expected_action):
+        self.assertEqual(len(dom.settings_forms), 1)
+        form = dom.settings_forms[0]
+        self.assertEqual(form["attrs"].get("action"), expected_action)
+        self.assertEqual(form["attrs"].get("method"), "post")
+        self.assertFalse(form["nested"])
+        return form
 
-    async def test_titles_single_heading_and_navigation_label(self):
-        response, dom = await self.page()
-        self.assertEqual(dom.title, "Chat settings | Bot Admin")
-        self.assertEqual(dom.h1, ["Chat settings"])
-        self.assertIn('<span class="mobile-header-title">Chat settings</span>', response.text)
+    def assert_chat_nav(self, dom, active_path):
         self.assertEqual(
-            [attrs.get("href") for _, attrs in dom.nav_links],
-            ["/", "/features", "/channels", "/audit", "/settings"],
+            [(attrs.get("href"), text) for text, attrs in dom.chat_nav_links],
+            list(self.EXPECTED_CHAT_NAV),
         )
-        self.assertFalse(any(attrs.get("href") == "/chat" for _, attrs in dom.nav_links))
-        self.assertFalse(any(attrs.get("aria-current") == "page" for _, attrs in dom.nav_links))
-        self.assertRegex(
-            response.text,
-            r'<div class="page-header-actions">\s*<a href="/features" class="btn btn-secondary">Features</a>\s*</div>',
-        )
-        self.assertNotIn("arky", response.text.lower())
+        current = [
+            attrs.get("href")
+            for _, attrs in dom.chat_nav_links
+            if attrs.get("aria-current") == "page"
+        ]
+        self.assertEqual(current, [active_path])
+        manage_chars_attrs = dict(
+            (attrs.get("href"), attrs) for _, attrs in dom.chat_nav_links
+        )["/characters"]
+        self.assertNotIn("aria-current", manage_chars_attrs)
 
-    async def test_section_order_groups_status_provider_and_key(self):
-        response, dom = await self.page()
-        self.assertEqual(dom.sections, ["status", "discord-behavior", "behavior", "provider", "key", "save"])
+    async def test_titles_single_heading_and_navigation_matrix(self):
+        for path, title in self.CHAT_PAGES:
+            with self.subTest(path=path):
+                response, dom = await self.page(path)
+                self.assertTrue(dom.has_wrapper)
+                self.assertEqual(dom.title, f"{title} | Bot Admin")
+                self.assertEqual(dom.h1, [title])
+                self.assertEqual(dom.mobile_title, title)
+                self.assertEqual(
+                    [attrs.get("href") for _, attrs in dom.nav_links],
+                    ["/", "/features", "/channels", "/audit", "/settings"],
+                )
+                self.assertFalse(any(attrs.get("href", "").startswith("/chat") for _, attrs in dom.nav_links))
+                self.assertFalse(any(attrs.get("aria-current") == "page" for _, attrs in dom.nav_links))
+                self.assert_chat_nav(dom, path)
+                self.assertRegex(
+                    response.text,
+                    r'<div class="page-header-actions">\s*<a href="/features" class="btn btn-secondary">Features</a>\s*</div>',
+                )
+                self.settings_form(dom, path)
+                self.assertNotIn('data-chat-section="status"', response.text)
+                self.assertNotIn("Reply status", response.text)
+                self.assertNotIn("Turn generated replies off", response.text)
+                self.assertNotIn("data-chat-off-form", response.text)
+                self.assertNotIn("arky", response.text.lower())
+
+    async def test_section_order_controls_and_single_model_card(self):
+        response, dom = await self.page("/chat/model")
+        self.assertEqual(dom.sections, ["behavior", "provider", "key", "save"])
+        self.assertEqual(len(dom.cards), 1)
+        card_tag, card_attrs = dom.cards[0]
+        self.assertEqual(card_tag, "form")
+        self.assertIn("data-chat-form", card_attrs)
+        for name, attrs in dom.section_attrs:
+            with self.subTest(section=name):
+                self.assertNotIn("card", (attrs.get("class") or "").split())
+
         html = response.text
         key_start = html.index('data-chat-section="key"')
         key_end = html.index('data-chat-section="save"')
@@ -1938,13 +2211,30 @@ class TestChatPagePresentation(_ChatPanelFixture):
         self.assertIn('name="enabled"', behavior_html)
         self.assertIn('name="fallback_reply"', behavior_html)
 
-    async def test_form_payload_and_separate_disable_post_are_preserved(self):
-        _, dom = await self.page()
-        main, off = self.forms(dom)
+        expected_controls = {
+            "/chat/behavior": {"reply_trigger_enabled", "ack_reaction_enabled", "ack_emoji", "typing_indicator_enabled"},
+            "/chat/profiles": {"default_character_id", "context_tokens", "context_messages"},
+            "/chat/tools": {
+                "tools_enabled",
+                "tool_turn_timeout_s",
+                "web_search_timeout_s",
+                "tool_output_bytes",
+                "web_search_max_results",
+                "web_search_requests_per_minute",
+            },
+            "/chat/privacy": set(PRIVACY_FIELDS),
+        }
+        for path, names in expected_controls.items():
+            with self.subTest(controls_page=path):
+                _, page_dom = await self.page(path)
+                form = self.settings_form(page_dom, path)
+                present = {field.get("name") for field in form["fields"]}
+                self.assertTrue(names.issubset(present), (path, names - present))
+
+    async def test_model_form_payload_and_primary_save_are_preserved(self):
+        _, dom = await self.page("/chat/model")
+        main = self.settings_form(dom, "/chat/model")
         row = load_chat_settings_row(self.conn)
-        self.assertFalse(main["nested"] or off["nested"])
-        self.assertEqual(main["attrs"].get("method"), "post")
-        self.assertEqual(off["attrs"].get("method"), "post")
         self.assertEqual([field.get("name") for field in main["fields"]], self.MAIN_FIELDS)
         fields = {field["name"]: field for field in main["fields"]}
         self.assertEqual(fields["csrf_token"]["value"], self.csrf)
@@ -1959,64 +2249,106 @@ class TestChatPagePresentation(_ChatPanelFixture):
         self.assertEqual(fields["api_key"]["type"], "password")
         self.assertEqual(fields["api_key"]["autocomplete"], "new-password")
         self.assertNotIn("value", fields["api_key"])
-        self.assertEqual(
-            [(field["name"], field.get("value")) for field in off["fields"]],
-            [("csrf_token", self.csrf), ("revision", str(row.revision)), ("action", "disable")],
-        )
         self.assertNotIn("action", fields)
-
-    async def test_save_is_primary_and_turn_off_is_distinct(self):
-        _, dom = await self.page()
-        main, off = self.forms(dom)
         self.assertEqual(len(main["buttons"]), 1)
         save_text, save_attrs = main["buttons"][0]
         self.assertEqual(save_text, "Save")
         self.assertEqual(save_attrs.get("type"), "submit")
         self.assertIn("btn-primary", save_attrs["class"].split())
-        self.assertEqual(len(off["buttons"]), 1)
-        off_text, off_attrs = off["buttons"][0]
-        self.assertEqual(off_text, "Turn generated replies off")
-        off_classes = off_attrs["class"].split()
-        self.assertIn("chat-off-btn", off_classes)
-        self.assertNotIn("btn-primary", off_classes)
+        self.assertEqual(save_attrs.get("aria-describedby"), "chat-verify-when chat-verify-never")
 
-    async def test_verification_explanation_and_status_copy(self):
+    async def test_verification_explanation_key_statuses_and_checkbox_state(self):
         self._enable_chat_feature()
-        response, _ = await self.page()
+        response, dom = await self.page("/chat/model")
         text = " ".join(response.text.split())
         self.assertIn("When saving contacts the provider", text)
         self.assertIn("sends one fixed test prompt to the provider", text)
         self.assertIn("If verification fails, nothing is saved.", text)
-        self.assertIn("never contact the provider", text)
+        self.assertIn("To turn model replies off, clear <strong>Enable model replies</strong> and select <strong>Save</strong>.", text)
+        self.assertIn("A save that turns model replies off and an edit to only the reply-when-off text never contact the provider.", text)
+        self.assertIn("After a save, the bot discards replies that it started before the change.", text)
         self.assertIn("unless the same save turns model replies off", text)
         self.assertIn("If a key is stored, changing the origin requires", text)
         self.assertIn("still finishes, but the bot discards its reply", text)
+        self.assertNotIn("Turn generated replies off", text)
         self.assertNotIn("stops replies that are still in progress", text)
         self.assertNotIn("posts no reply that it started", text)
         self.assertNotIn("right away", text)
-        self.assertIn("Stops new generated replies.", text)
-        self.assertEqual(text.count("already sending to Discord may still post."), 2)
-        self.assertIn("data-chat-state>off<", text)
+        self.assertEqual(text.count("already sending to Discord may still post."), 1)
+        enabled_cb = next(c for c in dom.controls if c.get("name") == "enabled")
+        self.assertEqual(enabled_cb.get("data-chat-state"), "off")
+        self.assertNotIn("data-chat-saved-state", enabled_cb)
         self.assertIn(">none<", text)
-        await self.save_provider(api_key="fixture-key")
-        text = " ".join((await self.client.get("/chat")).text.split())
-        self.assertIn("data-chat-state>on<", text)
-        self.assertIn(">configured<", text)
-        self.assertNotIn("fixture-key", text)
+        self.assertIn("No key is stored. Requests are sent without an API key.", text)
 
-    async def test_chat_feature_states_status_copy_links_and_editable_forms(self):
-        # 1. Missing feature row is treated as inactive (off).
-        missing_resp, missing_dom = await self.page()
+        await self.save_provider(api_key="fixture-key")
+        resp_on, dom_on = await self.page("/chat/model")
+        text_on = " ".join(resp_on.text.split())
+        enabled_cb_on = next(c for c in dom_on.controls if c.get("name") == "enabled")
+        self.assertEqual(enabled_cb_on.get("data-chat-state"), "on")
+        self.assertNotIn("data-chat-saved-state", enabled_cb_on)
+        self.assertIn(">configured<", text_on)
+        self.assertIn("A key is stored for this provider's origin. Stored keys are never shown.", text_on)
+        self.assertNotIn("fixture-key", text_on)
+
+        self.key_file.unlink()
+        resp_unreadable, _ = await self.page("/chat/model")
+        text_unreadable = " ".join(resp_unreadable.text.split())
+        self.assertIn(">unreadable<", text_unreadable)
+        self.assertIn(
+            "Edits to only the reply-when-off text still work when the saved provider fields are valid.",
+            text_unreadable,
+        )
+        self.assertIn(
+            "To turn model replies off, clear <strong>Enable model replies</strong> and select <strong>Save</strong>.",
+            text_unreadable,
+        )
+        self.assertIn("If the saved base URL is invalid, blank it in the same save.", text_unreadable)
+        self.assertIn(
+            "If you enter a valid URL in its place, clear or replace the stored key in the same save.",
+            text_unreadable,
+        )
+
+        disabled = await self.client.post("/chat/model", data=self.form(include_enabled=False))
+        self.assertEqual(disabled.status_code, 303)
+        _, dom_off = await self.page("/chat/model")
+        enabled_cb_off = next(c for c in dom_off.controls if c.get("name") == "enabled")
+        self.assertEqual(enabled_cb_off.get("data-chat-state"), "off")
+
+    async def test_chat_feature_states_banners_effective_labels_help_copy_and_editable_forms(self):
+        bare_reply_sentence = (
+            "A reply to the bot that contains only its mention gets a request "
+            "for text when Reply to replies is on."
+        )
+
+        def _assert_banner(dom, mode):
+            self.assertEqual(len(dom.banners), 1)
+            banner_text, banner_attrs, banner_links = dom.banners[0]
+            self.assertEqual(banner_attrs.get("data-chat-feature-state"), mode)
+            self.assertEqual(banner_text, self.BANNER_TEXT[mode])
+            self.assertEqual(
+                [(attrs.get("href"), text) for text, attrs in banner_links],
+                [("/features", "Features")],
+            )
+
+        # 1. Missing feature row is treated as inactive (off) across all five pages.
+        for path, _ in self.CHAT_PAGES:
+            with self.subTest(state="missing_row", path=path):
+                resp, dom = await self.page(path)
+                _assert_banner(dom, "off")
+                self.settings_form(dom, path)
+                if path in ("/chat/behavior", "/chat/tools", "/chat/privacy"):
+                    self.assertIn("When Chat is active:", resp.text)
+                    self.assertNotIn(">Effective:", resp.text)
+        missing_resp, missing_dom = await self.page("/chat/model")
         missing_text = " ".join(missing_resp.text.split())
-        self.assertIn("Chat feature is off. Settings can still be edited.", missing_text)
-        self.assertNotIn("Generated replies are", missing_text)
-        self.assertNotIn("data-chat-state", missing_resp.text)
+        enabled_cb = next(c for c in missing_dom.controls if c.get("name") == "enabled")
+        self.assertEqual(enabled_cb.get("data-chat-saved-state"), "off")
+        self.assertNotIn("data-chat-state", enabled_cb)
         self.assertNotIn("Eligible messages get the reply-when-off text", missing_text)
         self.assertNotIn("Eligible messages with text get a generated reply", missing_text)
+        self.assertNotIn(bare_reply_sentence, missing_text)
         self.assertIn("while the Chat feature is active and generated replies are off", missing_text)
-        self.assertIn("When Chat is active:", missing_text)
-        self.assertIn('href="/features"', missing_resp.text)
-        self.forms(missing_dom)
 
         # 2. Seeded confirmed off with chat.enabled=False and chat.enabled=True.
         self._set_chat_feature(desired=False, status="disabled", revision=0, applied_revision=0)
@@ -2025,94 +2357,255 @@ class TestChatPagePresentation(_ChatPanelFixture):
                 if enable_generated:
                     r_save = await self.save_provider()
                     self.assertEqual(r_save.status_code, 303)
-                resp, dom = await self.page()
+                resp, dom = await self.page("/chat/model")
                 text = " ".join(resp.text.split())
-                self.assertIn("Chat feature is off. Settings can still be edited.", text)
-                self.assertNotIn("Generated replies are", text)
-                self.assertNotIn("data-chat-state", resp.text)
+                _assert_banner(dom, "off")
+                cb = next(c for c in dom.controls if c.get("name") == "enabled")
+                self.assertEqual(cb.get("data-chat-saved-state"), "on" if enable_generated else "off")
+                self.assertNotIn("data-chat-state", cb)
                 self.assertNotIn("Eligible messages get the reply-when-off text", text)
                 self.assertNotIn("Eligible messages with text get a generated reply", text)
-                self.assertIn('href="/features"', resp.text)
-                self.assertIn(
-                    f'data-chat-saved-state>{"on" if enable_generated else "off"}<',
-                    resp.text,
-                )
-                self.forms(dom)
+                self.assertNotIn(bare_reply_sentence, text)
+                self.settings_form(dom, "/chat/model")
 
         # Fallback save still succeeds while Chat feature is confirmed off.
-        edited_off = await self.client.post("/chat", data=self.form(fallback_reply="saved while off"))
+        edited_off = await self.client.post("/chat/model", data=self.form(fallback_reply="saved while off"))
         self.assertEqual(edited_off.status_code, 303)
         self.assertEqual(load_chat_settings_row(self.conn).fallback_reply, "saved while off")
 
-        # 3. Applied on: shows live generated-reply status and fallback status.
+        # 3. Applied on: banner absent on all pages, Effective labels shown, moved help copy shown on model page.
         self._enable_chat_feature()
-        on_resp, on_dom = await self.page()
+        for path, _ in self.CHAT_PAGES:
+            with self.subTest(state="applied_on", path=path):
+                resp, dom = await self.page(path)
+                self.assertEqual(dom.banners, [])
+                self.assertNotIn("data-chat-feature-state", resp.text)
+                self.settings_form(dom, path)
+                if path in ("/chat/behavior", "/chat/tools", "/chat/privacy"):
+                    self.assertIn("Effective:", resp.text)
+                    self.assertNotIn("When Chat is active:", resp.text)
+
+        on_resp, on_dom = await self.page("/chat/model")
         on_text = " ".join(on_resp.text.split())
-        self.assertNotIn("Chat feature is off.", on_text)
-        self.assertIn("Generated replies are", on_text)
-        self.assertIn("data-chat-state>on<", on_resp.text)
+        cb_on = next(c for c in on_dom.controls if c.get("name") == "enabled")
+        self.assertEqual(cb_on.get("data-chat-state"), "on")
+        self.assertNotIn("data-chat-saved-state", cb_on)
         self.assertIn("Eligible messages with text get a generated reply.", on_text)
-        self.assertIn('href="/features"', on_resp.text)
-        self.forms(on_dom)
+        self.assertIn(bare_reply_sentence, on_text)
+        self.assertNotIn("Eligible messages get the reply-when-off text below", on_text)
 
-        disabled_gen = await self.client.post("/chat", data=self.form(action="disable"))
+        disabled_gen = await self.client.post("/chat/model", data=self.form(include_enabled=False))
         self.assertEqual(disabled_gen.status_code, 303)
-        fallback_resp, _ = await self.page()
+        fallback_resp, fallback_dom = await self.page("/chat/model")
         fallback_text = " ".join(fallback_resp.text.split())
-        self.assertIn("Generated replies are", fallback_text)
-        self.assertIn("data-chat-state>off<", fallback_resp.text)
-        self.assertIn("Eligible messages get the reply-when-off text below", fallback_text)
+        cb_off = next(c for c in fallback_dom.controls if c.get("name") == "enabled")
+        self.assertEqual(cb_off.get("data-chat-state"), "off")
+        self.assertNotIn("data-chat-saved-state", cb_off)
+        self.assertIn("Eligible messages get the reply-when-off text below without contacting the provider.", fallback_text)
+        self.assertNotIn("Eligible messages with text get a generated reply.", fallback_text)
+        self.assertNotIn(bare_reply_sentence, fallback_text)
 
-        # 4. Pending disable, pending enable, and failed change make no premature silence or live claim.
+        # Re-enable model replies so pending/failed states verify the enabled-help sentences stay hidden when inactive.
+        re_enabled = await self.save_provider()
+        self.assertEqual(re_enabled.status_code, 303)
+
+        # 4. Pending disable, pending enable, and failed change show the exact banner and hide live help copy.
         for label, desired, status, rev, applied_rev, reason, expected in (
             ("pending_disable", False, "pending", 2, 1, None, "pending"),
             ("pending_enable", True, "pending", 3, 2, None, "pending"),
             ("failed_change", True, "failed", 3, 2, "Feature failed to load", "failed"),
         ):
-            with self.subTest(state=label):
-                self._set_chat_feature(
-                    desired=desired,
-                    status=status,
-                    revision=rev,
-                    applied_revision=applied_rev,
-                    reason=reason,
-                )
-                resp, dom = await self.page()
-                text = " ".join(resp.text.split())
-                self.assertIn(f'data-chat-feature-state="{expected}"', resp.text)
-                for other in ("on", "off", "pending", "failed"):
-                    if other != expected:
-                        self.assertNotIn(f'data-chat-feature-state="{other}"', resp.text)
-                self.assertNotIn("Chat feature is off.", text)
-                self.assertNotIn("Generated replies are", text)
-                self.assertNotIn("data-chat-state", resp.text)
-                self.assertNotIn("Eligible messages get the reply-when-off text", text)
-                self.assertNotIn("Eligible messages with text get a generated reply", text)
-                self.assertIn("Features", text)
-                self.assertIn("applied state", text)
-                self.forms(dom)
+            self._set_chat_feature(
+                desired=desired,
+                status=status,
+                revision=rev,
+                applied_revision=applied_rev,
+                reason=reason,
+            )
+            for path, _ in self.CHAT_PAGES:
+                with self.subTest(state=label, path=path):
+                    resp, dom = await self.page(path)
+                    _assert_banner(dom, expected)
+                    self.settings_form(dom, path)
+            model_resp, model_dom = await self.page("/chat/model")
+            model_text = " ".join(model_resp.text.split())
+            cb_inactive = next(c for c in model_dom.controls if c.get("name") == "enabled")
+            self.assertEqual(cb_inactive.get("data-chat-saved-state"), "on")
+            self.assertNotIn("data-chat-state", cb_inactive)
+            self.assertNotIn("Eligible messages get the reply-when-off text", model_text)
+            self.assertNotIn("Eligible messages with text get a generated reply", model_text)
+            self.assertNotIn(bare_reply_sentence, model_text)
 
     async def test_every_visible_control_has_a_label_and_help_targets_exist(self):
-        response, dom = await self.page()
-        visible = [control for control in dom.controls if control.get("type") != "hidden"]
-        self.assertTrue(visible)
-        for control in visible:
-            with self.subTest(name=control.get("name")):
-                self.assertTrue(control["wrapped"] or control.get("id") in dom.labels_for)
-                for target in (control.get("aria-describedby") or "").split():
-                    self.assertIn(f'id="{target}"', response.text)
+        self.conn.execute(
+            "INSERT OR REPLACE INTO bot_status "
+            "(id, started_at, last_beat_at, guild_id, command_count, version, gateway_connected) "
+            "VALUES (1, '2026-12-07T00:00:00+00:00', '2026-12-07T00:00:00+00:00', '7', 0, '1.0', 1)"
+        )
+        self.conn.execute(
+            "INSERT OR REPLACE INTO guild_channels "
+            "(guild_id, channel_id, name, kind, category_id, category_name, updated_at) "
+            "VALUES ('7', '10', 'general', 'text', '1', 'Community', '2026-12-07T00:00:00+00:00')"
+        )
+        self.conn.execute(
+            "INSERT OR IGNORE INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+            "VALUES ('7', '10', '2026-12-07T00:00:00+00:00', 'test')"
+        )
+        for path, _ in self.CHAT_PAGES:
+            with self.subTest(path=path):
+                response, dom = await self.page(path)
+                visible = [control for control in dom.controls if control.get("type") != "hidden"]
+                self.assertTrue(visible)
+                for control in visible:
+                    with self.subTest(path=path, name=control.get("name")):
+                        self.assertTrue(control["wrapped"] or control.get("id") in dom.labels_for)
+                        for target in (control.get("aria-describedby") or "").split():
+                            self.assertIn(f'id="{target}"', response.text)
 
-    async def test_errors_render_as_readable_alert(self):
-        response = await self.client.post("/chat", data=self.form(revision="invalid"))
-        self.assertEqual(response.status_code, 400)
-        dom = _parse_chat_page(response.text)
-        self.assertEqual(len(dom.alerts), 1)
-        (text, attrs), = dom.alerts
-        self.assertIn(f'<template data-toast data-severity="error" data-text="{text}">', response.text)
-        self.assertTrue(text.startswith("Invalid settings."))
-        self.assertEqual(attrs.get("role"), "alert")
-        self.assertIn("alert-error", attrs["class"].split())
-        self.assertEqual(dom.h1, ["Chat settings"])
+    async def test_errors_and_stale_revisions_redraw_each_page(self):
+        # Bump revision once so revision="0" is stale on every page.
+        bump = await self.client.post("/chat/model", data=self.form(fallback_reply="rev-one"))
+        self.assertEqual(bump.status_code, 303)
+        current_rev = str(load_chat_settings_row(self.conn).revision)
+
+        cases = (
+            (
+                "/chat/behavior",
+                "Discord behavior",
+                {
+                    "csrf_token": self.csrf,
+                    "revision": current_rev,
+                    "ack_emoji": "invalid emoji",
+                    "reply_trigger_enabled": "on",
+                    "ack_reaction_enabled": "on",
+                    "typing_indicator_enabled": "on",
+                },
+                {
+                    "csrf_token": self.csrf,
+                    "revision": "0",
+                    "ack_emoji": "👍",
+                    "reply_trigger_enabled": "on",
+                    "ack_reaction_enabled": "on",
+                    "typing_indicator_enabled": "on",
+                },
+                "field_errors",
+                'id="ack_emoji-error"',
+            ),
+            (
+                "/chat/model",
+                "Model replies",
+                self.form(revision="invalid"),
+                self.form(revision="0"),
+                "alert",
+                "Invalid settings. Check the fields. Replace or clear an unreadable key before enabling or changing provider.",
+            ),
+            (
+                "/chat/profiles",
+                "Assistants & context",
+                {
+                    "csrf_token": self.csrf,
+                    "revision": current_rev,
+                    "default_character_id": "",
+                    "context_tokens": "100",
+                    "context_messages": "0",
+                },
+                {
+                    "csrf_token": self.csrf,
+                    "revision": "0",
+                    "default_character_id": "",
+                    "context_tokens": "4096",
+                    "context_messages": "0",
+                },
+                "alert",
+                "Invalid assistant or context settings. Check the selections and try again.",
+            ),
+            (
+                "/chat/tools",
+                "Tools",
+                {
+                    "csrf_token": self.csrf,
+                    "revision": current_rev,
+                    "tool_turn_timeout_s": "99",
+                    "web_search_timeout_s": "4",
+                    "tool_output_bytes": "2048",
+                    "web_search_max_results": "4",
+                    "web_search_requests_per_minute": "12",
+                },
+                {
+                    "csrf_token": self.csrf,
+                    "revision": "0",
+                    "tool_turn_timeout_s": "30",
+                    "web_search_timeout_s": "4",
+                    "tool_output_bytes": "2048",
+                    "web_search_max_results": "4",
+                    "web_search_requests_per_minute": "12",
+                },
+                "alert",
+                "Tool turn timeout must be between 17 and 30 seconds.",
+            ),
+            (
+                "/chat/privacy",
+                "Privacy",
+                {
+                    "csrf_token": self.csrf,
+                    "revision": current_rev,
+                    **dict.fromkeys(PRIVACY_FIELDS, "maybe"),
+                },
+                {
+                    "csrf_token": self.csrf,
+                    "revision": "0",
+                    **dict.fromkeys(PRIVACY_FIELDS, "on"),
+                },
+                "alert",
+                "Choose On or Off for each privacy filter.",
+            ),
+        )
+        for path, title, bad_payload, stale_payload, error_kind, expected_bad in cases:
+            with self.subTest(path=path, kind="invalid"):
+                resp = await self.client.post(path, data=bad_payload)
+                self.assertEqual(resp.status_code, 400)
+                dom = _parse_chat_page(resp.text)
+                self.assertEqual(dom.title, f"{title} | Bot Admin")
+                self.assertEqual(dom.h1, [title])
+                self.assert_chat_nav(dom, path)
+                form = self.settings_form(dom, path)
+                rev_field = next(f for f in form["fields"] if f.get("name") == "revision")
+                self.assertEqual(rev_field["value"], current_rev)
+                if error_kind == "alert":
+                    self.assertEqual(len(dom.alerts), 1)
+                    (alert_text, alert_attrs), = dom.alerts
+                    self.assertEqual(alert_text, expected_bad)
+                    self.assertEqual(alert_attrs.get("role"), "alert")
+                    self.assertIn("alert-error", alert_attrs["class"].split())
+                    self.assertIn(
+                        f'<template data-toast data-severity="error" data-text="{expected_bad}">',
+                        resp.text,
+                    )
+                elif error_kind == "field_errors":
+                    self.assertEqual(dom.alerts, [])
+                    self.assertIn(expected_bad, resp.text)
+                else:
+                    self.fail(f"unexpected error_kind: {error_kind!r}")
+
+            with self.subTest(path=path, kind="stale"):
+                stale = await self.client.post(path, data=stale_payload)
+                self.assertEqual(stale.status_code, 409)
+                dom = _parse_chat_page(stale.text)
+                self.assertEqual(dom.title, f"{title} | Bot Admin")
+                self.assertEqual(dom.h1, [title])
+                self.assert_chat_nav(dom, path)
+                form = self.settings_form(dom, path)
+                rev_field = next(f for f in form["fields"] if f.get("name") == "revision")
+                self.assertEqual(rev_field["value"], current_rev)
+                self.assertEqual(len(dom.alerts), 1)
+                (alert_text, alert_attrs), = dom.alerts
+                self.assertEqual(alert_text, "Settings changed. Reload and try again.")
+                self.assertEqual(alert_attrs.get("role"), "alert")
+                self.assertIn("alert-error", alert_attrs["class"].split())
+                self.assertIn(
+                    '<template data-toast data-severity="error" data-text="Settings changed. Reload and try again.">',
+                    stale.text,
+                )
 
 
 @unittest.skipUnless(HAS_PANEL_DEPS, "chat panel dependencies are not installed")
@@ -2128,10 +2621,10 @@ class TestChatBehaviorPanel(_ChatPanelFixture):
     }
 
     async def rendered_behavior(self):
-        page = await self.client.get("/chat")
+        page = await self.client.get("/chat/behavior")
         self.assertEqual(page.status_code, 200)
         dom = _parse_chat_page(page.text)
-        behavior_forms = [item for item in dom.forms if item["attrs"].get("action") == "/chat/behavior"]
+        behavior_forms = [item for item in dom.settings_forms if item["attrs"].get("action") == "/chat/behavior"]
         self.assertEqual(len(behavior_forms), 1, "Expected one Discord reply behavior form.")
         form = behavior_forms[0]
         self.assertEqual(form["attrs"].get("method"), "post")
@@ -2164,7 +2657,7 @@ class TestChatBehaviorPanel(_ChatPanelFixture):
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         if response.status_code == 303:
-            self.assertEqual(response.headers["location"], "/chat?notice=chat-behavior-saved")
+            self.assertEqual(response.headers["location"], "/chat/behavior?notice=chat-behavior-saved")
         return response
 
     def behavior_audit(self):
@@ -2284,7 +2777,7 @@ class TestChatBehaviorPanel(_ChatPanelFixture):
         ) as anon:
             response = await anon.post("/chat/behavior", data=changed)
             self.assertEqual(response.status_code, 303)
-            self.assertNotEqual(response.headers["location"], "/chat")
+            self.assertEqual(response.headers["location"], "/login")
         response = await self.post_behavior(dict(changed, csrf_token="bad"))
         self.assertEqual(response.status_code, 403)
         self.assertEqual(load_chat_settings_row(self.conn), before)
@@ -2443,14 +2936,15 @@ class TestChatToolsPanel(_ChatPanelFixture):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test", cookies=self.client.cookies,
         ) as client:
-            reply_only = await client.get("/chat")
+            reply_only = await client.get("/chat/privacy")
             self.assertEqual(reply_only.status_code, 200)
             response = await client.post(
                 "/chat/tools",
                 data=self._tools_form(tools_enabled="on", **{"channel_tool:10:web_search": "on"}),
             )
             self.assertEqual(response.status_code, 303)
-            reply_and_search = await client.get("/chat")
+            self.assertEqual(response.headers["location"], "/chat/tools?notice=chat-tools-saved")
+            reply_and_search = await client.get("/chat/privacy")
             self.assertEqual(reply_and_search.status_code, 200)
             for name in ("privacy_prompt_leakage", "privacy_phone", "privacy_street_address"):
                 with self.subTest(name=name):
@@ -2509,7 +3003,7 @@ class TestChatToolsPanel(_ChatPanelFixture):
         # Drop channel 10 from guild_channels while keeping it allowed with its saved tool row.
         self.conn.execute("DELETE FROM guild_channels WHERE guild_id = '7' AND channel_id = '10'")
 
-        page = await self.client.get("/chat")
+        page = await self.client.get("/chat/tools")
         self.assertEqual(page.status_code, 200)
         self.assertIn("Not in catalog", page.text)
         self.assertIn("<code>10</code>", page.text)
@@ -2570,10 +3064,12 @@ class TestChatToolsPanel(_ChatPanelFixture):
                 )
 
         async def _rendered_chat_channel_lists() -> tuple[list[str], list[str]]:
-            page = await self.client.get("/chat")
-            self.assertEqual(page.status_code, 200)
-            profile_ids = re.findall(r'id="channel-override-([^"]+)"', page.text)
-            tool_ids = re.findall(r'<tr data-tool-channel="([^"]+)"', page.text)
+            profiles_page = await self.client.get("/chat/profiles")
+            self.assertEqual(profiles_page.status_code, 200)
+            tools_page = await self.client.get("/chat/tools")
+            self.assertEqual(tools_page.status_code, 200)
+            profile_ids = re.findall(r'id="channel-override-([^"]+)"', profiles_page.text)
+            tool_ids = re.findall(r'<tr data-tool-channel="([^"]+)"', tools_page.text)
             return profile_ids, tool_ids
 
         # Positioned order: uncategorized first, text before voice despite overlapping pos 0,
@@ -2639,7 +3135,7 @@ class TestChatToolsPanel(_ChatPanelFixture):
                     "channel_tool:10:web_search": "on",
                 }
                 r1, r2 = await asyncio.gather(
-                    self.client.post("/chat", data=chat_form),
+                    self.client.post("/chat/model", data=chat_form),
                     client2.post("/chat/tools", data=tools_form),
                 )
                 statuses = sorted((r1.status_code, r2.status_code))
@@ -2767,10 +3263,12 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
         self._enable_chat_feature()
 
     async def rendered_form(self):
-        response = await self.client.get("/chat")
+        response = await self.client.get("/chat/privacy")
         self.assertEqual(response.status_code, 200)
         dom = _parse_chat_page(response.text)
-        form = next(item for item in dom.forms if item["attrs"].get("action") == "/chat/privacy")
+        self.assertEqual(len(dom.settings_forms), 1)
+        form = dom.settings_forms[0]
+        self.assertEqual(form["attrs"].get("action"), "/chat/privacy")
         fields = form["fields"]
         for name in PRIVACY_FIELDS:
             radios = [field for field in fields if field["name"] == name]
@@ -2798,7 +3296,12 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
 
     async def test_radio_roundtrip_noop_and_audit(self):
         html, form = await self.rendered_form()
-        self.assertLess(html.index('action="/chat/tools"'), html.index('action="/chat/privacy"'))
+        dom = _parse_chat_page(html)
+        self.assertEqual(
+            [attrs.get("href") for _, attrs in dom.chat_nav_links],
+            ["/chat/behavior", "/chat/model", "/chat/profiles", "/chat/tools", "/chat/privacy", "/characters"],
+        )
+        self.assertEqual([f["attrs"].get("action") for f in dom.settings_forms], ["/chat/privacy"])
         warning = html.index('id="privacy_host_location-warning"')
         self.assertLess(html.index('name="privacy_host_location" value="off"'), warning)
         self.assertLess(warning, html.index('data-privacy-saved="privacy_host_location"'))
@@ -2886,7 +3389,7 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
             "/chat/privacy", content=urlencode(form), headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         if response.status_code == 303:
-            self.assertEqual(response.headers["location"], "/chat?notice=chat-privacy-saved")
+            self.assertEqual(response.headers["location"], "/chat/privacy?notice=chat-privacy-saved")
         return response.status_code
 
     async def test_auth_csrf_duplicate_unknown_missing_and_malformed(self):
@@ -2897,7 +3400,7 @@ class TestChatPrivacyPanel(_ChatPanelFixture):
         ) as anon:
             response = await anon.post("/chat/privacy", data=form)
             self.assertEqual(response.status_code, 303)
-            self.assertNotEqual(response.headers["location"], "/chat")
+            self.assertEqual(response.headers["location"], "/login")
         self.assertEqual(await self.save_status(dict(form, csrf_token="invalid", privacy_phone="off")), 403)
         missing = dict(form)
         missing.pop("privacy_prompt_leakage")

@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}{{ chat_title }} | {{ bot_name }}{% endblock %}
+{% block page_title %}{{ chat_title }}{% endblock %}
+{% block content %}
+<div class="chat-settings">
+  <div class="page-header">
+    <div class="page-header-text">
+      <h1>{{ chat_title }}</h1>
+    </div>
+    <div class="page-header-actions">
+      <a href="/features" class="btn btn-secondary">Features</a>
+    </div>
+  </div>
+
+  <nav class="chat-nav" aria-label="Chat settings">
+    {% for page in chat_pages %}
+    <a href="{{ page.path }}" class="btn btn-secondary chat-nav-link"{% if chat_path == page.path %} aria-current="page"{% endif %}>{{ page.label }}</a>
+    {% endfor %}
+    <a href="/characters" class="btn btn-secondary chat-nav-link">Manage characters</a>
+  </nav>
+
+  {% if chat_feature.mode == "off" %}
+  <p class="alert alert-info chat-feature-banner" data-chat-feature-state="off">Chat feature is off. Enable Chat on the <a href="/features">Features</a> page to handle Discord mentions and replies. Settings can still be edited.</p>
+  {% elif chat_feature.mode == "pending" %}
+  <p class="alert alert-warn chat-feature-banner" data-chat-feature-state="pending">Chat feature change is pending. Check the <a href="/features">Features</a> page for the applied state. Settings can still be edited.</p>
+  {% elif chat_feature.mode == "failed" %}
+  <p class="alert alert-error chat-feature-banner" data-chat-feature-state="failed">Chat feature change failed. Check the <a href="/features">Features</a> page for details. Settings can still be edited.</p>
+  {% endif %}
+
+  {% if error %}<div class="alert alert-error chat-error" role="alert">{{ error }}</div>{% endif %}
+
+  {% block chat_form %}{% endblock %}
+</div>
+{% endblock %}
