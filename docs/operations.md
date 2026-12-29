@@ -67,11 +67,11 @@ behind or ahead of the packaged migrations.
 ### Channel ordering and migration 019
 
 Four admin panel lists share Discord channel ordering: the **Channels** page
-(`/channels`), **Allowed channel assignments** on `/chat`, **Per-channel tool
-opt-ins** on `/chat`, and the **Discord channel** dropdown when creating a
-reaction-role board (`/reaction-roles/new`). The Reaction roles **unlocks**
-summary remains alphabetical because it comes from the role catalog rather than
-the channel catalog and is scanned by channel name.
+(`/channels`), **Allowed channel assignments** on `/chat/profiles`,
+**Per-channel tool opt-ins** on `/chat/tools`, and the **Discord channel**
+dropdown when creating a reaction-role board (`/reaction-roles/new`). The
+Reaction roles **unlocks** summary remains alphabetical because it comes from
+the role catalog rather than the channel catalog and is scanned by channel name.
 
 Migration `019_channel_positions.sql` adds nullable `position` and
 `category_position` columns to `guild_channels`. The first successful catalog
@@ -123,9 +123,10 @@ on a fresh database. Upgrades insert the missing `chat` row as `disabled` via
 **Release order and enablement.** Run `python -m aibot migrate` from the new
 build against the shared database before opening the new panel, or wait for the
 new bot or standard panel CLI (`python -m aibot run panel`) startup to seed the
-`chat` row. The **Features** page renders cards from database rows, and
-**Features → Chat → Manage chat settings** and **Features → Chat → Manage
-characters** stay editable regardless of toggle state. On deployments that used
+`chat` row. The **Features** page renders cards from database rows, and all
+five Chat links (**Discord behavior**, **Model replies**, **Assistants &
+context**, **Tools**, and **Privacy**) plus **Manage characters** stay available
+and editable regardless of toggle state. On deployments that used
 Chat, enable **Chat** on **Features** after the new bot starts, wait for the
 enabled revision to show `applied`, and verify a response in an allowed channel.
 
@@ -215,10 +216,9 @@ on a separate non-internal `search` bridge network:
   `SEARXNG_SETTINGS_PATH` (outside `/etc/searxng`) and a fresh `SEARXNG_SECRET` is
   generated in memory on every container start without printing or persisting it.
 
-To disable search immediately without restarting containers, turn **Tools →
-Enable chat tools globally** off under **Features → Chat → Manage chat
-settings**. For a full application rollback
-after migration `011_chat_tools.sql`, retain byte-identical
+To disable search immediately without restarting containers, turn **Enable chat
+tools globally** off under **Features → Chat → Tools**. For a full application
+rollback after migration `011_chat_tools.sql`, retain byte-identical
 `aibot/migrations/011_chat_tools.sql` in both rebuilt images; see
 [chat rollback](chat.md#upgrade-and-roll-back-migration-011).
 

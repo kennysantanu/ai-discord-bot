@@ -1507,22 +1507,29 @@ button[aria-disabled="true"],
   border-color: var(--focus);
 }
 
+.chat-settings .chat-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  margin-bottom: var(--space-16);
+}
+
+.chat-settings .chat-nav-link[aria-current="page"],
+.chat-settings .chat-nav-link[aria-current="page"]:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.chat-settings .chat-feature-banner {
+  margin-bottom: var(--space-16);
+  padding: var(--space-8) var(--space-12);
+  line-height: 1.45;
+}
+
 .chat-settings .chat-error {
   font-size: var(--text-body);
   font-weight: 600;
-}
-
-.chat-settings .chat-status {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--space-16) var(--space-24);
-}
-
-.chat-settings .chat-status-body {
-  flex: 1 1 280px;
-  min-width: 0;
 }
 
 .chat-settings .chat-status-line {
@@ -1539,39 +1546,21 @@ button[aria-disabled="true"],
   white-space: normal;
 }
 
-.chat-settings .chat-status-detail {
-  font-size: var(--text-meta);
-}
-
-.chat-settings .chat-off-form {
-  flex: 0 1 240px;
-  min-width: 0;
-  margin: 0;
-}
-
-.chat-settings .chat-off-btn {
-  width: 100%;
-  background: var(--bg-surface);
-  color: var(--danger);
-  border: 2px solid var(--danger);
-}
-
-.chat-settings .chat-off-btn:hover {
-  background: var(--err-bg);
-  color: var(--danger-hover);
-  border-color: var(--danger-hover);
-}
-
-.chat-settings .chat-off-btn:focus-visible {
-  outline-color: var(--danger);
-}
-
-.chat-settings .chat-off-help {
-  font-size: var(--text-label);
-}
-
 .chat-settings .chat-form {
   margin: 0;
+}
+
+.chat-settings .chat-form > .chat-section + .chat-section {
+  margin-top: var(--space-24);
+  padding-top: var(--space-24);
+  border-top: 1px solid var(--divider);
+}
+
+.chat-settings .chat-form > .chat-save {
+  margin-top: var(--space-24);
+  padding: var(--space-16);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-control);
 }
 
 .chat-settings .chat-section .field:last-child {
@@ -1709,10 +1698,6 @@ button[aria-disabled="true"],
   .chat-settings .chat-field-grid {
     grid-template-columns: minmax(0, 1fr);
     gap: var(--space-16);
-  }
-
-  .chat-settings .chat-off-form {
-    flex: 1 1 100%;
   }
 
   .chat-settings .chat-save .btn-primary {

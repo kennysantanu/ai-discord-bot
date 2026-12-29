@@ -63,14 +63,15 @@ Check these behaviors in the test guild:
 1. With the **Chat** feature off on **Features**, send a direct mention in an
    allowed channel. Expect silence and zero upstream calls.
 2. Enable **Chat** on **Features** and wait for the enabled revision to show
-   `applied`, leaving generated replies off under **Features → Chat → Manage
-   chat settings**. Send a bare direct mention. Expect one `zzz` fallback and
+   `applied`, leaving **Enable model replies** clear on **Features → Chat →
+   Model replies**. Send a bare direct mention. Expect one `zzz` fallback and
    zero upstream calls.
 3. Reply to another person's message with the reply ping on. Send a role
    mention, a bot-authored message, and a message in a denied channel. Expect
    silence and zero upstream calls.
-4. Enable model replies through **Features → Chat → Manage chat settings** with
-   **Recent channel context** at `0`. Expect one fixed verification request.
+4. Set **Recent channel context** to `0` on **Features → Chat → Assistants &
+   context**, then enable **Enable model replies** and save on **Features → Chat
+   → Model replies**. Expect one fixed verification request.
    Send a direct mention with text in an allowed channel or thread and verify
    the legacy two-message request with no ambient text, one bounded fake-provider
    reply, and zero pings.
@@ -79,7 +80,8 @@ Check these behaviors in the test guild:
    Expect zero reply from the held provider turn and silence for a fresh mention.
    Re-enable **Chat** on **Features**, wait for `applied`, and verify one
    response without restarting the bot.
-6. Explicitly save **Recent channel context** as `10` (expect zero provider
+6. Explicitly save **Recent channel context** as `10` on **Features → Chat →
+   Assistants & context** (expect zero provider
    probes). Have a second account post a unique plain-text line without
    mentioning the bot. Mention the bot from the first account and inspect the
    upstream request: verify the line appears as a quoted JSON record in the
@@ -115,7 +117,8 @@ Check these behaviors in the test guild:
 12. Remove the encryption file while off and mention the bot. Expect the local
     fallback while the Chat feature is enabled. Verify key replacement and
     clearing in the panel with fixture keys.
-13. Turn on all three **Discord reply behavior** switches. In an allowed thread,
+13. Turn on all three **Discord reply behavior** switches on **Features → Chat →
+    Discord behavior**. In an allowed thread,
     reply to the bot with the reply ping off and text such as `What happens next?`.
     Hold the fake upstream response for more than five seconds. Expect typing in
     the thread through the request, one upstream call, one reply, and one

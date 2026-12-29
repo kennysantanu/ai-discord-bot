@@ -1,0 +1,60 @@
+{% extends "chat_layout.html" %}
+{% block chat_form %}
+  <form method="post" action="/chat/privacy" class="chat-privacy-form" data-chat-privacy-form>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="revision" value="{{ chat.revision }}">
+    <section class="card chat-section" aria-labelledby="chat-privacy-heading" data-chat-privacy>
+      <h2 id="chat-privacy-heading" class="card-heading">Privacy filters</h2>
+      <p class="card-intro muted">These settings apply across all channels when Chat is active. Search filtering requires the Chat feature, generated replies, chat tools, and Web search enabled in the channel, plus a working search connection.</p>
+      {% set filters = [
+        ("privacy_host_location", "Host IP and location", "Protects public IP addresses and prevents searches for your location or the bot host's location."),
+        ("privacy_email", "Email addresses", "Removes email addresses and blocks searches that depend on one."),
+        ("privacy_government_id", "Government IDs", "Protects US Social Security numbers and labeled US passport numbers."),
+        ("privacy_secrets", "Secrets and tokens", "Protects recognized credentials, tokens, and private keys."),
+        ("privacy_crypto_wallet", "Crypto wallet addresses", "Protects recognized Ethereum and Bitcoin wallet addresses."),
+        ("privacy_discord_identity", "Discord IDs and mentions", "Protects Discord identifiers. Replies can display user mentions from the triggering message without notifying anyone."),
+        ("privacy_prompt_leakage", "Prompt leakage", "Protects private instructions in Web search queries, search results, and generated replies."),
+        ("privacy_phone", "Phone numbers", "Removes recognized phone numbers and blocks searches that depend on one."),
+        ("privacy_street_address", "Street addresses", "Blocks searches and directions that depend on a street address. Removes addresses from results and replies when they include a unit, locality, ZIP code, or address label.")
+      ] %}
+      {% set warnings = {
+        "privacy_host_location": "We recommend keeping this guard on. Turning it off lets searches and replies include the bot host's IP address. Search engines can still infer the host's approximate location from its connection.",
+        "privacy_prompt_leakage": "We recommend keeping this guard on. Turning it off can expose private instructions or character configuration."
+      } %}
+      {% for name, label, help in filters %}
+      {% set saved = chat.privacy|attr(name) %}
+      {% set unavailable = name == "privacy_phone" and privacy_phone_unavailable %}
+      {% set effective = saved and chat.enabled and not unavailable %}
+      {% set warning = warnings.get(name) %}
+      {% set is_prompt_leakage = name == "privacy_prompt_leakage" %}
+      {% if unavailable %}
+        {% set effective_state = "unavailable" %}
+      {% elif effective and privacy_search_ready %}
+        {% set effective_state = "replies and search" %}
+      {% elif effective %}
+        {% set effective_state = "replies" %}
+      {% elif is_prompt_leakage and not chat.enabled %}
+        {% set effective_state = "off (generated replies disabled)" %}
+      {% else %}
+        {% set effective_state = "off" %}
+      {% endif %}
+      <fieldset class="field" aria-describedby="{{ name }}-help{% if warning %} {{ name }}-warning{% endif %}">
+        <legend>{{ label }}</legend>
+        <p class="help" id="{{ name }}-help">{{ help }}</p>
+        <label><input type="radio" name="{{ name }}" value="on" required{% if saved %} checked{% endif %}> On</label>
+        <label><input type="radio" name="{{ name }}" value="off" required{% if not saved %} checked{% endif %}> Off</label>
+        {% if warning %}
+        <p class="help chat-privacy-warning" id="{{ name }}-warning">{{ warning }}</p>
+        {% endif %}
+        <div class="chat-status-line">
+          <span class="badge {{ 'badge-ok' if saved else 'badge-disabled' }}" data-privacy-saved="{{ name }}">Saved: {{ "on" if saved else "off" }}</span>
+          <span class="badge {{ 'badge-ok' if effective else 'badge-disabled' }}" data-privacy-effective="{{ name }}">{{ effective_label }}: {{ effective_state }}</span>
+        </div>
+      </fieldset>
+      {% endfor %}
+      <div class="form-actions">
+        <button type="submit" class="btn btn-secondary">Save privacy filters</button>
+      </div>
+    </section>
+  </form>
+{% endblock %}

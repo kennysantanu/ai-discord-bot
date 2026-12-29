@@ -1,15 +1,15 @@
 # Configure chat
 
-Apply the packaged migrations before using **Features → Chat → Manage chat
-settings** in the authenticated panel. Migration 006 adds a singleton row with
+Apply the packaged migrations before using the authenticated Chat pages under
+**Features → Chat** in the panel. Migration 006 adds a singleton row with
 revision `0`, generated replies off, fallback `zzz`, and no provider or API key.
 It leaves Discord credentials alone. Never point a test checkout at a live
 database.
 
 Both the bot startup and the standard panel CLI (`python -m aibot run panel`)
 apply pending migrations and seed features before serving. If you run the panel
-app directly against an unmigrated database, `/healthz` and authenticated `/chat`
-reads and saves return `503` until migrations finish. You can also apply
+app directly against an unmigrated database, `/healthz` and authenticated Chat
+page reads and saves return `503` until migrations finish. You can also apply
 migrations and seed features explicitly with `python -m aibot migrate` before
 starting the services. Follow the backup and rollback steps below before
 upgrading.
@@ -24,8 +24,7 @@ If an encrypted API key is already stored and the default key file is missing,
 the panel does not generate a replacement and shows the key as `unreadable` so
 the existing ciphertext is not silently orphaned.
 
-1. Open **Features → Chat → Manage chat settings** in the panel. The page is
-   titled **Chat settings**.
+1. Open **Features → Chat → Model replies** in the panel.
    Under **Provider**, enter the base URL and model. Under **API key**, enter a
    replacement API key. Use a base path such as `https://provider.example/v1`.
    The bot appends `/chat/completions`. Hostnames must use ASCII. For an
@@ -86,12 +85,13 @@ never auto-created and fails closed.
    Docker before the application starts. The default Compose file needs no extra
    chat secret mount.
 
-A save that changes enabled generated replies to off skips verification and
-retained-key decryption, including same-origin path or model changes. Changing
-the origin with a stored key still requires replacement or explicit clearing. A
-replacement key still needs a readable Fernet file for encryption. **Turn
-generated replies off** changes only the enabled flag and needs neither the
-provider nor the Fernet file.
+A save on **Model replies** that clears **Enable model replies** to turn enabled
+generated replies off skips verification and retained-key decryption, including
+same-origin path or model changes. If the saved **Base URL** is invalid, blank
+it in that same save. If you enter a valid URL in its place, clear or replace
+the stored key in that save. Changing the origin with a stored key still
+requires replacement or explicit clearing. A replacement key still needs a
+readable Fernet file for encryption.
 
 Editing provider settings while generated replies are already off is a different
 operation. A changed complete provider tuple is verified. While generated
@@ -103,12 +103,13 @@ keyless verification request. If that request fails, the stored key and all
 other settings remain unchanged.
 
 To remove a stored key without contacting the provider or requiring a readable
-Fernet file:
+Fernet file on **Model replies**:
 
-1. Select **Turn generated replies off** and confirm that generated replies are off.
-2. Keep **Enable model replies** unchecked. Blank both the base URL and model,
-   select **Clear stored key**, and save.
-3. Confirm that the key status is `none` and generated replies are still off.
+1. If model replies are on, clear **Enable model replies**, blank both **Base
+   URL** and **Model**, select **Clear stored key**, and save in a single save.
+2. If model replies are already off, keep **Enable model replies** clear, blank
+   both **Base URL** and **Model**, select **Clear stored key**, and save.
+3. Confirm that the key status is `none` and generated replies are off.
 
 This procedure removes the active stored ciphertext. It does not revoke the key
 at the provider or remove copies from backups. Restoring a complete provider
@@ -121,16 +122,19 @@ hostname, and effective port. Changing that origin requires a replacement key or
 Clearing explicitly allows keyless requests. An unreadable retained key blocks a
 save that turns replies on or changes the base URL or model. Replace or clear the
 key in that same save. The exception is the same-origin disable transition
-described above: a save that turns enabled generated replies off can change the
-path or model and keep the unreadable key. Saves that change only the
-reply-when-off text, and **Turn generated replies off**, never read the key. The
-status reflects the panel's mount only. If the bot has a missing or different
-Fernet file, the panel can show `configured` while the bot returns the generic
-failure without contacting the provider. Keep both mounts and paths in sync.
+described above: clearing **Enable model replies** and saving can change the
+path or model on the same origin and keep the unreadable key. If the saved
+**Base URL** is invalid, blank it in that same save; if you enter a valid URL in
+its place, clear or replace the stored key in that save. Saves that change only
+the reply-when-off text never read the key when the saved provider fields are
+valid. The status reflects the panel's mount only. If the bot has a missing or
+different Fernet file, the panel can show `configured` while the bot returns the
+generic failure without contacting the provider. Keep both mounts and paths in
+sync.
 
 ## Configure OpenCode Go
 
-To use OpenCode Go from **Chat settings**, set **Base URL** to
+To use OpenCode Go from **Model replies**, set **Base URL** to
 `https://opencode.ai/inference/go/openai/v1`, set **Model** to
 `deepseek-v4.1-flash`, and enter your API key in the **API key** field.
 
@@ -164,12 +168,16 @@ and other forbidden addresses are rejected at connection time. Redirects,
 environment proxies, automatic retries, and cookies are disabled. TLS hostname
 verification stays enabled.
 
-## Turn generated replies off or recover a key
+## Turn model replies off or recover a key
 
-Use **Turn generated replies off** to disable model replies without contacting
-the provider or reading the Fernet file. You can also edit the fallback without
-decrypting a retained key. A missing or invalid encryption file does not block
-application startup or off replies. Operations that need the key fail closed.
+On **Model replies**, clear **Enable model replies** and select **Save** to
+disable model replies without contacting the provider or reading the Fernet
+file. If the saved **Base URL** is invalid, blank it in that same save (or, if
+entering a valid URL in its place, clear or replace the stored key in that
+save). You can also edit the fallback without decrypting a retained key when the
+saved provider fields are valid. A missing or invalid encryption file does not
+block application startup or off replies. Operations that need the key fail
+closed.
 
 By default, `<db directory>/chat.key` and the SQLite database share the data
 volume; back them up together. When using a separate read-only mount via
@@ -287,8 +295,8 @@ never probe the provider or read the encryption key file.
 
 Deletion uses the same confirmation and revision check for every card, including
 the seeded **Assistant**. Direct references (the global default or an explicit
-channel override) block deletion with `409` until cleared on **Chat settings**.
-Inherited channels and threads add no direct references.
+channel override) block deletion with `409` until cleared on **Assistants &
+context**. Inherited channels and threads add no direct references.
 
 A prompt-relevant edit that moves a card away from the factory **Assistant**
 definition (name `Assistant`, blank prompt fields after trimming, no active
@@ -313,14 +321,15 @@ turns, including a chat-off fallback reply.
 
 ## Assistant profiles and context
 
-After migrations 007 through 010, **Chat settings** includes an **Assistant profiles
-and context** form (`POST /chat/profiles`) with four controls:
+After migrations 007 through 010, **Features → Chat → Assistants & context**
+includes the **Assistant profiles and context** form (`POST /chat/profiles`)
+with four controls:
 
 - **Default assistant**: choose **No card selected** (uses the stock prompt) or
   a character card from **Features → Chat → Manage characters**, including the
   seeded **Assistant** card. Cards assigned as the default or as a channel
-  override cannot be deleted until unassigned in **Features → Chat → Manage chat
-  settings**.
+  override cannot be deleted until unassigned on **Features → Chat → Assistants
+  & context**.
 - **Model context size**: an integer from `2048` to `32768` tokens, defaulting
   to `4096`. The help text shows an approximate usable request size estimate
   after subtracting the mandatory fixed system text. Actual capacity varies with
@@ -420,10 +429,11 @@ bot may still answer messages. Once reconcile unloads the Chat cog and marks the
 current revision `disabled`, Chat starts no new message handling and cancels
 active in-flight turns. Reactions or messages already handed to Discord cannot
 be recalled because cancelling the local coroutine cannot undo an HTTP request
-already on the wire. **Turn generated replies off** on **Features → Chat →
-Manage chat settings** disables generated model replies while leaving the local
-fallback available whenever the Chat feature is enabled. Both **Features → Chat
-→ Manage chat settings** and **Features → Chat → Manage characters** remain
+already on the wire. Clearing **Enable model replies** and saving on
+**Features → Chat → Model replies** disables generated model replies while
+leaving the local fallback available whenever the Chat feature is enabled. All
+five Chat settings forms (**Discord behavior**, **Model replies**, **Assistants
+& context**, **Tools**, and **Privacy**) and **Manage characters** remain
 editable while the Chat feature is disabled.
 
 When enabled, the listener accepts human messages in the configured guild and
@@ -447,8 +457,7 @@ when generated replies are on and uses **Reply when off** otherwise. [Discord Me
 
 Migration 016 turns on **Reply to replies**, **Acknowledgement reaction**, and
 **Typing indicator** for fresh and existing installations. Change these
-independently under **Discord reply behavior** on **Features → Chat → Manage
-chat settings**. The bot
+independently under **Features → Chat → Discord behavior**. The bot
 tries one acknowledgement reaction on each accepted message, including messages
 that get a local reply. The default is 👀. Use one Unicode emoji or a custom
 emoji such as `wave:123`. The panel also accepts pasted `<:wave:123>` and
@@ -539,8 +548,8 @@ pre-upgrade database.
 
 ## Chat tools and local web search
 
-After migration `011_chat_tools.sql`, **Chat settings** includes a **Tools** form
-(`POST /chat/tools`) that ships with **Enable chat tools globally** off and **Web
+After migration `011_chat_tools.sql`, **Features → Chat → Tools**
+(`POST /chat/tools`) ships with **Enable chat tools globally** off and **Web
 search** off in every channel (including existing allowed channels).
 
 - **Enablement**: turn on **Enable chat tools globally** and opt in individual
@@ -563,8 +572,8 @@ search** off in every channel (including existing allowed channels).
     process (default `12`), with a process-wide in-flight ceiling of `2`.
 - **Context budget and history room**: reserving context for the tool schema and
   serialized tool result leaves less room for conversation history (and optional
-  character card fields) when tools are offered. Both **Assistant profiles and
-  context** (`POST /chat/profiles`) and **Tools** (`POST /chat/tools`) reject saves
+  character card fields) when tools are offered. Both **Assistants & context**
+  (`POST /chat/profiles`) and **Tools** (`POST /chat/tools`) reject saves
   while tools are enabled if `context_tokens - 1048 - ceil(tool_output_bytes / 2) - 256 < 1024`.
   Saving with tools off keeps the `2,048`-token minimum, and turning tools off is
   always allowed. If a tool-enabled prompt plus its reserve cannot fit within
@@ -607,7 +616,7 @@ search** off in every channel (including existing allowed channels).
 - **Channel removal and uncatalogued channels**: removing a channel on `/channels`
   explicitly clears its tool rows and records a sorted `tools_cleared` array in the
   `channel.remove` audit entry; re-allowing starts with search off. If an allowed
-  channel with saved tool rows drops out of the catalog, `/chat` displays it by ID
+  channel with saved tool rows drops out of the catalog, `/chat/tools` displays it by ID
   as **Not in catalog** so its saved rows can be turned off while rejecting new
   opt-ins.
 
@@ -618,8 +627,8 @@ search** off in every channel (including existing allowed channels).
 2. Start the upgraded bot so it applies migration `011_chat_tools.sql` (additive on
    a v10 database; creates zero opt-ins and leaves tools off globally), then start
    the upgraded panel and `searxng` service.
-3. For a quick operational rollback, turn **Features → Chat → Manage chat
-   settings → Tools → Enable chat tools globally** off in the panel; the
+3. For a quick operational rollback, turn **Features → Chat → Tools → Enable
+   chat tools globally** off in the panel; the
    revision bump blocks subsequent tool-loop dispatches and suppresses stale
    replies while leaving ordinary chat available. Stop `searxng` separately if
    needed.
@@ -634,14 +643,14 @@ search** off in every channel (including existing allowed channels).
 Migration 013 turns on six global filters for existing and new installations.
 They cover host IP and location, email addresses, government IDs, secrets and
 tokens, crypto wallet addresses, and Discord IDs and mentions. To disable a
-filter, open **Features → Chat → Manage chat settings → Privacy filters**,
-select **Off**, and save. The next eligible turn uses the saved settings.
+filter, open **Features → Chat → Privacy**, select **Off** under **Privacy
+filters**, and save. The next eligible turn uses the saved settings.
 
 Migration 014 turns on **Prompt leakage** for existing and new installations.
 It blocks matching Web search queries, drops matching search results, and
 replaces matching generated replies with a fixed message. To disable it, select
 **Off** for **Prompt leakage** under **Privacy filters** on **Features → Chat →
-Manage chat settings** and save.
+Privacy** and save.
 
 Migration 015 turns on **Phone numbers** and **Street addresses** for existing
 and new installations. These filters remove recognized numbers and addresses

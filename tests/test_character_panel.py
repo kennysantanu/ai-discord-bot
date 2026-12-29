@@ -1193,7 +1193,12 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
             follow_redirects=False,
         )
         self.assertEqual(seed_conflict.status_code, 409)
-        self.assertIn("Chat", seed_conflict.text)
+        self.assertIn(
+            "Cannot delete this character card because it is currently referenced by "
+            "channel assignments. Clear its assignments in Assistants &amp; context first.",
+            seed_conflict.text,
+        )
+        self.assertIn('<a href="/chat/profiles">Assistants &amp; context</a>', seed_conflict.text)
         self.assertIsNotNone(get_character_card(self.conn, seed.id))
         self.assertEqual(self._current_revision(), rev_curr)
 
@@ -1316,6 +1321,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                 detail_page = await self.client.get(f"/characters/{target_card.id}")
                 self.assertEqual(detail_page.status_code, 200)
                 self.assertIn("2 assignment(s)", detail_page.text)
+                self.assertIn('<a href="/chat/profiles">Assistants &amp; context</a>', detail_page.text)
 
                 # Attempting to delete returns 409 conflict and preserves the card.
                 curr_rev = self._current_revision()
@@ -1326,6 +1332,12 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(conflict.status_code, 409)
                 self.assertIn("2 assignment(s)", conflict.text)
+                self.assertIn('<a href="/chat/profiles">Assistants &amp; context</a>', conflict.text)
+                self.assertIn(
+                    "Cannot delete this character card because it is currently referenced by "
+                    "channel assignments. Clear its assignments in Assistants &amp; context first.",
+                    conflict.text,
+                )
                 self.assertIsNotNone(get_character_card(self.conn, target_card.id))
 
                 # Unassign global + channel override -> count drops to 0 and delete succeeds.
@@ -1848,6 +1860,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                     follow_redirects=False,
                 )
                 self.assertEqual(assign.status_code, 303, assign.text)
+                self.assertEqual(assign.headers["location"], "/chat/profiles?notice=chat-profiles-saved")
 
                 # Open detail editor, verify editor and delete forms are both present.
                 detail_before = await self.client.get(f"/characters/{card_id}")
@@ -1883,7 +1896,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(new_name, detail_after.text)
                 self.assertIn("1 assignment(s)", detail_after.text)
 
-                # Blocked delete while assigned -> 409 directing admin to Chat.
+                # Blocked delete while assigned -> 409 directing admin to Assistants & context.
                 blocked_rev = self._current_revision()
                 blocked = await self.client.post(
                     f"/characters/{card_id}/delete",
@@ -1891,10 +1904,15 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                     follow_redirects=False,
                 )
                 self.assertEqual(blocked.status_code, 409)
-                self.assertIn("Chat", blocked.text)
+                self.assertIn(
+                    "Cannot delete this character card because it is currently referenced by "
+                    "channel assignments. Clear its assignments in Assistants &amp; context first.",
+                    blocked.text,
+                )
+                self.assertIn('<a href="/chat/profiles">Assistants &amp; context</a>', blocked.text)
                 self.assertIsNotNone(get_character_card(self.conn, card_id))
 
-                # Clear assignment in Chat -> delete succeeds with 303.
+                # Clear assignment in Assistants & context -> delete succeeds with 303.
                 clear_resp = await self.client.post(
                     "/chat/profiles",
                     data={
@@ -1909,6 +1927,7 @@ class TestCharacterPanel(unittest.IsolatedAsyncioTestCase):
                     follow_redirects=False,
                 )
                 self.assertEqual(clear_resp.status_code, 303, clear_resp.text)
+                self.assertEqual(clear_resp.headers["location"], "/chat/profiles?notice=chat-profiles-saved")
 
                 del_rev = self._current_revision()
                 deleted = await self.client.post(

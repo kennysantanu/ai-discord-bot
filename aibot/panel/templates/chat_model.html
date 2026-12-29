@@ -1,0 +1,86 @@
+{% extends "chat_layout.html" %}
+{% block chat_form %}
+{% set key_status = chat.key_status.value %}
+  <form method="post" action="/chat/model" autocomplete="off" class="card chat-form" data-chat-form>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="revision" value="{{ chat.revision }}">
+
+    <section class="chat-section" aria-labelledby="chat-behavior-heading" data-chat-section="behavior">
+      <h2 id="chat-behavior-heading" class="card-heading">Reply behavior</h2>
+      <div class="field">
+        <label class="chat-check">
+          <input type="checkbox" name="enabled" aria-describedby="enabled-help"{% if chat.enabled %} checked{% endif %}{% if chat_feature.active %} data-chat-state="{{ 'on' if chat.enabled else 'off' }}"{% else %} data-chat-saved-state="{{ 'on' if chat.enabled else 'off' }}"{% endif %}>
+          <span>Enable model replies</span>
+        </label>
+        <p id="enabled-help" class="help">Requires a base URL and model. Turning this on verifies the provider before saving.{% if chat_feature.active %}{% if chat.enabled %} Eligible messages with text get a generated reply. A reply to the bot that contains only its mention gets a request for text when Reply to replies is on.{% else %} Eligible messages get the reply-when-off text below without contacting the provider.{% endif %}{% endif %}</p>
+      </div>
+      <div class="field">
+        <label for="fallback_reply">Reply when off</label>
+        <textarea id="fallback_reply" name="fallback_reply" maxlength="2000" required aria-describedby="fallback-help">{{ chat.fallback_reply }}</textarea>
+        <p id="fallback-help" class="help">Sent to eligible messages while the Chat feature is active and generated replies are off. Up to 2,000 characters.</p>
+      </div>
+    </section>
+
+    <section class="chat-section" aria-labelledby="chat-provider-heading" data-chat-section="provider">
+      <h2 id="chat-provider-heading" class="card-heading">Provider</h2>
+      <p class="card-intro muted">Any Chat Completions-compatible endpoint.</p>
+      <div class="chat-field-grid">
+        <div class="field">
+          <label for="base_url">Base URL</label>
+          <input id="base_url" name="base_url" type="url" maxlength="2048" value="{{ chat.base_url or '' }}" placeholder="https://provider.example/v1" aria-describedby="base-url-help" spellcheck="false">
+          <p id="base-url-help" class="help">Base path only. <code>/chat/completions</code> is appended. Hostnames must use ASCII.</p>
+        </div>
+        <div class="field">
+          <label for="model">Model</label>
+          <input id="model" name="model" type="text" maxlength="256" value="{{ chat.model or '' }}" spellcheck="false">
+        </div>
+      </div>
+    </section>
+
+    <section class="chat-section" aria-labelledby="chat-key-heading" data-chat-section="key">
+      <h2 id="chat-key-heading" class="card-heading">API key</h2>
+      <dl class="chat-key-status" data-chat-key-status>
+        <div class="chat-key-status-item">
+          <dt>Stored key</dt>
+          <dd><span class="badge {{ {'configured': 'badge-ok', 'unreadable': 'badge-failed'}.get(key_status, 'badge-disabled') }}">{{ key_status }}</span></dd>
+        </div>
+        <div class="chat-key-status-item">
+          <dt>Encryption file</dt>
+          <dd><span class="badge {{ 'badge-ok' if chat.key_file_ready else 'badge-warn' }}">{{ "ready" if chat.key_file_ready else "unavailable" }}</span></dd>
+        </div>
+      </dl>
+      <p class="help chat-key-status-detail">
+        {% if key_status == "configured" %}
+        A key is stored for this provider's origin. Stored keys are never shown.
+        {% elif key_status == "unreadable" %}
+        The stored key cannot be read with this panel's encryption file. To turn model replies on or change the base URL or model, replace or clear the key in the same save. Replacing the key requires a readable encryption file. Clearing the key does not. Exception: a save that turns model replies off can change the base URL path or model on the same origin and keep this key. Edits to only the reply-when-off text still work when the saved provider fields are valid. To turn model replies off, clear <strong>Enable model replies</strong> and select <strong>Save</strong>. If the saved base URL is invalid, blank it in the same save. If you enter a valid URL in its place, clear or replace the stored key in the same save.
+        {% else %}
+        No key is stored. Requests are sent without an API key.
+        {% endif %}
+      </p>
+      <div class="field">
+        <label for="api_key">Replacement API key</label>
+        <input id="api_key" name="api_key" type="password" maxlength="4096" autocomplete="new-password" aria-describedby="api-key-help" spellcheck="false">
+        <p id="api-key-help" class="help">Leave blank to keep the stored key while the origin stays the same. The origin is the scheme, host, and port. If a key is stored, changing the origin requires a replacement key or clearing the stored key.</p>
+      </div>
+      <div class="field">
+        <label class="chat-check">
+          <input type="checkbox" name="clear_key" aria-describedby="clear-key-help">
+          <span>Clear stored key and use keyless requests</span>
+        </label>
+        <p id="clear-key-help" class="help">Removes the stored key from this panel. It does not revoke the key at the provider.</p>
+      </div>
+    </section>
+
+    <div class="chat-save" data-chat-section="save">
+      <div class="chat-verify-note" data-chat-verify-note>
+        <h2 class="chat-verify-heading">When saving contacts the provider</h2>
+        <p id="chat-verify-when">Save sends one fixed test prompt to the provider before storing anything when you turn model replies on. Save also sends the test prompt when you change the base URL, model, or key while both the base URL and model are set, unless the same save turns model replies off. If verification fails, nothing is saved.</p>
+        <p id="chat-verify-never">To turn model replies off, clear <strong>Enable model replies</strong> and select <strong>Save</strong>. A save that turns model replies off and an edit to only the reply-when-off text never contact the provider. After a save, the bot discards replies that it started before the change. A provider request that is already running still finishes, but the bot discards its reply. A reply that the bot is already sending to Discord may still post.</p>
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary" aria-describedby="chat-verify-when chat-verify-never">Save</button>
+      </div>
+    </div>
+  </form>
+{% endblock %}
