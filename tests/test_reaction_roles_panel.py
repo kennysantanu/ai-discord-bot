@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 import subprocess
 import sys
@@ -564,6 +565,162 @@ class TestReactionRolesPanel(unittest.IsolatedAsyncioTestCase):
             self.assertIn("The tracked Discord message was deleted.", r.text)
             self.assertIn("/reaction-roles/new", r.text)
             self.assertIn("Delete board", r.text)
+
+    async def test_board_channel_dropdown_ordering(self) -> None:
+        class _BoardChannelSelectParser(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self._in_select = False
+                self.values: list[str] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                attr_map = dict(attrs)
+                if tag == "select" and attr_map.get("id") == "board-channel_id":
+                    self._in_select = True
+                elif self._in_select and tag == "option":
+                    val = attr_map.get("value")
+                    if val:
+                        self.values.append(val)
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag == "select" and self._in_select:
+                    self._in_select = False
+
+        # Foreign-guild channel must never appear in this guild's dropdown.
+        sync_guild_channels(
+            self.conn,
+            "9999",
+            [
+                ChannelRecord(
+                    channel_id="9991",
+                    name="foreign-news",
+                    kind="announcement",
+                    position=0,
+                )
+            ],
+            now=self.now.isoformat(),
+        )
+
+        # 1. Legacy all-NULL ordering across same-named categories merges them by channel name/ID.
+        sync_guild_channels(
+            self.conn,
+            self.guild_id,
+            [
+                ChannelRecord(
+                    channel_id="2010",
+                    name="zebra-text",
+                    kind="text",
+                    category_id="100",
+                    category_name="Community",
+                ),
+                ChannelRecord(
+                    channel_id="2011",
+                    name="alpha-news",
+                    kind="announcement",
+                    category_id="200",
+                    category_name="Community",
+                ),
+                ChannelRecord(
+                    channel_id="2012",
+                    name="info-text",
+                    kind="text",
+                    category_id="300",
+                    category_name="Info",
+                ),
+                ChannelRecord(
+                    channel_id="2013",
+                    name="aardvark-uncat",
+                    kind="text",
+                ),
+                ChannelRecord(
+                    channel_id="2014",
+                    name="a-voice",
+                    kind="voice",
+                    category_id="100",
+                    category_name="Community",
+                ),
+            ],
+            now=self.now.isoformat(),
+        )
+
+        async def _dropdown_option_values() -> list[str]:
+            async with self._client() as client:
+                resp = await client.get("/reaction-roles/new")
+            self.assertEqual(resp.status_code, 200)
+            parser = _BoardChannelSelectParser()
+            parser.feed(resp.text)
+            return parser.values
+
+        legacy_values = await _dropdown_option_values()
+        self.assertEqual(legacy_values, ["2011", "2010", "2012", "2013"])
+        self.assertNotIn("2014", legacy_values)
+        self.assertNotIn("9991", legacy_values)
+
+        # 2. Positioned ordering: uncategorized first, category_position order,
+        # numeric ID tie-break (9 before 10), text/announcement present, voice/foreign absent.
+        sync_guild_channels(
+            self.conn,
+            self.guild_id,
+            [
+                ChannelRecord(
+                    channel_id="2012",
+                    name="info-text",
+                    kind="text",
+                    category_id="300",
+                    category_name="Info",
+                    position=0,
+                    category_position=2,
+                ),
+                ChannelRecord(
+                    channel_id="2010",
+                    name="zebra-text",
+                    kind="text",
+                    category_id="100",
+                    category_name="Community",
+                    position=0,
+                    category_position=1,
+                ),
+                ChannelRecord(
+                    channel_id="10",
+                    name="alpha-tie",
+                    kind="announcement",
+                    category_id="200",
+                    category_name="Community",
+                    position=0,
+                    category_position=0,
+                ),
+                ChannelRecord(
+                    channel_id="9",
+                    name="zeta-tie",
+                    kind="text",
+                    category_id="200",
+                    category_name="Community",
+                    position=0,
+                    category_position=0,
+                ),
+                ChannelRecord(
+                    channel_id="2013",
+                    name="aardvark-uncat",
+                    kind="text",
+                    position=0,
+                ),
+                ChannelRecord(
+                    channel_id="2014",
+                    name="a-voice",
+                    kind="voice",
+                    category_id="200",
+                    category_name="Community",
+                    position=0,
+                    category_position=0,
+                ),
+            ],
+            now=self.now.isoformat(),
+        )
+
+        positioned_values = await _dropdown_option_values()
+        self.assertEqual(positioned_values, ["2013", "9", "10", "2010", "2012"])
+        self.assertNotIn("2014", positioned_values)
+        self.assertNotIn("9991", positioned_values)
 
     def test_panel_reaction_roles_module_never_imports_discord(self) -> None:
         proc = subprocess.run(

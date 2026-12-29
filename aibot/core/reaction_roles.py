@@ -10,6 +10,7 @@ import re
 import sqlite3
 from typing import Any
 
+from aibot.core.channels import CHANNEL_ORDER_BY_SQL, CHANNEL_ORDER_CTE_SQL
 from aibot.core.chat_emoji import normalize_ack_emoji
 from aibot.core.db import transaction
 
@@ -922,14 +923,13 @@ def list_board_channels(conn: sqlite3.Connection, guild_id: int | str) -> list[d
     if norm_guild is None:
         return []
     rows = conn.execute(
-        "SELECT channel_id, name, kind, category_id, category_name "
-        "FROM guild_channels "
-        "WHERE guild_id = ? AND kind IN ('text', 'announcement') "
-        "ORDER BY "
-        "CASE WHEN category_name IS NULL THEN 1 ELSE 0 END, "
-        "LOWER(COALESCE(category_name, '')), "
-        "LOWER(name), channel_id",
-        (norm_guild,),
+        f"{CHANNEL_ORDER_CTE_SQL} "
+        "SELECT gc.channel_id, gc.name, gc.kind, gc.category_id, gc.category_name "
+        "FROM guild_channels gc "
+        "CROSS JOIN channel_order_state AS s "
+        "WHERE gc.guild_id = :guild_id AND gc.kind IN ('text', 'announcement') "
+        f"{CHANNEL_ORDER_BY_SQL}",
+        {"guild_id": norm_guild, "legacy_board": 1},
     ).fetchall()
     return [
         {

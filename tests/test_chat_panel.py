@@ -2536,6 +2536,81 @@ class TestChatToolsPanel(_ChatPanelFixture):
             0,
         )
 
+    async def test_chat_profiles_and_tools_channel_ordering(self) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO bot_status "
+            "(id, started_at, last_beat_at, guild_id, command_count, version, gateway_connected) "
+            "VALUES (1, '2026-12-08T00:00:00+00:00', '2026-12-08T00:00:00+00:00', '7', 0, '0.1', 1)"
+        )
+        rows = [
+            # (channel_id, name, kind, category_id, category_name, position, category_position, allowed)
+            ("202", "a-late", "text", "40", "Alpha Late", 0, 1, True),
+            ("402", "a-dup-90", "text", "90", "Dup Cat", 0, None, True),
+            ("200", "a-voice-zero", "voice", "50", "Mixed", 0, 0, True),
+            ("10", "alpha-tie", "text", "50", "Mixed", 0, 0, True),
+            ("9", "zeta-tie", "text", "50", "Mixed", 0, 0, True),
+            ("201", "b-text-one", "text", "50", "Mixed", 1, 0, True),
+            ("401", "z-dup-100", "text", "100", "Dup Cat", 0, None, True),
+            ("300", "z-uncat", "text", None, None, 0, None, True),
+            ("999", "not-allowlisted", "text", "50", "Mixed", 0, None, False),
+        ]
+        for cid, name, kind, cat_id, cat_name, pos, cat_pos, allowed in rows:
+            self.conn.execute(
+                "INSERT INTO guild_channels "
+                "(guild_id, channel_id, name, kind, category_id, category_name, "
+                "position, category_position, updated_at) "
+                "VALUES ('7', ?, ?, ?, ?, ?, ?, ?, '2026-12-08T00:00:00+00:00')",
+                (cid, name, kind, cat_id, cat_name, pos, cat_pos),
+            )
+            if allowed:
+                self.conn.execute(
+                    "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                    "VALUES ('7', ?, '2026-12-08T00:00:00+00:00', 'panel')",
+                    (cid,),
+                )
+
+        async def _rendered_chat_channel_lists() -> tuple[list[str], list[str]]:
+            page = await self.client.get("/chat")
+            self.assertEqual(page.status_code, 200)
+            profile_ids = re.findall(r'id="channel-override-([^"]+)"', page.text)
+            tool_ids = re.findall(r'<tr data-tool-channel="([^"]+)"', page.text)
+            return profile_ids, tool_ids
+
+        # Positioned order: uncategorized first, text before voice despite overlapping pos 0,
+        # numeric ID tie-break (9 before 10), same-named NULL-position categories by category ID,
+        # and non-allowlisted 999 absent.
+        expected_positioned = ["300", "9", "10", "201", "200", "202", "401", "402"]
+        profile_ids, tool_ids = await _rendered_chat_channel_lists()
+        self.assertEqual(profile_ids, expected_positioned)
+        self.assertEqual(tool_ids, expected_positioned)
+        self.assertNotIn("999", profile_ids)
+        self.assertNotIn("999", tool_ids)
+
+        # Clear positions on all allowlisted rows while leaving only non-allowlisted 999 with
+        # channel position set (category_position NULL): both lists remain in Discord ordering
+        # mode (uncategorized first, text before voice).
+        self.conn.execute(
+            "UPDATE guild_channels SET position = NULL, category_position = NULL "
+            "WHERE guild_id = '7' AND channel_id != '999'"
+        )
+        expected_partial_discord_mode = ["300", "202", "401", "402", "10", "201", "9", "200"]
+        profile_ids, tool_ids = await _rendered_chat_channel_lists()
+        self.assertEqual(profile_ids, expected_partial_discord_mode)
+        self.assertEqual(tool_ids, expected_partial_discord_mode)
+        self.assertNotIn("999", profile_ids)
+        self.assertNotIn("999", tool_ids)
+
+        # Clear the last positioned row too: both lists revert to legacy alphabetical order
+        # with same-named categories still grouped by category ID (401 before 402).
+        self.conn.execute(
+            "UPDATE guild_channels SET position = NULL, category_position = NULL "
+            "WHERE guild_id = '7' AND channel_id = '999'"
+        )
+        expected_legacy = ["202", "401", "402", "200", "10", "201", "9", "300"]
+        profile_ids, tool_ids = await _rendered_chat_channel_lists()
+        self.assertEqual(profile_ids, expected_legacy)
+        self.assertEqual(tool_ids, expected_legacy)
+
     async def test_concurrent_chat_and_chat_tools_same_revision_one_wins_one_409(self) -> None:
         self._seed_guild_and_channels((("10", "general"),))
         other_conn = connect_panel(self.config.db_path)

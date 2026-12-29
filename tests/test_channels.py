@@ -53,10 +53,18 @@ class _FakeFollowup:
 
 
 class _FakeCategory:
-    def __init__(self, cat_id: int, name: str, *, viewable: bool = True) -> None:
+    def __init__(
+        self,
+        cat_id: int,
+        name: str,
+        *,
+        viewable: bool = True,
+        position: int | None = None,
+    ) -> None:
         self.id = cat_id
         self.name = name
         self.type = "category"
+        self.position = position
         self._viewable = viewable
 
     def permissions_for(self, _member: Any) -> SimpleNamespace:
@@ -72,11 +80,13 @@ class _FakeGuildChannel:
         *,
         category: _FakeCategory | None = None,
         viewable: bool = True,
+        position: int | None = None,
     ) -> None:
         self.id = channel_id
         self.name = name
         self.type = kind
         self.category = category
+        self.position = position
         self._viewable = viewable
 
     def permissions_for(self, _member: Any) -> SimpleNamespace:
@@ -305,15 +315,15 @@ class TestBotChannelEnforcementAndCatalog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied_thread.followup.calls, [])
 
     async def test_catalog_publish_writes_only_changes(self) -> None:
-        cat_general = _FakeCategory(10, "General", viewable=True)
-        cat_hidden = _FakeCategory(20, "Staff", viewable=False)
-        ch_text = _FakeGuildChannel(101, "general", "text", category=cat_general)
-        ch_news = _FakeGuildChannel(102, "announcements", "news", category=cat_general)
-        ch_voice = _FakeGuildChannel(103, "voice-chat", "voice", category=cat_general)
-        ch_stage = _FakeGuildChannel(104, "town-hall", "stage_voice", category=None)
-        ch_forum = _FakeGuildChannel(105, "help-forum", "forum", category=cat_hidden)
-        ch_hidden = _FakeGuildChannel(106, "mod-only", "text", category=cat_hidden, viewable=False)
-        ch_cat = _FakeCategory(10, "General", viewable=True)
+        cat_general = _FakeCategory(10, "General", viewable=True, position=0)
+        cat_hidden = _FakeCategory(20, "Staff", viewable=False, position=4)
+        ch_text = _FakeGuildChannel(101, "general", "text", category=cat_general, position=0)
+        ch_news = _FakeGuildChannel(102, "announcements", "news", category=cat_general, position=1)
+        ch_voice = _FakeGuildChannel(103, "voice-chat", "voice", category=cat_general, position=None)
+        ch_stage = _FakeGuildChannel(104, "town-hall", "stage_voice", category=None, position=2)
+        ch_forum = _FakeGuildChannel(105, "help-forum", "forum", category=cat_hidden, position=0)
+        ch_hidden = _FakeGuildChannel(106, "mod-only", "text", category=cat_hidden, viewable=False, position=1)
+        ch_cat = _FakeCategory(10, "General", viewable=True, position=0)
 
         guild = _FakeGuild(
             123456,
@@ -343,13 +353,23 @@ class TestBotChannelEnforcementAndCatalog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(rows.keys()), {"101", "102", "103", "104", "105"})
         self.assertEqual(rows["101"]["kind"], "text")
         self.assertEqual(rows["101"]["category_name"], "General")
+        self.assertEqual(rows["101"]["position"], 0)
+        self.assertEqual(rows["101"]["category_position"], 0)
         self.assertEqual(rows["102"]["kind"], "announcement")
+        self.assertEqual(rows["102"]["position"], 1)
+        self.assertEqual(rows["102"]["category_position"], 0)
         self.assertEqual(rows["103"]["kind"], "voice")
+        self.assertIsNone(rows["103"]["position"])
+        self.assertEqual(rows["103"]["category_position"], 0)
         self.assertEqual(rows["104"]["kind"], "stage")
+        self.assertEqual(rows["104"]["position"], 2)
+        self.assertIsNone(rows["104"]["category_position"])
         self.assertEqual(rows["105"]["kind"], "forum")
-        # Visible child of a hidden category omits category label.
+        self.assertEqual(rows["105"]["position"], 0)
+        # Visible child of a hidden category omits category label and position.
         self.assertIsNone(rows["105"]["category_id"])
         self.assertIsNone(rows["105"]["category_name"])
+        self.assertIsNone(rows["105"]["category_position"])
 
         # Second publish of unchanged snapshot performs zero SQLite writes.
         changes_before = self.conn.total_changes
@@ -385,6 +405,66 @@ class TestBotChannelEnforcementAndCatalog(unittest.IsolatedAsyncioTestCase):
             "SELECT updated_at FROM guild_channels WHERE guild_id = '123456' AND channel_id = '102'"
         ).fetchone()
         self.assertEqual(untouched["updated_at"], "2026-12-06T01:00:00+00:00")
+
+        # Channel-position-only change updates only that channel.
+        ch_news.position = 5
+        changes_before_ch_pos = self.conn.total_changes
+        ch_pos_res = publish_guild_channels(self.conn, bot, now="2026-12-06T03:10:00+00:00")
+        self.assertEqual(ch_pos_res, (1, 0))
+        self.assertEqual(self.conn.total_changes, changes_before_ch_pos + 1)
+        moved_ch = self.conn.execute(
+            "SELECT position, category_position, updated_at "
+            "FROM guild_channels WHERE guild_id = '123456' AND channel_id = '102'"
+        ).fetchone()
+        self.assertEqual(moved_ch["position"], 5)
+        self.assertEqual(moved_ch["category_position"], 0)
+        self.assertEqual(moved_ch["updated_at"], "2026-12-06T03:10:00+00:00")
+        unchanged_ch = self.conn.execute(
+            "SELECT updated_at FROM guild_channels WHERE guild_id = '123456' AND channel_id = '101'"
+        ).fetchone()
+        self.assertEqual(unchanged_ch["updated_at"], "2026-12-06T03:00:00+00:00")
+
+        # Category-position-only change updates all visible children in that category.
+        cat_general.position = 3
+        changes_before_cat_pos = self.conn.total_changes
+        cat_pos_res = publish_guild_channels(self.conn, bot, now="2026-12-06T03:20:00+00:00")
+        self.assertEqual(cat_pos_res, (3, 0))
+        self.assertEqual(self.conn.total_changes, changes_before_cat_pos + 3)
+        after_cat_rows = {
+            r["channel_id"]: dict(r)
+            for r in self.conn.execute(
+                "SELECT channel_id, position, category_position, updated_at "
+                "FROM guild_channels WHERE guild_id = '123456'"
+            ).fetchall()
+        }
+        for cid in ("101", "102", "103"):
+            self.assertEqual(after_cat_rows[cid]["category_position"], 3)
+            self.assertEqual(after_cat_rows[cid]["updated_at"], "2026-12-06T03:20:00+00:00")
+        for cid in ("104", "105"):
+            self.assertIsNone(after_cat_rows[cid]["category_position"])
+            self.assertEqual(after_cat_rows[cid]["updated_at"], "2026-12-06T01:00:00+00:00")
+
+        # Identical republish after position changes performs zero writes and preserves timestamps.
+        changes_before_repub = self.conn.total_changes
+        repub_res = publish_guild_channels(self.conn, bot, now="2026-12-06T03:30:00+00:00")
+        self.assertEqual(repub_res, (0, 0))
+        self.assertEqual(self.conn.total_changes, changes_before_repub)
+        timestamps_after_repub = {
+            r["channel_id"]: r["updated_at"]
+            for r in self.conn.execute(
+                "SELECT channel_id, updated_at FROM guild_channels WHERE guild_id = '123456'"
+            ).fetchall()
+        }
+        self.assertEqual(
+            timestamps_after_repub,
+            {
+                "101": "2026-12-06T03:20:00+00:00",
+                "102": "2026-12-06T03:20:00+00:00",
+                "103": "2026-12-06T03:20:00+00:00",
+                "104": "2026-12-06T01:00:00+00:00",
+                "105": "2026-12-06T01:00:00+00:00",
+            },
+        )
 
         # Deleting a channel prunes it from guild_channels.
         guild.channels = [ch_cat, ch_text, ch_news, ch_voice, ch_forum]

@@ -90,9 +90,12 @@ def collect_visible_guild_channels(guild: Any) -> list[ChannelRecord] | None:
         if channel_id is None or name is None:
             continue
 
+        position = getattr(channel, "position", None)
+
         category = getattr(channel, "category", None)
         category_id: str | None = None
         category_name: str | None = None
+        category_position: int | None = None
         if category is not None and _can_view(category, me):
             raw_cat_id = getattr(category, "id", None)
             raw_cat_name = getattr(category, "name", None)
@@ -100,6 +103,7 @@ def collect_visible_guild_channels(guild: Any) -> list[ChannelRecord] | None:
                 category_id = str(raw_cat_id)
             if raw_cat_name is not None:
                 category_name = str(raw_cat_name)
+            category_position = getattr(category, "position", None)
 
         records.append(
             ChannelRecord(
@@ -108,6 +112,8 @@ def collect_visible_guild_channels(guild: Any) -> list[ChannelRecord] | None:
                 kind=kind,
                 category_id=category_id,
                 category_name=category_name,
+                position=position,
+                category_position=category_position,
             )
         )
 
