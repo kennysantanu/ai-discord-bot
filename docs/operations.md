@@ -64,6 +64,55 @@ migrations automatically, and `/healthz` checks database availability and schema
 compatibility independently of bot readiness, returning `503` if the database is
 behind or ahead of the packaged migrations.
 
+### Channel ordering and migration 019
+
+Four admin panel lists share Discord channel ordering: the **Channels** page
+(`/channels`), **Allowed channel assignments** on `/chat`, **Per-channel tool
+opt-ins** on `/chat`, and the **Discord channel** dropdown when creating a
+reaction-role board (`/reaction-roles/new`). The Reaction roles **unlocks**
+summary remains alphabetical because it comes from the role catalog rather than
+the channel catalog and is scanned by channel name.
+
+Migration `019_channel_positions.sql` adds nullable `position` and
+`category_position` columns to `guild_channels`. The first successful catalog
+publication by the upgraded bot (on ready, heartbeat tick, or reaction-roles
+catalog refresh) fills those columns from the gateway cache.
+
+Once any row in a guild's `guild_channels` catalog has `position` or
+`category_position` populated, all four lists use Discord ordering:
+uncategorized channels first (including visible channels whose category is
+hidden from the bot), then categories with known positions before categories
+with missing positions. Within each group, text, announcement, forum, and media
+channels appear before voice and stage channels, and known channel positions
+appear before missing positions within each bucket (position `0` is valid).
+Tied positioned categories and channels break ties numerically by Discord ID
+before falling back to case-insensitive name and stored ID; missing-position
+rows sort by case-insensitive name and stored ID. When both position columns are
+`NULL` across the entire guild catalog, each list preserves its alphabetical
+fallback order with uncategorized channels last (and the board channel dropdown
+sorts channels in same-named categories together by channel name and ID).
+
+**Rollout.** Back up the shared SQLite database before upgrading and deploy the
+bot and panel in the same window. Both services apply pending migrations at
+startup, so either can start first. Once either service applies migration 019,
+an already-running schema-18 bot can continue writing to `guild_channels`, while
+an already-running schema-18 panel returns `503` on `/healthz` because the
+database is ahead of its packaged migrations. Restarting either untouched
+schema-18 service against schema 19 fails until it is upgraded. The upgraded
+panel stays on the alphabetical fallback until the upgraded bot publishes
+positions.
+
+**Rollback.** For a coordinated code rollback against a schema-19 database,
+revert the bot and panel together and package the byte-identical
+`aibot/migrations/019_channel_positions.sql` under the same filename in both
+rollback images. For a bot-only code revert, stop the upgraded bot, clear both
+`position` and `category_position` to `NULL` across `guild_channels` for each
+affected guild, and then start the reverted bot (with `019_channel_positions.sql`
+still packaged) so the upgraded panel returns to its alphabetical fallback
+instead of reading stale positions. Running untouched schema-18 images requires
+restoring the pre-019 database backup and accounting for writes made after the
+backup.
+
 ## Chat
 
 All three registered features (**Deadlock stats**, **Reaction roles**, and

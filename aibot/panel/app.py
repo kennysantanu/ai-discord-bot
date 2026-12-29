@@ -28,6 +28,7 @@ from starlette.exceptions import HTTPException
 from starlette.formparsers import MultiPartException
 
 from aibot.core import registry
+from aibot.core.channels import CHANNEL_ORDER_BY_SQL, CHANNEL_ORDER_CTE_SQL
 from aibot.core.character_cards import (
     DEFAULT_LORE_SCAN_DEPTH,
     MAX_UPLOAD_BYTES,
@@ -1041,16 +1042,13 @@ def _load_channels_view(conn: sqlite3.Connection) -> dict[str, Any]:
     catalog_ids: set[str] = set()
     if guild_id is not None:
         catalog_rows = conn.execute(
-            "SELECT channel_id, name, kind, category_id, category_name, updated_at "
-            "FROM guild_channels "
-            "WHERE guild_id = ? "
-            "ORDER BY "
-            "CASE WHEN category_name IS NULL THEN 1 ELSE 0 END, "
-            "LOWER(COALESCE(category_name, '')), "
-            "COALESCE(category_id, ''), "
-            "LOWER(name), "
-            "channel_id",
-            (guild_id,),
+            f"{CHANNEL_ORDER_CTE_SQL} "
+            "SELECT gc.channel_id, gc.name, gc.kind, gc.category_id, gc.category_name, gc.updated_at "
+            "FROM guild_channels gc "
+            "CROSS JOIN channel_order_state AS s "
+            "WHERE gc.guild_id = :guild_id "
+            f"{CHANNEL_ORDER_BY_SQL}",
+            {"guild_id": guild_id, "legacy_board": 0},
         ).fetchall()
 
         grouped: dict[tuple[str | None, str], list[dict[str, Any]]] = {}
@@ -1163,6 +1161,7 @@ def _load_chat_profiles_view(
     channel_assignments: list[dict[str, Any]] = []
     if guild_id is not None:
         rows = conn.execute(
+            f"{CHANNEL_ORDER_CTE_SQL} "
             "SELECT gc.channel_id, gc.name, gc.kind, gc.category_name, "
             "       CASE WHEN o.channel_id IS NOT NULL THEN 1 ELSE 0 END AS has_override, "
             "       o.character_id AS override_character_id "
@@ -1171,14 +1170,10 @@ def _load_chat_profiles_view(
             "  ON gc.guild_id = ca.guild_id AND gc.channel_id = ca.channel_id "
             "LEFT JOIN channel_chat_overrides o "
             "  ON o.guild_id = ca.guild_id AND o.channel_id = ca.channel_id "
-            "WHERE ca.guild_id = ? "
-            "ORDER BY "
-            "  CASE WHEN gc.category_name IS NULL THEN 1 ELSE 0 END, "
-            "  LOWER(COALESCE(gc.category_name, '')), "
-            "  COALESCE(gc.category_id, ''), "
-            "  LOWER(gc.name), "
-            "  gc.channel_id",
-            (guild_id,),
+            "CROSS JOIN channel_order_state AS s "
+            "WHERE ca.guild_id = :guild_id "
+            f"{CHANNEL_ORDER_BY_SQL}",
+            {"guild_id": guild_id, "legacy_board": 0},
         ).fetchall()
         for row in rows:
             cid = str(row["channel_id"])
@@ -1270,18 +1265,15 @@ def _load_chat_tools_view(
             )
 
         catalog_rows = conn.execute(
+            f"{CHANNEL_ORDER_CTE_SQL} "
             "SELECT gc.channel_id, gc.name, gc.kind, gc.category_name "
             "FROM channel_allowlist ca "
             "INNER JOIN guild_channels gc "
             "  ON gc.guild_id = ca.guild_id AND gc.channel_id = ca.channel_id "
-            "WHERE ca.guild_id = ? "
-            "ORDER BY "
-            "  CASE WHEN gc.category_name IS NULL THEN 1 ELSE 0 END, "
-            "  LOWER(COALESCE(gc.category_name, '')), "
-            "  COALESCE(gc.category_id, ''), "
-            "  LOWER(gc.name), "
-            "  gc.channel_id",
-            (guild_id,),
+            "CROSS JOIN channel_order_state AS s "
+            "WHERE ca.guild_id = :guild_id "
+            f"{CHANNEL_ORDER_BY_SQL}",
+            {"guild_id": guild_id, "legacy_board": 0},
         ).fetchall()
         catalog_ids: set[str] = set()
         for row in catalog_rows:

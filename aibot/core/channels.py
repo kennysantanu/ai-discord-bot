@@ -13,6 +13,36 @@ from aibot.core.logging import get_logger
 logger = get_logger(__name__)
 
 
+CHANNEL_ORDER_CTE_SQL = (
+    "WITH channel_order_state AS ("
+    "SELECT EXISTS ("
+    "SELECT 1 FROM guild_channels "
+    "WHERE guild_id = :guild_id "
+    "AND (position IS NOT NULL OR category_position IS NOT NULL)"
+    ") AS has_positions"
+    ")"
+)
+
+CHANNEL_ORDER_BY_SQL = (
+    "ORDER BY "
+    "CASE WHEN gc.category_name IS NOT NULL THEN 1 "
+    "WHEN s.has_positions THEN 0 "
+    "ELSE 2 END, "
+    "gc.category_position IS NULL, "
+    "gc.category_position, "
+    "CASE WHEN gc.category_position IS NOT NULL THEN CAST(gc.category_id AS INTEGER) END, "
+    "LOWER(COALESCE(gc.category_name, '')), "
+    "CASE WHEN :legacy_board AND NOT s.has_positions THEN '' "
+    "ELSE COALESCE(gc.category_id, '') END, "
+    "CASE WHEN s.has_positions AND gc.kind IN ('voice','stage') THEN 1 ELSE 0 END, "
+    "gc.position IS NULL, "
+    "gc.position, "
+    "CASE WHEN gc.position IS NOT NULL THEN CAST(gc.channel_id AS INTEGER) END, "
+    "LOWER(gc.name), "
+    "gc.channel_id"
+)
+
+
 @dataclass(frozen=True)
 class ChannelRecord:
     """Plain representation of a publishable guild channel."""
@@ -22,6 +52,8 @@ class ChannelRecord:
     kind: str
     category_id: str | None = None
     category_name: str | None = None
+    position: int | None = None
+    category_position: int | None = None
 
 
 def _normalize_id(value: int | str | None) -> str | None:
@@ -32,6 +64,14 @@ def _normalize_id(value: int | str | None) -> str | None:
     if isinstance(value, str):
         stripped = value.strip()
         return stripped if stripped else None
+    return None
+
+
+def _normalize_position(value: int | None) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
     return None
 
 
@@ -123,19 +163,23 @@ def sync_guild_channels(
             kind=ch.kind,
             category_id=_normalize_id(ch.category_id),
             category_name=ch.category_name,
+            position=_normalize_position(ch.position),
+            category_position=_normalize_position(ch.category_position),
         )
 
     existing_rows = conn.execute(
-        "SELECT channel_id, name, kind, category_id, category_name "
+        "SELECT channel_id, name, kind, category_id, category_name, position, category_position "
         "FROM guild_channels WHERE guild_id = ?",
         (norm_guild,),
     ).fetchall()
-    existing: dict[str, tuple[str, str, str | None, str | None]] = {
+    existing: dict[str, tuple[str, str, str | None, str | None, int | None, int | None]] = {
         str(row["channel_id"]): (
             str(row["name"]),
             str(row["kind"]),
             str(row["category_id"]) if row["category_id"] is not None else None,
             str(row["category_name"]) if row["category_name"] is not None else None,
+            int(row["position"]) if row["position"] is not None else None,
+            int(row["category_position"]) if row["category_position"] is not None else None,
         )
         for row in existing_rows
     }
@@ -143,7 +187,15 @@ def sync_guild_channels(
     to_upsert = [
         ch
         for cid, ch in incoming.items()
-        if existing.get(cid) != (ch.name, ch.kind, ch.category_id, ch.category_name)
+        if existing.get(cid)
+        != (
+            ch.name,
+            ch.kind,
+            ch.category_id,
+            ch.category_name,
+            ch.position,
+            ch.category_position,
+        )
     ]
     to_delete = [cid for cid in existing if cid not in incoming]
 
@@ -155,13 +207,16 @@ def sync_guild_channels(
         if to_upsert:
             conn.executemany(
                 "INSERT INTO guild_channels "
-                "(guild_id, channel_id, name, kind, category_id, category_name, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "(guild_id, channel_id, name, kind, category_id, category_name, "
+                "position, category_position, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(guild_id, channel_id) DO UPDATE SET "
                 "name = excluded.name, "
                 "kind = excluded.kind, "
                 "category_id = excluded.category_id, "
                 "category_name = excluded.category_name, "
+                "position = excluded.position, "
+                "category_position = excluded.category_position, "
                 "updated_at = excluded.updated_at",
                 [
                     (
@@ -171,6 +226,8 @@ def sync_guild_channels(
                         ch.kind,
                         ch.category_id,
                         ch.category_name,
+                        ch.position,
+                        ch.category_position,
                         updated_at,
                     )
                     for ch in to_upsert

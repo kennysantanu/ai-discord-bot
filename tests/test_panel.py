@@ -3808,6 +3808,117 @@ class TestPanelApp(unittest.TestCase):
             0,
         )
 
+    def test_channels_ordering_legacy_and_discord_positions(self) -> None:
+        # Insert channels in scrambled order that disagrees with both legacy and Discord order.
+        channels = [
+            ("401", "z-top", "text", None, None),
+            ("204", "b-stage-one", "stage", "30", "Zeta Mixed"),
+            ("501", "in-cat-10", "text", "10", "Alpha Tied Cat"),
+            ("10", "alpha-tie", "text", "30", "Zeta Mixed"),
+            ("601", "in-beta-null", "text", "80", "Beta Null Cat"),
+            ("203", "a-voice-zero", "voice", "30", "Zeta Mixed"),
+            ("29", "A-NULL-DUP", "text", "30", "Zeta Mixed"),
+            ("502", "in-cat-9", "text", "9", "Zeta Tied Cat"),
+            ("202", "a-text-one", "text", "30", "Zeta Mixed"),
+            ("402", "a-voice-top", "voice", None, None),
+            ("603", "in-alpha-null-90", "text", "90", "Alpha Null Cat"),
+            ("205", "a-voice-null", "voice", "30", "Zeta Mixed"),
+            ("9", "zeta-tie", "text", "30", "Zeta Mixed"),
+            ("602", "z-alpha-null-100", "text", "100", "Alpha Null Cat"),
+            ("301", "b-null-text", "text", "30", "Zeta Mixed"),
+            ("100", "a-null-dup", "text", "30", "Zeta Mixed"),
+            ("201", "z-text-zero", "text", "30", "Zeta Mixed"),
+        ]
+        self._seed_guild_and_channels(guild_id="555111", channels=channels)
+        self._login()
+
+        def _rendered_ids() -> list[str]:
+            page = self.client.get("/channels")
+            self.assertEqual(page.status_code, 200)
+            return re.findall(
+                r'<td data-label="Channel">.*?<code>([^<]+)</code>',
+                page.text,
+                flags=re.DOTALL,
+            )
+
+        # All positions NULL: legacy alphabetical order with uncategorized last.
+        self.assertEqual(
+            _rendered_ids(),
+            [
+                "602",
+                "603",
+                "501",
+                "601",
+                "100",
+                "29",
+                "202",
+                "205",
+                "203",
+                "10",
+                "301",
+                "204",
+                "201",
+                "9",
+                "502",
+                "402",
+                "401",
+            ],
+        )
+
+        # Populate positions disagreeing with name and insertion order.
+        position_updates = [
+            (0, None, "401"),
+            (0, None, "402"),
+            (0, 0, "201"),
+            (1, 0, "202"),
+            (2, 0, "10"),
+            (2, 0, "9"),
+            (None, 0, "100"),
+            (None, 0, "29"),
+            (None, 0, "301"),
+            (0, 0, "203"),
+            (1, 0, "204"),
+            (None, 0, "205"),
+            (0, 1, "502"),
+            (0, 1, "501"),
+            (0, None, "602"),
+            (0, None, "603"),
+            (0, None, "601"),
+        ]
+        with transaction(self.conn):
+            self.conn.executemany(
+                "UPDATE guild_channels SET position = ?, category_position = ? "
+                "WHERE guild_id = '555111' AND channel_id = ?",
+                position_updates,
+            )
+
+        # Discord order: uncategorized first, text bucket before voice/stage,
+        # known positions before NULL within a bucket, numeric ID tie-break for
+        # positioned channels (9 before 10) and categories (9 before 10), and
+        # name then stored-ID tie-break for NULL-position rows.
+        self.assertEqual(
+            _rendered_ids(),
+            [
+                "401",
+                "402",
+                "201",
+                "202",
+                "9",
+                "10",
+                "100",
+                "29",
+                "301",
+                "203",
+                "204",
+                "205",
+                "502",
+                "501",
+                "602",
+                "603",
+                "601",
+            ],
+        )
+
 
 class TestPanelSetupFlow(unittest.TestCase):
     def setUp(self) -> None:

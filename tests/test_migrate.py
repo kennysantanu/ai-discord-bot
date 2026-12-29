@@ -1115,6 +1115,101 @@ class TestMigrate(unittest.TestCase):
         finally:
             uconn.close()
 
+    def test_migration_019_upgrade_from_018_preserves_rows_and_null_positions(self) -> None:
+        up_to_18 = self._copy_migrations_up_to(self.tmp / "before_channel_positions", 18)
+        up_to_19 = self._copy_migrations_up_to(self.tmp / "through_channel_positions", 19)
+        uconn = connect(self.tmp / "upgrade_018.db")
+        try:
+            self.assertEqual(migrate(uconn, up_to_18), list(range(1, 19)))
+            self.assertEqual(current_version(uconn), 18)
+            with transaction(uconn):
+                uconn.execute(
+                    "INSERT INTO guild_channels "
+                    "(guild_id, channel_id, name, kind, category_id, category_name, updated_at) "
+                    "VALUES "
+                    "('100', '200', 'general', 'text', '10', 'Community', '2026-12-28T00:00:00+00:00'), "
+                    "('100', '201', 'lounge', 'voice', NULL, NULL, '2026-12-28T00:00:00+00:00')"
+                )
+                uconn.execute(
+                    "INSERT INTO channel_allowlist (guild_id, channel_id, added_at, added_by) "
+                    "VALUES ('100', '200', '2026-12-28T00:00:00+00:00', 'panel')"
+                )
+
+            self.assertEqual(migrate(uconn, up_to_19), [19])
+            self.assertEqual(current_version(uconn), 19)
+            self.assertEqual(migrate(uconn, up_to_19), [])
+            self.assertEqual(uconn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+            channels = [
+                dict(row)
+                for row in uconn.execute(
+                    "SELECT guild_id, channel_id, name, kind, category_id, category_name, "
+                    "position, category_position, updated_at "
+                    "FROM guild_channels ORDER BY channel_id"
+                ).fetchall()
+            ]
+            self.assertEqual(
+                channels,
+                [
+                    {
+                        "guild_id": "100",
+                        "channel_id": "200",
+                        "name": "general",
+                        "kind": "text",
+                        "category_id": "10",
+                        "category_name": "Community",
+                        "position": None,
+                        "category_position": None,
+                        "updated_at": "2026-12-28T00:00:00+00:00",
+                    },
+                    {
+                        "guild_id": "100",
+                        "channel_id": "201",
+                        "name": "lounge",
+                        "kind": "voice",
+                        "category_id": None,
+                        "category_name": None,
+                        "position": None,
+                        "category_position": None,
+                        "updated_at": "2026-12-28T00:00:00+00:00",
+                    },
+                ],
+            )
+            allowlist = [
+                dict(row)
+                for row in uconn.execute(
+                    "SELECT guild_id, channel_id, added_at, added_by FROM channel_allowlist"
+                ).fetchall()
+            ]
+            self.assertEqual(
+                allowlist,
+                [
+                    {
+                        "guild_id": "100",
+                        "channel_id": "200",
+                        "added_at": "2026-12-28T00:00:00+00:00",
+                        "added_by": "panel",
+                    }
+                ],
+            )
+
+            # A legacy 018 write omitting position columns still succeeds with NULL defaults.
+            with transaction(uconn):
+                uconn.execute(
+                    "INSERT INTO guild_channels "
+                    "(guild_id, channel_id, name, kind, category_id, category_name, updated_at) "
+                    "VALUES ('100', '202', 'news', 'announcement', NULL, NULL, '2026-12-28T00:01:00+00:00')"
+                )
+            legacy_row = uconn.execute(
+                "SELECT position, category_position FROM guild_channels "
+                "WHERE guild_id = '100' AND channel_id = '202'"
+            ).fetchone()
+            self.assertIsNotNone(legacy_row)
+            self.assertIsNone(legacy_row["position"])
+            self.assertIsNone(legacy_row["category_position"])
+        finally:
+            uconn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
